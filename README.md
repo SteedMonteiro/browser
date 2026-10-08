@@ -109,10 +109,122 @@ docker run -d --name lightpanda -p 127.0.0.1:9222:9222 lightpanda/browser:nightl
 ```
 
 You can use `--dump markdown` to convert directly into markdown, or
-`--dump png > page.png` or `--dump pdf > page.pdf` for a text-only rendering
-of the page.
+`--dump png > page.png` for a native CSS rendering, or
+`--dump pdf > page.pdf` for a lightweight text rendering of the page.
 `--wait-until`, `--wait-ms`, `--wait-selector` and `--wait-script` are
 available to adjust waiting time before dump.
+
+### Screenshots, video and GIFs
+
+Build a native macOS/Linux QA bundle (x64 or arm64) with
+`node tools/build-qa.mjs --output .lp-cache/qa-builds/local`. It contains the
+stripped ReleaseFast executable, `lightpanda-capture.mjs` and a platform/version/SHA-256
+manifest. `ZIG` and `ZIGFLAGS` are forwarded to make. The `QA native capture
+builds` workflow builds the four native platforms and verifies capture exports.
+Only the build-time snapshot generator uses ReleaseSmall; the browser and its
+C/Rust dependencies remain ReleaseFast.
+App Studio QA can build this checkout with `qa browser build lightpanda --source
+<checkout>`, or install an extracted bundle with `qa browser install lightpanda
+--artifact <bundle-dir>`. Upstream nightly binaries are separate builds.
+
+PNG captures use an on-demand native CSS box renderer. Block, Flexbox and Grid
+layouts preserve nested boxes, gaps, padding, margins, sizes, min/max sizes,
+alignment, wrapping and basic relative/absolute/fixed positioning. Typography,
+solid backgrounds, borders, rounded corners, opacity and overflow clipping are
+painted with the native text/vector rasterizer. Inline SVG icons (including
+Lucide `currentColor` icons) are painted as vectors.
+
+The capture path targets App Studio's `View`, `Horizontal`, `Vertical`, `Center`
+and `Grid` primitives and the common card, badge, button and text-field styles.
+Styles inserted through the CSSOM, inline styles and loaded stylesheets share
+the selector cascade, `!important`, layers and viewport media queries. Theme
+`var()` values and fallbacks are resolved per element, including App Studio's
+`color-mix(in srgb, ..., transparent)` alpha tokens. Common absolute lengths,
+`em`, `rem`, percentages and viewport units are supported. Form fields reflect
+current values and placeholders; passwords remain masked. Decorative
+`aria-hidden` elements remain visible in captures.
+
+Visual rules are indexed lazily on the first capture; ordinary DOM automation
+keeps its renderless layout and does not build a CSS box tree. Text is shaped
+once per text box and reused for layout measurements within a capture. The
+raster and SVG layers are bounded; snapshots allow up to 65,536 nodes and 256
+levels of nesting. External stylesheets remain opt-in with
+`--load-resources stylesheet`.
+
+This is a static approximation for component tests, with some differences from
+Chrome's text metrics and inline layout. Use the app's TTF/OTF fonts with
+`--render-font path/to/font.ttf` (repeat for additional faces) to reduce font
+differences. Network `@font-face` loading, raster images (alt text is used),
+tables, pseudo-elements, CSS `calc()`/transforms/gradients/shadows/filters,
+transitions and animations are not reproduced. Grid track lengths use the
+layout engine's parser; prefer px, percentages and fr within track definitions.
+Clipping uses rectangular bounds; separate border colors and CSS opacity are
+approximated. SVG external resources, embedded images and SVG text are not
+loaded. JavaScript geometry APIs retain the browser's existing renderless
+approximations. PDF exports retain their separate text-column layout.
+
+For screenshots, silent MP4/WebM recordings and animated GIFs, use Node.js 22+ and FFmpeg
+(with `libx264` for MP4 or `libvpx-vp9` for WebM):
+
+```bash
+# Start the browser in one terminal.
+./zig-out/bin/lightpanda serve --host 127.0.0.1 --port 9222 --load-resources stylesheet
+
+# Capture a page in another terminal; video is the fixed-size viewport.
+node tools/capture.mjs --url https://example.com \
+  --screenshot page.png --video page.mp4 --duration 10 --fps 10
+```
+
+Use `--video page.webm` for WebM, `--width 1280 --height 720` to set the
+viewport, `--wait-ms 1000` for late page scripts, or `--ws ws://127.0.0.1:9222`
+to choose the server. Ctrl+C stops recording and finalizes the file. Existing
+output files are preserved. The tool opens its own page/session.
+
+Use `--gif page.gif` to generate an animated GIF that loops continuously:
+
+```bash
+node tools/capture.mjs --url https://example.com \
+  --gif page.gif --duration 5 --fps 10 --width 640 --height 360
+```
+
+GIF encoding generates a palette per frame, keeping memory independent of
+recording duration. Flat UI colors are quantized without dithering to preserve
+subtle surface contrasts. GIF delays have centisecond precision; 10 fps is a useful
+default. Reduce the viewport and fps for smaller files. GIFs retain the exact
+viewport dimensions. When both `--video` and `--gif` are supplied, the two
+clips are recorded sequentially.
+
+To record interactions in an existing automation session, import the helpers
+and pass a CDP session from Puppeteer or Playwright:
+
+```js
+import { screenshot, recordVideo } from './tools/capture.mjs';
+
+const cdp = await page.createCDPSession(); // Puppeteer
+// Playwright: const cdp = await page.context().newCDPSession(page);
+await screenshot(cdp, { path: 'page.png', fullPage: true });
+const stop = new AbortController();
+const recording = recordVideo(cdp, {
+  path: 'session.webm', fps: 10, duration: 60, signal: stop.signal,
+});
+await Promise.all([recording, (async () => {
+  try {
+    await page.click('button');
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  } finally {
+    stop.abort();
+  }
+})()]);
+```
+
+The same `recordVideo` helper generates a GIF when `path` ends in `.gif`.
+
+Keep the viewport size constant during recording. Sampling and encoding are
+sequential, with at most one pending capture; slow frames hold the preceding
+image to preserve video duration. FFmpeg runs only during recording and no
+frames are retained in the browser between requests. Lower `--fps` to reduce
+CPU usage. Run the recorder tests with `node --test tools/capture.test.mjs`
+(encoding tests require FFmpeg and FFprobe).
 
 ### Start a CDP server
 

@@ -25,6 +25,7 @@ const Viewport = @import("Viewport.zig");
 const units = @import("css/units.zig");
 const CssParser = @import("css/Parser.zig");
 const MediaQuery = @import("css/MediaQuery.zig");
+const color = @import("color.zig");
 const Element = @import("webapi/Element.zig");
 const popover = @import("webapi/element/popover.zig");
 
@@ -45,6 +46,7 @@ const Allocator = std.mem.Allocator;
 // opacity, pointer-events, overflow, width, height) from author stylesheets.
 // Rules are bucketed by their rightmost selector part for fast lookup.
 const StyleManager = @This();
+const CaptureStyle = @import("CaptureStyle.zig");
 
 const Tag = Element.Tag;
 const Input = Element.Html.Input;
@@ -55,6 +57,10 @@ arena: *lp.Arena,
 
 visibility: Group(Visibility) = .{},
 geometry: Group(Geometry) = .{},
+paint: Group(Paint) = .{},
+capture: Group(CaptureStyle) = .{},
+// Painting is opt-in: ordinary DOM automation never buckets visual rules.
+paint_enabled: bool = false,
 
 // Keyed by property name, pruning to what is (hopefully) one or few rules
 custom_rules: std.StringHashMapUnmanaged(CustomProperty) = .empty,
@@ -470,7 +476,12 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
         return;
     }
     var customs: CustomSink = .{ .allocator = build_arena };
-    const folded = try foldDeclarations(Declarations, block_text, &customs);
+    const folded = if (self.paint_enabled)
+        try foldDeclarations(Declarations, block_text, &customs)
+    else blk: {
+        const headless = try foldDeclarations(HeadlessDeclarations, block_text, &customs);
+        break :blk headlessDeclarations(headless);
+    };
     _ = try self.addSelectorRules(selector_text, folded.props(.normal), folded.props(.important), customs.map.values(), layer);
 }
 
@@ -1021,7 +1032,10 @@ fn addRule(self: *StyleManager, style_rule: *CSSStyleRule) !bool {
         return false;
     }
     const style = style_rule._style orelse return false;
-    const folded = extractDeclared(Declarations, style);
+    const folded = if (self.paint_enabled)
+        extractDeclared(Declarations, style)
+    else
+        headlessDeclarations(extractDeclared(HeadlessDeclarations, style));
     const customs = try self.extractCustomDeclarations(style);
 
     // A custom rule holds selector_text until the property is looked up, but it
@@ -1396,18 +1410,183 @@ const Geometry = struct {
     };
 };
 
-/// Every group's share of one declaration block, so a sheet's block is folded
-/// once. Field names match the StyleManager's group fields.
-const Declarations = struct {
+pub const TextAlign = enum(u8) { left, center, right, justify };
+
+pub const RenderStyle = struct {
+    color: ?u32 = null,
+    font_size: ?f32 = null,
+    bold: ?bool = null,
+    italic: ?bool = null,
+    mono: ?bool = null,
+    underline: ?bool = null,
+    strike: ?bool = null,
+    background: u32 = 0, // 0xAARRGGBB; transparent by default
+    text_align: TextAlign = .left,
+
+    fn resolve(own: Paint.Cascaded, parent: RenderStyle) RenderStyle {
+        return .{
+            .color = own.color orelse parent.color,
+            .font_size = if (own.font_size) |size| size.resolve(parent.font_size orelse DEFAULT_FONT_SIZE) else parent.font_size,
+            .bold = own.bold orelse parent.bold,
+            .italic = own.italic orelse parent.italic,
+            .mono = own.mono orelse parent.mono,
+            .underline = own.underline orelse parent.underline,
+            .strike = own.strike orelse parent.strike,
+            .background = own.background orelse parent.background,
+            .text_align = own.text_align orelse parent.text_align,
+        };
+    }
+};
+
+const Paint = struct {
+    const FontSize = struct {
+        value: f32,
+        relative: bool = false,
+
+        fn parse(value: []const u8) ?FontSize {
+            if (std.ascii.eqlIgnoreCase(value, "initial") or std.ascii.eqlIgnoreCase(value, "medium")) return .{ .value = DEFAULT_FONT_SIZE };
+            const parsed = units.parse(value) catch return null;
+            if (parsed.value < 0 or !std.math.isFinite(parsed.value)) return null;
+            const relative = parsed.unit == .em or parsed.unit == .percentage;
+            const factor = if (relative) (if (parsed.unit == .percentage) @as(f64, 0.01) else 1) else units.absoluteLengthFactor(parsed.unit) orelse return null;
+            const size = parsed.value * factor;
+            if (!std.math.isFinite(size) or size > 4096) return null;
+            return .{ .value = @floatCast(size), .relative = relative };
+        }
+
+        fn resolve(self: FontSize, parent: f32) f32 {
+            return @min(4096, self.value * (if (self.relative) parent else 1));
+        }
+    };
+
+    const Declared = struct {
+        const names = [_][]const u8{ "color", "font-size", "font-weight", "font-style", "font-family", "text-decoration", "text-decoration-line", "background-color", "text-align" };
+
+        color: ??u32 = null,
+        font_size: ??FontSize = null,
+        bold: ??bool = null,
+        italic: ??bool = null,
+        mono: ??bool = null,
+        underline: ??bool = null,
+        strike: ??bool = null,
+        background: ??u32 = null,
+        text_align: ??TextAlign = null,
+
+        fn apply(self: *Declared, name: []const u8, value: []const u8) void {
+            if (std.ascii.eqlIgnoreCase(name, "color")) {
+                if (inheritsKeyword(value) or std.ascii.eqlIgnoreCase(value, "currentcolor")) {
+                    self.color = @as(?u32, null);
+                } else if (std.ascii.eqlIgnoreCase(value, "initial")) {
+                    self.color = 0;
+                } else if (parseColor(value)) |c| {
+                    // The text painter is RGB; composite alpha onto white.
+                    const a: u32 = c >> 24;
+                    const r = (((c >> 16) & 255) * a + 255 * (255 - a)) / 255;
+                    const g = (((c >> 8) & 255) * a + 255 * (255 - a)) / 255;
+                    const b = ((c & 255) * a + 255 * (255 - a)) / 255;
+                    self.color = (r << 16) | (g << 8) | b;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "font-size")) {
+                if (inheritsKeyword(value)) self.font_size = @as(?FontSize, null) else if (FontSize.parse(value)) |size| {
+                    self.font_size = size;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "font-weight")) {
+                self.bold = parseInheritedFlag(value, &.{ "bold", "bolder", "600", "700", "800", "900" }, &.{ "normal", "initial", "lighter", "100", "200", "300", "400", "500" });
+            } else if (std.ascii.eqlIgnoreCase(name, "font-style")) {
+                self.italic = parseInheritedFlag(value, &.{ "italic", "oblique" }, &.{ "normal", "initial" });
+            } else if (std.ascii.eqlIgnoreCase(name, "font-family")) {
+                self.mono = parseInheritedFlag(value, &.{"monospace"}, &.{ "sans-serif", "serif", "initial" });
+            } else if (std.ascii.eqlIgnoreCase(name, "text-decoration") or std.ascii.eqlIgnoreCase(name, "text-decoration-line")) {
+                if (inheritsKeyword(value)) {
+                    self.underline = @as(?bool, null);
+                    self.strike = @as(?bool, null);
+                } else {
+                    var underline = false;
+                    var strike = false;
+                    var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+                    while (it.next()) |word| {
+                        if (std.ascii.eqlIgnoreCase(word, "underline")) underline = true;
+                        if (std.ascii.eqlIgnoreCase(word, "line-through")) strike = true;
+                    }
+                    self.underline = underline;
+                    self.strike = strike;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "background-color")) {
+                if (std.ascii.eqlIgnoreCase(value, "inherit")) self.background = @as(?u32, null) else if (std.ascii.eqlIgnoreCase(value, "initial") or std.ascii.eqlIgnoreCase(value, "unset")) {
+                    self.background = 0;
+                } else if (parseColor(value)) |c| {
+                    self.background = c;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "text-align")) {
+                if (inheritsKeyword(value)) self.text_align = @as(?TextAlign, null) else if (std.ascii.eqlIgnoreCase(value, "start") or std.ascii.eqlIgnoreCase(value, "initial")) {
+                    self.text_align = .left;
+                } else inline for (.{ "left", "center", "right", "justify" }) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(value, keyword)) self.text_align = @field(TextAlign, keyword);
+                }
+            }
+        }
+
+        fn parseColor(value: []const u8) ?u32 {
+            var buf: [32]u8 = undefined;
+            if (value.len > buf.len) return null;
+            const c = color.RGBA.parse(std.ascii.lowerString(buf[0..value.len], value)) catch return null;
+            return (@as(u32, c.a) << 24) | (@as(u32, c.r) << 16) | (@as(u32, c.g) << 8) | c.b;
+        }
+    };
+
+    pub const Cascaded = struct {
+        color: ?u32 = null,
+        font_size: ?FontSize = null,
+        bold: ?bool = null,
+        italic: ?bool = null,
+        mono: ?bool = null,
+        underline: ?bool = null,
+        strike: ?bool = null,
+        background: ?u32 = 0,
+        text_align: ?TextAlign = null,
+    };
+    const Computed = RenderStyle;
+
+    pub fn finish(p: *Cascaded, el: *Element, _: *Frame, priorities: *const Priorities(Declared)) void {
+        const tag = el.getTag();
+        if (priorities.get(.bold) == 0 and (tag == .b or tag == .strong or tag == .th)) p.bold = true;
+        if (priorities.get(.italic) == 0 and (tag == .i or tag == .em or tag == .dfn)) p.italic = true;
+        if (priorities.get(.mono) == 0 and (tag == .code or tag == .pre)) p.mono = true;
+        if (priorities.get(.underline) == 0 and tag == .ins) p.underline = true;
+        if (priorities.get(.strike) == 0 and (tag == .s or tag == .del)) p.strike = true;
+    }
+};
+
+// Keep the hot renderless parser's property list unchanged.
+const HeadlessDeclarations = struct {
     const names = Visibility.Declared.names ++ Geometry.Declared.names;
 
     visibility: Visibility.Declared = .{},
     geometry: Geometry.Declared = .{},
 
-    fn apply(self: *Declarations, name: []const u8, value: []const u8) void {
-        inline for (group_fields) |field| {
+    fn apply(self: *HeadlessDeclarations, name: []const u8, value: []const u8) void {
+        inline for (.{ "visibility", "geometry" }) |field| {
             @field(self, field).apply(name, value);
         }
+    }
+};
+
+fn headlessDeclarations(headless: Slots(HeadlessDeclarations)) Slots(Declarations) {
+    var all: Slots(Declarations) = .{};
+    @memcpy(all.slots[0..headless.slots.len], &headless.slots);
+    return all;
+}
+
+/// Every group's share of one declaration block, folded in one pass.
+const Declarations = struct {
+    const names = HeadlessDeclarations.names ++ Paint.Declared.names ++ CaptureStyle.Declared.names;
+    visibility: Visibility.Declared = .{},
+    geometry: Geometry.Declared = .{},
+    paint: Paint.Declared = .{},
+    capture: CaptureStyle.Declared = .{},
+
+    fn apply(self: *Declarations, name: []const u8, value: []const u8) void {
+        inline for (group_fields) |field| @field(self, field).apply(name, value);
     }
 
     fn isRelevant(self: Declarations) bool {
@@ -1567,7 +1746,10 @@ fn Slots(comptime Declared: type) type {
 
         slots: [Declared.names.len]Slot = @splat(.{}),
 
-        fn apply(self: *Self, name: []const u8, value: []const u8, important: bool) void {
+        pub fn apply(self: *Self, name: []const u8, value: []const u8, important: bool) void {
+            if (comptime Declared != HeadlessDeclarations and Declared != Visibility.Declared and Declared != Geometry.Declared and Declared != Paint.Declared) {
+                if (CaptureStyle.expand(self, name, value, important)) return;
+            }
             if (CssParser.axisShorthand(name)) |shorthand| {
                 const values = CssParser.splitAxisPair(value) orelse return;
                 self.apply(shorthand.x, values.x, important);
@@ -1638,6 +1820,12 @@ pub fn inlineStyleValue(self: *StyleManager, el: *Element, property_name: String
 // a shorthand checks its longhands and a value we don't parse checks nothing.
 fn importantRuleWins(self: *StyleManager, el: *Element, name: []const u8, value: []const u8) bool {
     self.rebuildIfDirty() catch return false;
+    if (!self.paint_enabled) {
+        var slots: Slots(HeadlessDeclarations) = .{};
+        slots.apply(name, value, false);
+        const declared = slots.props(.any);
+        return self.visibility.importantRuleWins(declared.visibility, el, self.frame) or self.geometry.importantRuleWins(declared.geometry, el, self.frame);
+    }
     var slots: Slots(Declarations) = .{};
     slots.apply(name, value, false);
     const declared = slots.props(.any);
@@ -1738,6 +1926,63 @@ pub fn computedFontSize(self: *StyleManager, element: ?*Element) f64 {
     return self.computedFontSizeAt(element, 0);
 }
 
+/// Visual properties are parsed, bucketed and memoized only after a consumer
+/// requests a painted capture. They share the existing cascade/invalidation.
+pub fn renderStyle(self: *StyleManager, el: *Element) (Allocator.Error || std.Io.Writer.Error)!RenderStyle {
+    self.assertOwns(el);
+    if (!self.paint_enabled) {
+        self.paint_enabled = true;
+        self.dirty = true;
+    }
+    try self.rebuildIfDirty();
+    return self.paint.inheritedProps(self.arena.allocator(), el, self.frame);
+}
+
+/// Capture values use the same selector, media, layer and !important cascade.
+/// Resolving var() here keeps theme tokens out of the rasterizer ABI.
+pub fn captureDeclarations(self: *StyleManager, arena: Allocator, el: *Element) ![]const CaptureStyle.Declaration {
+    _ = try self.renderStyle(el);
+    const own = self.capture.ownProps(self.arena.allocator(), el, self.frame);
+    var declarations: std.ArrayList(CaptureStyle.Declaration) = .empty;
+    inline for (CaptureStyle.Declared.names) |name| {
+        if (@field(own, name)) |raw| {
+            if (try self.resolveCaptureValue(arena, el, raw, 0)) |value| {
+                try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+            }
+        }
+    }
+    return declarations.items;
+}
+
+fn resolveCaptureValue(self: *StyleManager, arena: Allocator, el: *Element, raw: []const u8, depth: u8) !?[]const u8 {
+    if (depth >= 16 or raw.len > 65536) return null;
+    if (std.mem.find(u8, raw, "var(") == null) return raw;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var rest = raw;
+    while (std.mem.find(u8, rest, "var(")) |start| {
+        try out.writer.writeAll(rest[0..start]);
+        var nesting: usize = 1;
+        var end = start + 4;
+        var comma: ?usize = null;
+        while (end < rest.len and nesting > 0) : (end += 1) {
+            if (rest[end] == '(') nesting += 1;
+            if (rest[end] == ')') nesting -= 1;
+            if (rest[end] == ',' and nesting == 1 and comma == null) comma = end;
+        }
+        if (nesting != 0) return null;
+        const name = std.mem.trim(u8, rest[start + 4 .. comma orelse (end - 1)], &std.ascii.whitespace);
+        if (!isCustomProperty(name)) return null;
+        const fallback = if (comma) |c| std.mem.trim(u8, rest[c + 1 .. end - 1], &std.ascii.whitespace) else null;
+        const value = self.customPropertyValue(el, .wrap(name)) orelse fallback orelse return null;
+        const resolved = try self.resolveCaptureValue(arena, el, value, depth + 1) orelse return null;
+        try out.writer.writeAll(resolved);
+        if (out.written().len > 65536) return null;
+        rest = rest[end..];
+    }
+    try out.writer.writeAll(rest);
+    return out.written();
+}
+
 fn computedFontSizeAt(self: *StyleManager, element: ?*Element, depth: u8) f64 {
     if (depth >= MAX_FONT_ANCESTOR_DEPTH) {
         return DEFAULT_FONT_SIZE;
@@ -1797,6 +2042,49 @@ fn parseFontSize(self: *StyleManager, raw: []const u8, parent: ?*Element, depth:
 }
 
 const testing = @import("../testing.zig");
+test "StyleManager: painting is lazy and follows stylesheet mutations" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const sm = &frame._style_manager;
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const body = (try doc.createElement("body", null, frame)).asNode();
+    _ = try html.appendChild(body, frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<p class=\"card\" style=\"color: blue\"><span style=\"font-size: 150%\">text</span></p>");
+    const card = body.firstChild().?.as(Element);
+    const child = card.asNode().firstChild().?.as(Element);
+    const style = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
+    try style.asNode().setTextContent("@layer theme { .card { color: RED !important; font-size: 20px; background-color: #123; text-align: center } }", frame);
+    _ = try body.appendChild(style.asNode(), frame);
+
+    try testing.expectEqual(false, sm.isHidden(card, .{}));
+    try testing.expectEqual(false, sm.paint_enabled);
+    try testing.expectEqual(0, sm.paint.class_rules.count());
+    const painted = try sm.renderStyle(card);
+    try testing.expectEqual(@as(?u32, 0xff0000), painted.color);
+    try testing.expectEqual(@as(?f32, 20), painted.font_size);
+    try testing.expectEqual(0xff112233, painted.background);
+    try testing.expectEqual(.center, painted.text_align);
+    const inherited = try sm.renderStyle(child);
+    try testing.expectEqual(@as(?u32, 0xff0000), inherited.color);
+    try testing.expectEqual(@as(?f32, 30), inherited.font_size);
+    try testing.expectEqual(0, inherited.background); // background is not inherited
+
+    const sheet = style._sheet orelse return error.NoSheet;
+    _ = try sheet.insertRule(".card { color: green !important; font-size: 24px }", 1, frame);
+    // Important layered declarations still outrank unlayered ones.
+    try testing.expectEqual(@as(?u32, 0xff0000), (try sm.renderStyle(child)).color);
+    try testing.expectEqual(@as(?f32, 36), (try sm.renderStyle(child)).font_size);
+    try child.setStyle("color: black !important; font-size: 2em; font-weight: normal; font-style: italic; font-family: monospace", frame);
+    const changed = try sm.renderStyle(child);
+    try testing.expectEqual(@as(?u32, 0), changed.color);
+    try testing.expectEqual(@as(?f32, 48), changed.font_size);
+    try testing.expectEqual(@as(?bool, false), changed.bold);
+    try testing.expectEqual(@as(?bool, true), changed.italic);
+    try testing.expectEqual(@as(?bool, true), changed.mono);
+}
+
 test "StyleManager: important cascade across external sheets, inline styles and layers" {
     try testing.htmlRunner("css/important_cascade.html", .{ .load_resources = .{ .stylesheet = true } });
 }
@@ -2007,7 +2295,7 @@ test "StyleManager: inlineDeclared: scan matches the parsed style object" {
     );
     const expected = [_]Declarations{
         .{ .visibility = .{ .display = .none } },
-        .{ .visibility = .{ .display = .none } },
+        .{ .visibility = .{ .display = .none }, .paint = .{ .color = 0xff0000 } },
         .{ .visibility = .{ .display = .none } },
         .{ .visibility = .{ .display = .other } },
         .{ .visibility = .{ .display = .none, .visibility_hidden = true } },
@@ -2035,13 +2323,17 @@ test "StyleManager: inlineDeclared: scan matches the parsed style object" {
         const el = node.is(Element) orelse continue;
         // std's expectEqual: testing's can't compare an optional struct
         const scanned = inlineDeclared(Declarations, el, frame).props(.any);
-        try std.testing.expectEqual(expected[i], scanned);
+        var expected_declarations = expected[i];
+        // Raw capture properties are checked against the materialized CSSOM
+        // below; these expectations cover the parsed headless/paint values.
+        expected_declarations.capture = scanned.capture;
+        try std.testing.expectEqual(expected_declarations, scanned);
         try std.testing.expectEqual(expected[i].visibility, inlineDeclared(Visibility.Declared, el, frame).props(.any));
         try std.testing.expectEqual(expected[i].geometry, inlineDeclared(Geometry.Declared, el, frame).props(.any));
         // scanning never creates the style object
         try testing.expectEqual(null, el.existingStyle(frame));
         const materialized = extractDeclared(Declarations, try el.getOrCreateStyle(frame)).props(.any);
-        try std.testing.expectEqual(expected[i], materialized);
+        try std.testing.expectEqualDeep(scanned, materialized);
         i += 1;
     }
     try testing.expectEqual(expected.len, i);
@@ -2308,4 +2600,40 @@ test "StyleManager: ruleInserted: append joins the buckets without a rebuild" {
     _ = try sheet.insertRule("@media (min-width: 1px) { .c { display: block } }", 4, frame);
     try testing.expectEqual(true, sm.dirty);
     try testing.expectEqual(false, sm.isHidden(c, .{}));
+}
+
+test "StyleManager: capture layout cascade resolves theme variables and mutations" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const doc = frame.window._document;
+    const html = try doc.createElement("html", null, frame);
+    _ = try doc.asNode().appendChild(html.asNode(), frame);
+    const body = try doc.createElement("body", null, frame);
+    _ = try html.asNode().appendChild(body.asNode(), frame);
+    const sheet = try doc.createElement("style", null, frame);
+    try sheet.asNode().setTextContent(":root { --primary: rgb(34, 120, 210); --space: 12px; --cyclic: var(--cyclic); } .card { display: flex; padding: var(--space); gap: 8px; background-color: var(--primary); } .card { padding-left: 24px !important; } @media (min-width: 500px) { .card { flex-direction: row; } }", frame);
+    _ = try body.asNode().appendChild(sheet.asNode(), frame);
+    const card = try doc.createElement("div", null, frame);
+    try card.setAttribute(.wrap("class"), .wrap("card"), frame);
+    try card.setAttribute(.wrap("style"), .wrap("padding-left: 2px; width: var(--missing, 50%); height: var(--cyclic)"), frame);
+    _ = try body.asNode().appendChild(card.asNode(), frame);
+    const sm = &frame._style_manager;
+    const declarations = try sm.captureDeclarations(testing.arena_allocator, card);
+    const S = struct {
+        fn value(ds: []const CaptureStyle.Declaration, name: []const u8) ?[]const u8 {
+            for (ds) |d| if (std.mem.eql(u8, d.name[0..d.name_len], name)) return d.value[0..d.value_len];
+            return null;
+        }
+    };
+    try testing.expectEqual("flex", S.value(declarations, "display").?);
+    try testing.expectEqual("12px", S.value(declarations, "padding-top").?);
+    try testing.expectEqual("24px", S.value(declarations, "padding-left").?);
+    try testing.expectEqual("rgb(34, 120, 210)", S.value(declarations, "background-color").?);
+    try testing.expectEqual("50%", S.value(declarations, "width").?);
+    try testing.expectEqual(true, S.value(declarations, "height") == null);
+    try card.setAttribute(.wrap("style"), .wrap("--space: 20px; --primary: #ff5500; padding-left: 4px !important"), frame);
+    const changed = try sm.captureDeclarations(testing.arena_allocator, card);
+    try testing.expectEqual("20px", S.value(changed, "padding-top").?);
+    try testing.expectEqual("4px", S.value(changed, "padding-left").?);
+    try testing.expectEqual("#ff5500", S.value(changed, "background-color").?);
 }

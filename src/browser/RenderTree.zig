@@ -47,6 +47,8 @@ pub const State = struct {
 state: State,
 frame: *Frame,
 skipped: ?Skipped = null,
+// Painted captures include decorative SVGs and aria-hidden elements.
+visual: bool = false,
 
 pub const Skipped = struct {
     allocator: std.mem.Allocator,
@@ -178,7 +180,7 @@ pub fn classify(self: *const RenderTree, node: *Node, opts: ClassifyOpts) ?Child
 }
 
 fn display(self: *const RenderTree, el: *Element, is_slotted: bool) ?StyleManager.Display {
-    const d = visibleDisplay(el, self.frame) orelse {
+    const d = visibleDisplay(el, self.frame, self.visual) orelse {
         if (el.asNode() != self.state.root) {
             return null;
         }
@@ -193,9 +195,9 @@ fn display(self: *const RenderTree, el: *Element, is_slotted: bool) ?StyleManage
 
 /// The element's own display when it renders; null when it doesn't. Own
 /// state only: ancestors are handled by not descending into them.
-fn visibleDisplay(el: *Element, frame: *Frame) ?StyleManager.Display {
+fn visibleDisplay(el: *Element, frame: *Frame, visual: bool) ?StyleManager.Display {
     const tag = el.getTag();
-    if (tag.isMetadata() or tag == .svg) {
+    if (tag.isMetadata() or (!visual and tag == .svg)) {
         return null;
     }
 
@@ -204,14 +206,14 @@ fn visibleDisplay(el: *Element, frame: *Frame) ?StyleManager.Display {
     if (d == .none) {
         return null;
     }
-    if (el.getAttributeInterned("aria-hidden")) |v| {
+    if (!visual) if (el.getAttributeInterned("aria-hidden")) |v| {
         if (std.ascii.eqlIgnoreCase(v, "true")) return null;
-    }
+    };
     return d;
 }
 
 fn isVisibleElement(el: *Element, frame: *Frame) bool {
-    return visibleDisplay(el, frame) != null;
+    return visibleDisplay(el, frame, false) != null;
 }
 
 fn isSignificantText(node: *Node) bool {

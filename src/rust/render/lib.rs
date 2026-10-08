@@ -16,11 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Text-only page rasterizer behind `Page.captureScreenshot` and
-//! `--dump png`. Lightpanda has no layout engine, so a "screenshot" is the
-//! page's text content flowed into blocks — the same content the markdown
-//! dump produces — set with parley (line breaking, shaping, bidi), outlined
-//! with skrifa and filled by tiny-skia.
+//! Lightweight page rasterizer behind `Page.captureScreenshot` and
+//! `--dump png`. On-demand CSS boxes are laid out with Taffy in scene.rs;
+//! text is shaped by Parley, outlined by skrifa and painted with tiny-skia.
+//! The separate text-column layout remains available for PDF exports.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -38,6 +37,8 @@ use skrifa::raw::TableProvider;
 use skrifa::string::StringId;
 use skrifa::{GlyphId, MetadataProvider};
 use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, Rect, Transform};
+
+mod scene;
 
 // ---------------------------------------------------------------------------
 // C ABI — mirrored by src/browser/screenshot.zig.
@@ -72,6 +73,9 @@ pub struct LpSpan {
     /// pdf.zig maps it onto the exported clusters.
     pub href: *const u8,
     pub href_len: usize,
+    /// Negative size / zero weight keeps the semantic block's default.
+    pub font_size: f32,
+    pub font_weight: u16,
 }
 
 #[repr(C)]
@@ -87,6 +91,10 @@ pub struct LpBlock {
     pub list_depth: u8,
     pub quote_depth: u8,
     pub flags: u8,
+    /// 0xAARRGGBB, transparent by default.
+    pub background: u32,
+    /// 0 left, 1 center, 2 right, 3 justify.
+    pub text_align: u8,
 }
 
 /// The bytes belong to the caller and must outlive the renderer and every
@@ -277,6 +285,8 @@ pub struct LpAbi {
     pub span_color: u32,
     pub span_href: u32,
     pub span_href_len: u32,
+    pub span_font_size: u32,
+    pub span_font_weight: u32,
 
     pub block_size: u32,
     pub block_align: u32,
@@ -289,6 +299,8 @@ pub struct LpAbi {
     pub block_list_depth: u32,
     pub block_quote_depth: u32,
     pub block_flags: u32,
+    pub block_background: u32,
+    pub block_text_align: u32,
 
     pub opts_size: u32,
     pub opts_align: u32,
@@ -420,6 +432,8 @@ pub unsafe extern "C" fn lp_render_abi(out: *mut LpAbi) {
         span_color: offset_of!(LpSpan, color) as u32,
         span_href: offset_of!(LpSpan, href) as u32,
         span_href_len: offset_of!(LpSpan, href_len) as u32,
+        span_font_size: offset_of!(LpSpan, font_size) as u32,
+        span_font_weight: offset_of!(LpSpan, font_weight) as u32,
 
         block_size: size_of::<LpBlock>() as u32,
         block_align: align_of::<LpBlock>() as u32,
@@ -432,6 +446,8 @@ pub unsafe extern "C" fn lp_render_abi(out: *mut LpAbi) {
         block_list_depth: offset_of!(LpBlock, list_depth) as u32,
         block_quote_depth: offset_of!(LpBlock, quote_depth) as u32,
         block_flags: offset_of!(LpBlock, flags) as u32,
+        block_background: offset_of!(LpBlock, background) as u32,
+        block_text_align: offset_of!(LpBlock, text_align) as u32,
 
         opts_size: size_of::<LpRenderOpts>() as u32,
         opts_align: align_of::<LpRenderOpts>() as u32,
@@ -916,6 +932,8 @@ unsafe fn blocks_from_ffi<'a>(blocks: *const LpBlock, blocks_len: usize) -> Opti
                 text,
                 flags: s.flags,
                 color: s.color,
+                font_size: s.font_size,
+                font_weight: s.font_weight,
             });
         }
         let marker =
@@ -926,6 +944,8 @@ unsafe fn blocks_from_ffi<'a>(blocks: *const LpBlock, blocks_len: usize) -> Opti
             list_depth: b.list_depth,
             quote_depth: b.quote_depth,
             flags: b.flags,
+            background: b.background,
+            text_align: b.text_align,
             marker,
             spans: out_spans,
         });
@@ -958,6 +978,8 @@ struct Span<'a> {
     text: &'a str,
     flags: u32,
     color: u32,
+    font_size: f32,
+    font_weight: u16,
 }
 
 struct Block<'a> {
@@ -966,12 +988,14 @@ struct Block<'a> {
     list_depth: u8,
     quote_depth: u8,
     flags: u8,
+    background: u32,
+    text_align: u8,
     marker: &'a str,
     spans: Vec<Span<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Rgb(u8, u8, u8);
+struct Rgb(u8, u8, u8, u8);
 
 impl Rgb {
     fn packed(self) -> u32 {
@@ -984,9 +1008,9 @@ const PAGE_MARGIN: f32 = 16.0;
 const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 20.0;
 const PRE_PAD: f32 = 8.0;
-const TEXT_COLOR: Rgb = Rgb(0x1f, 0x1f, 0x1f);
-const RULE_COLOR: Rgb = Rgb(0xcc, 0xcc, 0xcc);
-const PRE_BG: Rgb = Rgb(0xf4, 0xf4, 0xf4);
+const TEXT_COLOR: Rgb = Rgb(0x1f, 0x1f, 0x1f, 255);
+const RULE_COLOR: Rgb = Rgb(0xcc, 0xcc, 0xcc, 255);
+const PRE_BG: Rgb = Rgb(0xf4, 0xf4, 0xf4, 255);
 /// Device pixels per side. Chrome's own full-page captures top out around here.
 const MAX_RASTER_DIM: u64 = 16384;
 /// Device pixels in total, 4 bytes each: a 256MB ceiling on the pixmap. A 4K
@@ -1054,6 +1078,7 @@ pub(crate) struct Placed {
     marker: Option<Marker>,
     quote_bars: u8,
     quote_x: f32,
+    background: u32,
 }
 
 pub(crate) struct Marker {
@@ -1206,6 +1231,7 @@ impl Renderer {
                     marker: None,
                     quote_bars: 0,
                     quote_x,
+                    background: block.background,
                 });
                 y += 1.0;
                 continue;
@@ -1250,11 +1276,20 @@ impl Renderer {
                     )));
                     props.push(StyleProperty::FontSize(size * 0.9));
                 }
+                if span.font_size >= 0.0 && span.font_size.is_finite() {
+                    props.push(StyleProperty::FontSize(span.font_size.min(4096.0)));
+                }
+                if span.font_weight != 0 {
+                    props.push(StyleProperty::FontWeight(FontWeight::new(
+                        span.font_weight as f32,
+                    )));
+                }
                 if span.flags & SPAN_HAS_COLOR != 0 {
                     let c = Rgb(
                         (span.color >> 16) as u8,
                         (span.color >> 8) as u8,
                         span.color as u8,
+                        255,
                     );
                     props.push(StyleProperty::Brush(c));
                     props.push(StyleProperty::UnderlineBrush(Some(c)));
@@ -1267,7 +1302,15 @@ impl Renderer {
             let (mut layout, _) = builder.build();
             let pad = if is_pre { PRE_PAD } else { 0.0 };
             layout.break_all_lines(Some(((content_w - indent - 2.0 * pad) * scale).max(1.0)));
-            layout.align(Alignment::Start, AlignmentOptions::default());
+            layout.align(
+                match block.text_align {
+                    1 => Alignment::Center,
+                    2 => Alignment::End,
+                    3 => Alignment::Justify,
+                    _ => Alignment::Start,
+                },
+                AlignmentOptions::default(),
+            );
 
             let marker = if block.marker.is_empty() {
                 None
@@ -1292,6 +1335,7 @@ impl Renderer {
                 marker,
                 quote_bars: block.quote_depth,
                 quote_x,
+                background: block.background,
             });
             y += h + 2.0 * pad;
         }
@@ -1338,6 +1382,24 @@ impl Renderer {
             if oy > ph as f32 {
                 break;
             }
+            if p.background >> 24 != 0 {
+                paint.set_color_rgba8(
+                    (p.background >> 16) as u8,
+                    (p.background >> 8) as u8,
+                    p.background as u8,
+                    (p.background >> 24) as u8,
+                );
+                let pad = if p.kind == BLOCK_PRE {
+                    PRE_PAD * scale
+                } else {
+                    0.0
+                };
+                let x = p.x * scale - pad;
+                let w = (opts.width as f32 - PAGE_MARGIN) * scale - x;
+                if let Some(r) = Rect::from_xywh(x, oy - pad, w, p.layout.height() + 2.0 * pad) {
+                    pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                }
+            }
             match p.kind {
                 BLOCK_RULE => {
                     paint.set_color_rgba8(RULE_COLOR.0, RULE_COLOR.1, RULE_COLOR.2, 255);
@@ -1348,16 +1410,18 @@ impl Renderer {
                     continue;
                 }
                 BLOCK_PRE => {
-                    paint.set_color_rgba8(PRE_BG.0, PRE_BG.1, PRE_BG.2, 255);
-                    let x0 = (p.x - PRE_PAD) * scale;
-                    let w = (opts.width as f32 - PAGE_MARGIN) * scale - x0;
-                    if let Some(r) = Rect::from_xywh(
-                        x0,
-                        oy - PRE_PAD * scale,
-                        w,
-                        p.layout.height() + 2.0 * PRE_PAD * scale,
-                    ) {
-                        pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                    if p.background >> 24 == 0 {
+                        paint.set_color_rgba8(PRE_BG.0, PRE_BG.1, PRE_BG.2, 255);
+                        let x0 = (p.x - PRE_PAD) * scale;
+                        let w = (opts.width as f32 - PAGE_MARGIN) * scale - x0;
+                        if let Some(r) = Rect::from_xywh(
+                            x0,
+                            oy - PRE_PAD * scale,
+                            w,
+                            p.layout.height() + 2.0 * PRE_PAD * scale,
+                        ) {
+                            pixmap.fill_rect(r, &paint, Transform::identity(), None);
+                        }
                     }
                 }
                 _ => {}
@@ -1421,13 +1485,21 @@ impl Renderer {
         for line in layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(gr) = item {
-                    self.draw_glyph_run(pixmap, &gr, ox, oy);
+                    self.draw_glyph_run(pixmap, &gr, ox, oy, None, 1.0);
                 }
             }
         }
     }
 
-    fn draw_glyph_run(&mut self, pixmap: &mut Pixmap, gr: &GlyphRun<Rgb>, ox: f32, oy: f32) {
+    fn draw_glyph_run(
+        &mut self,
+        pixmap: &mut Pixmap,
+        gr: &GlyphRun<Rgb>,
+        ox: f32,
+        oy: f32,
+        mask: Option<&tiny_skia::Mask>,
+        alpha: f32,
+    ) {
         let run = gr.run();
         let font = run.font();
         let font_size = run.font_size();
@@ -1454,7 +1526,12 @@ impl Renderer {
         let style = gr.style();
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        paint.set_color_rgba8(style.brush.0, style.brush.1, style.brush.2, 255);
+        paint.set_color_rgba8(
+            style.brush.0,
+            style.brush.1,
+            style.brush.2,
+            (alpha.clamp(0.0, 1.0) * style.brush.3 as f32).round() as u8,
+        );
 
         let baseline = oy + gr.baseline();
         let mut x = ox + gr.offset();
@@ -1483,7 +1560,7 @@ impl Renderer {
                 // Outlines are y-up and in font units; scale and flip them
                 // onto the pixmap.
                 let t = Transform::from_row(scale, 0.0, skew * scale, -scale, gx, gy);
-                pixmap.fill_path(path, &paint, FillRule::Winding, t, None);
+                pixmap.fill_path(path, &paint, FillRule::Winding, t, mask);
             }
         }
 
@@ -1501,10 +1578,15 @@ impl Renderer {
             let off = d.offset.unwrap_or(default_off);
             let sz = d.size.unwrap_or(default_size).max(1.0);
             let mut p2 = Paint::default();
-            p2.set_color_rgba8(d.brush.0, d.brush.1, d.brush.2, 255);
+            p2.set_color_rgba8(
+                d.brush.0,
+                d.brush.1,
+                d.brush.2,
+                (alpha.clamp(0.0, 1.0) * d.brush.3 as f32).round() as u8,
+            );
             if let Some(r) = Rect::from_xywh(x0, (baseline - off).round(), gr.advance(), sz.round())
             {
-                pixmap.fill_rect(r, &p2, Transform::identity(), None);
+                pixmap.fill_rect(r, &p2, Transform::identity(), mask);
             }
         }
     }

@@ -1,0 +1,63 @@
+name: QA native capture builds
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['src/**', 'tools/**', 'build.zig*', 'Makefile', '.github/actions/install/**', '.github/workflows/qa-capture-builds.yml']
+  push:
+    branches: [main]
+    paths: ['src/**', 'tools/**', 'build.zig*', 'Makefile', '.github/actions/install/**', '.github/workflows/qa-capture-builds.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x86_64
+            bundle: linux-x64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: aarch64
+            bundle: linux-arm64
+          - runner: macos-14
+            os: macos
+            arch: aarch64
+            bundle: darwin-arm64
+          - runner: macos-15-intel
+            os: macos
+            arch: x86_64
+            bundle: darwin-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      LIGHTPANDA_DISABLE_TELEMETRY: true
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/install
+        with:
+          os: ${{ matrix.os }}
+          arch: ${{ matrix.arch }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Build native QA bundle
+        run: node tools/build-qa.mjs --output qa-dist/${{ matrix.bundle }}
+      - name: Verify PNG, video and GIF recording
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = linux ]; then sudo apt-get install -y ffmpeg; else brew install ffmpeg; fi
+          node --test tools/capture.test.mjs
+          node tools/capture-smoke.mjs qa-dist/${{ matrix.bundle }}/lightpanda
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: lightpanda-qa-${{ matrix.bundle }}
+          path: qa-dist/${{ matrix.bundle }}/
+          retention-days: 14

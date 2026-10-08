@@ -37,6 +37,7 @@ const Build = blk: {
 pub fn build(b: *Build) !void {
     const optimize = b.standardOptimizeOption(.{});
     const requested_target = b.standardTargetOptions(.{});
+    const strip = b.option(bool, "strip", "Omit debug information from the binary") orelse false;
 
     const enable_tsan = b.option(bool, "tsan", "Enable Thread Sanitizer") orelse false;
     const enable_asan = b.option(bool, "asan", "Enable Address Sanitizer") orelse false;
@@ -109,6 +110,7 @@ pub fn build(b: *Build) !void {
         .root_source_file = b.path("src/lightpanda.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .link_libcpp = true,
         .sanitize_c = enable_csan,
@@ -157,6 +159,7 @@ pub fn build(b: *Build) !void {
         .target = target,
         .optimize = optimize,
         .use_llvm = use_llvm,
+        .strip = strip,
         .orderfile = orderfile,
         .sanitize_c = enable_csan,
         .sanitize_thread = enable_tsan,
@@ -228,6 +231,7 @@ const ExeConfig = struct {
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     use_llvm: bool,
+    strip: bool,
     orderfile: ?[]const u8,
     sanitize_c: ?std.zig.SanitizeC,
     sanitize_thread: bool,
@@ -241,6 +245,7 @@ fn addExe(b: *Build, config: ExeConfig, name: []const u8, check_name: []const u8
             .root_source_file = b.path(root_source_file),
             .target = config.target,
             .optimize = config.optimize,
+            .strip = config.strip,
             .sanitize_c = config.sanitize_c,
             .sanitize_thread = config.sanitize_thread,
             .imports = &.{

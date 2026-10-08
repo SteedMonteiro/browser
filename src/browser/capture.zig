@@ -1,0 +1,152 @@
+// Copyright (C) 2023-2026  Lightpanda (Selecy SAS)
+//
+// Francis Bouvier <francis@lightpanda.io>
+// Pierre Tachoire <pierre@lightpanda.io>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Composed DOM snapshot for the on-demand CSS box renderer. No persistent
+// layout tree or animation ticker is added to ordinary browser automation.
+const std = @import("std");
+const Frame = @import("Frame.zig");
+const RenderTree = @import("RenderTree.zig");
+const CaptureStyle = @import("CaptureStyle.zig");
+const Node = @import("webapi/Node.zig");
+const Element = @import("webapi/Element.zig");
+const Slot = @import("webapi/element/html/Slot.zig");
+
+// C ABI mirrored in rust/render/scene.rs. Parents precede children; 0 is
+// a synthetic document root. kind: 0 element, 1 text, 2 serialized SVG.
+pub const Box = extern struct {
+    parent: u32,
+    kind: u32,
+    tag: [*]const u8,
+    tag_len: usize,
+    text: [*]const u8,
+    text_len: usize,
+    declarations: [*]const CaptureStyle.Declaration,
+    declarations_len: usize,
+};
+
+pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) ![]const Box {
+    const tree: RenderTree = .{ .frame = frame, .state = state, .visual = true };
+    var boxes: std.ArrayList(Box) = .empty;
+    try boxes.append(arena, .{ .parent = 0, .kind = 0, .tag = "document", .tag_len = 8, .text = "", .text_len = 0, .declarations = &.{}, .declarations_len = 0 });
+    const Entry = struct { parent: u32, iter: RenderTree.Slotted };
+    var stack: std.ArrayList(Entry) = .empty;
+    if (state.root._type == .document or state.root._type == .document_fragment) {
+        try stack.append(arena, .{ .parent = 0, .iter = .init(tree.children(state.root, false)) });
+    } else {
+        // A one-node iterator preserves the requested root and pruning rules.
+        var it = tree.children(state.root.parentNode() orelse state.root, false);
+        it.next_node = state.root;
+        try stack.append(arena, .{ .parent = 0, .iter = .init(it) });
+    }
+    while (stack.items.len > 0) {
+        const entry = &stack.items[stack.items.len - 1];
+        const child = entry.iter.next() orelse {
+            _ = stack.pop();
+            continue;
+        };
+        const parent = entry.parent;
+        if (stack.items.len == 1 and state.root._type != .document and state.root._type != .document_fragment) entry.iter.fallback.next_node = null;
+        if (boxes.items.len >= 65536 or stack.items.len >= 256) return error.CaptureTreeLimit;
+        switch (child.what) {
+            .text => |text| try boxes.append(arena, .{ .parent = parent, .kind = 1, .tag = "", .tag_len = 0, .text = text.ptr, .text_len = text.len, .declarations = &.{}, .declarations_len = 0 }),
+            .element => |display| {
+                const el = child.node.subtype(Element);
+                const owner = el.ownerFrame(frame) orelse frame;
+                const declarations = try owner._style_manager.captureDeclarations(arena, el);
+                const tag = el.getTagNameLower();
+                var text: []const u8 = "";
+                var kind: u32 = 0;
+                var replaced = false;
+                if (el.getTag() == .svg) {
+                    var aw: std.Io.Writer.Allocating = .init(arena);
+                    try el.getOuterHTML(&aw.writer, owner);
+                    text = aw.written();
+                    kind = 2;
+                    replaced = true;
+                } else if (el.is(Element.Html.Input)) |input| {
+                    text = input.getRedactedValue();
+                    if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
+                    replaced = true;
+                } else if (el.is(Element.Html.TextArea)) |area| {
+                    text = area.getValue();
+                    if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
+                    replaced = true;
+                } else if (el.getTag() == .img) {
+                    text = el.getAttributeInterned("alt") orelse "";
+                    replaced = true;
+                }
+                // SVG and replaced-element dimensions often live in attributes.
+                var attrs: std.ArrayList(CaptureStyle.Declaration) = .empty;
+                if (replaced) inline for (.{ "width", "height" }) |name| {
+                    if (el.getAttributeInterned(name)) |value| try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+                };
+                try attrs.appendSlice(arena, declarations);
+                const index: u32 = @intCast(boxes.items.len);
+                try boxes.append(arena, .{ .parent = parent, .kind = kind, .tag = tag.ptr, .tag_len = tag.len, .text = text.ptr, .text_len = text.len, .declarations = attrs.items.ptr, .declarations_len = attrs.items.len });
+                if (!replaced) {
+                    const iter = if (el.is(Slot)) |slot| tree.slotted(slot) else RenderTree.Slotted.init(tree.content(el, display == .flex or display == .grid));
+                    try stack.append(arena, .{ .parent = index, .iter = iter });
+                }
+            },
+        }
+        if (state.root._type != .document and state.root._type != .document_fragment and stack.items.len == 1) break;
+    }
+    return boxes.items;
+}
+
+const testing = @import("../testing.zig");
+extern "c" fn lp_scene_abi(out: [*]u32) void;
+
+test "browser.capture: rust ABI" {
+    var got: [16]u32 = undefined;
+    lp_scene_abi(&got);
+    const expected = [_]u32{
+        @sizeOf(Box),                      @alignOf(Box),                      @offsetOf(Box, "parent"),                    @offsetOf(Box, "kind"),                          @offsetOf(Box, "tag"),                        @offsetOf(Box, "tag_len"),                        @offsetOf(Box, "text"), @offsetOf(Box, "text_len"), @offsetOf(Box, "declarations"), @offsetOf(Box, "declarations_len"),
+        @sizeOf(CaptureStyle.Declaration), @alignOf(CaptureStyle.Declaration), @offsetOf(CaptureStyle.Declaration, "name"), @offsetOf(CaptureStyle.Declaration, "name_len"), @offsetOf(CaptureStyle.Declaration, "value"), @offsetOf(CaptureStyle.Declaration, "value_len"),
+    };
+    try testing.expectEqualSlices(u32, &expected, &got);
+}
+
+test "browser.capture: composed boxes include decorative SVG and current form values" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const doc = frame.window._document;
+    const root = try doc.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, root.asNode(),
+        \\<div style="display:flex;gap:12px"><span>Label</span><svg aria-hidden="true" width="16" height="16"><path d="M0 0 L16 16"/></svg><input placeholder="Email"><div style="display:none">hidden</div></div><p aria-hidden="true">Decoration</p>
+    );
+    const boxes = try collect(testing.arena_allocator, .{ .root = root.asNode() }, frame);
+    var svgs: usize = 0;
+    var input: ?*Element = null;
+    var decoration = false;
+    for (boxes) |b| {
+        if (b.kind == 2) svgs += 1;
+        if (std.mem.eql(u8, b.text[0..b.text_len], "Decoration")) decoration = true;
+        try testing.expectEqual(false, std.mem.eql(u8, b.text[0..b.text_len], "hidden"));
+    }
+    try testing.expectEqual(1, svgs);
+    try testing.expectEqual(true, decoration);
+    input = root.asNode().firstChild().?.lastChild().?.previousSibling().?.is(Element);
+    try input.?.is(Element.Html.Input).?.setValue("updated@studio.dev", frame);
+    const updated = try collect(testing.arena_allocator, .{ .root = root.asNode() }, frame);
+    var found = false;
+    for (updated) |b| if (std.mem.eql(u8, b.text[0..b.text_len], "updated@studio.dev")) {
+        found = true;
+    };
+    try testing.expectEqual(true, found);
+}

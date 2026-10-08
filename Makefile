@@ -10,6 +10,13 @@ F=
 #   ZIGFLAGS=-Ddev_fast=false make test
 ZIGFLAGS ?=
 
+# The generator runs only during the build. Keep a release profile so its
+# snapshot has the same API layout as the optimized browser.
+SNAPSHOT_OPTIMIZE ?= fast
+ifeq ($(filter $(SNAPSHOT_OPTIMIZE),fast safe small),)
+$(error SNAPSHOT_OPTIMIZE must be fast, safe or small to match the release API layout)
+endif
+
 # OS and ARCH
 kernel = $(shell uname -ms)
 ifeq ($(kernel), Darwin arm64)
@@ -99,8 +106,8 @@ endif
 
 ## Build v8 snapshot
 build-v8-snapshot:
-	@printf "\033[36mBuilding v8 snapshot (release safe)...\033[0m\n"
-	@$(ZIG) build $(ZIGFLAGS) -Doptimize=fast snapshot_creator -- src/snapshot.bin || (printf "\033[31mBuild ERROR\033[0m\n"; exit 1;)
+	@printf "\033[36mBuilding v8 snapshot (%s)...\033[0m\n" "$(SNAPSHOT_OPTIMIZE)"
+	@$(ZIG) build $(ZIGFLAGS) -Doptimize=$(SNAPSHOT_OPTIMIZE) snapshot_creator -- src/snapshot.bin || (printf "\033[31mBuild ERROR\033[0m\n"; exit 1;)
 	@printf "\033[32mBuild OK\033[0m\n"
 
 ## Build in release-fast mode

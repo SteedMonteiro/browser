@@ -1170,7 +1170,7 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
     const width = viewport.width;
     const height = viewport.height;
 
-    // Full-page height as our text rendering lays it out, so a fullPage
+    // Full-page height as the native CSS renderer lays it out, so a fullPage
     // screenshot (getLayoutMetrics → captureScreenshot) is consistent.
     const content_height: u32 = blk: {
         const bc = cmd.browser_context orelse break :blk height;

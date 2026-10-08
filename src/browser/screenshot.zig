@@ -27,6 +27,7 @@ const Frame = @import("Frame.zig");
 const Viewport = @import("Viewport.zig");
 const RenderTree = @import("RenderTree.zig");
 const StyleManager = @import("StyleManager.zig");
+const capture = @import("capture.zig");
 
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
@@ -196,7 +197,8 @@ pub fn preparePng(arena: Allocator, state: RenderTree.State, opts: Opts, frame: 
     }
     return .{
         .opts = opts,
-        .blocks = try collect(arena, state, frame),
+        .nodes = try capture.collect(arena, state, frame),
+        .viewport_height = frame.page.getViewport().height,
         .renderer = try rendererFor(frame),
     };
 }
@@ -229,7 +231,8 @@ fn renderFailed(comptime what: []const u8, rc: i32) error{WriteFailed} {
 
 pub const Prepared = struct {
     opts: Opts,
-    blocks: []const LpBlock,
+    viewport_height: u32,
+    nodes: []const capture.Box,
     renderer: *Renderer,
 
     pub fn write(self: *const Prepared, writer: *std.Io.Writer) std.Io.Writer.Error!u32 {
@@ -257,7 +260,7 @@ pub const Prepared = struct {
         const clip = opts.clip orelse Opts.Clip{ .x = 0, .y = 0, .width = 0, .height = 0 };
         var content_height: u32 = 0;
         var sink: Sink = .{ .writer = writer };
-        const rc = lp_render_png(self.renderer, self.blocks.ptr, self.blocks.len, .{
+        const rc = lp_render_scene_png(self.renderer, self.nodes.ptr, self.nodes.len, .{
             .width = opts.width,
             .height = opts.height,
             .clip_x = clip.x,
@@ -266,7 +269,7 @@ pub const Prepared = struct {
             .clip_h = clip.height,
             .scale = opts.scale,
             .flags = flags,
-        }, &content_height, &sink, Sink.write);
+        }, self.viewport_height, &content_height, &sink, Sink.write);
 
         if (rc == RC_OK) {
             return content_height;
@@ -315,6 +318,8 @@ const LpSpan = extern struct {
     color: u32,
     href: [*]const u8,
     href_len: usize,
+    font_size: f32 = -1, // Negative keeps the semantic block's default
+    font_weight: u16 = 0,
 };
 
 pub const LpBlock = extern struct {
@@ -327,6 +332,8 @@ pub const LpBlock = extern struct {
     list_depth: u8,
     quote_depth: u8,
     flags: u8,
+    background: u32 = 0,
+    text_align: StyleManager.TextAlign = .left,
 
     pub const Kind = enum(u8) {
         paragraph = 0,
@@ -479,6 +486,8 @@ const LpAbi = extern struct {
     span_color: u32,
     span_href: u32,
     span_href_len: u32,
+    span_font_size: u32,
+    span_font_weight: u32,
 
     block_size: u32,
     block_align: u32,
@@ -491,6 +500,8 @@ const LpAbi = extern struct {
     block_list_depth: u32,
     block_quote_depth: u32,
     block_flags: u32,
+    block_background: u32,
+    block_text_align: u32,
 
     opts_size: u32,
     opts_align: u32,
@@ -613,6 +624,17 @@ const MUTED_COLOR: u32 = 0x6b6b6b;
 
 extern "c" fn lp_render_new(fonts: [*]const LpFontFile, fonts_len: usize) ?*Renderer;
 extern "c" fn lp_render_free(r: *Renderer) void;
+extern "c" fn lp_render_scene_png(
+    r: *Renderer,
+    blocks: [*]const capture.Box,
+    blocks_len: usize,
+    opts: LpRenderOpts,
+    viewport_height: u32,
+    content_height: *u32,
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, data: [*]const u8, len: usize) callconv(.c) bool,
+) i32;
+
 extern "c" fn lp_render_png(
     r: *Renderer,
     blocks: [*]const LpBlock,
@@ -655,6 +677,11 @@ const Builder = struct {
     text_flags: u32 = 0,
     text_color: u32 = 0,
     text_href: []const u8 = "",
+    text_size: f32 = -1,
+    text_weight: u16 = 0,
+    paint: StyleManager.RenderStyle = .{},
+    background: u32 = 0,
+    text_align: StyleManager.TextAlign = .left,
     has_content: bool = false,
     pending_space: bool = false,
     // Nothing appended since an <a> closed. Adjacent links with no whitespace
@@ -691,6 +718,7 @@ const Builder = struct {
     const Open = struct {
         iter: RenderTree.Slotted,
         epilogue: Epilogue,
+        paint: StyleManager.RenderStyle,
     };
 
     // what follows after the children
@@ -712,32 +740,33 @@ const Builder = struct {
         };
     };
 
-    const Error = Allocator.Error;
+    const Error = Allocator.Error || std.Io.Writer.Error;
 
     fn currentFlags(self: *const Builder) u32 {
         var flags: u32 = 0;
-        if (self.bold > 0) {
+        if (self.paint.bold orelse (self.bold > 0)) {
             flags |= SPAN_BOLD;
         }
-        if (self.italic > 0) {
+        if (self.paint.italic orelse (self.italic > 0)) {
             flags |= SPAN_ITALIC;
         }
-        if (self.underline > 0 or self.link > 0) {
+        if (self.paint.underline orelse (self.underline > 0 or self.link > 0)) {
             flags |= SPAN_UNDERLINE;
         }
-        if (self.mono > 0) {
+        if (self.paint.mono orelse (self.mono > 0)) {
             flags |= SPAN_MONO;
         }
-        if (self.strike > 0) {
+        if (self.paint.strike orelse (self.strike > 0)) {
             flags |= SPAN_STRIKE;
         }
-        if (self.link > 0 or self.muted > 0) {
+        if (self.paint.color != null or self.link > 0 or self.muted > 0) {
             flags |= SPAN_HAS_COLOR;
         }
         return flags;
     }
 
     fn currentColor(self: *const Builder) u32 {
+        if (self.paint.color) |c| return c;
         if (self.link > 0) {
             return LINK_COLOR;
         }
@@ -747,11 +776,17 @@ const Builder = struct {
         return 0;
     }
 
+    fn currentWeight(self: *const Builder) u16 {
+        return if (self.paint.bold) |bold| (if (bold) @as(u16, 700) else 400) else 0;
+    }
+
     fn openBlock(self: *Builder, kind: LpBlock.Kind, level: u8) Error!void {
         try self.closeBlock();
         self.block_open = true;
         self.kind = kind;
         self.level = level;
+        self.background = self.paint.background;
+        self.text_align = self.paint.text_align;
         self.marker = self.pending_marker;
         self.pending_marker = "";
     }
@@ -772,6 +807,8 @@ const Builder = struct {
             .color = self.text_color,
             .href = self.text_href.ptr,
             .href_len = self.text_href.len,
+            .font_size = self.text_size,
+            .font_weight = self.text_weight,
         });
         self.text.clearRetainingCapacity();
     }
@@ -791,6 +828,8 @@ const Builder = struct {
                 .list_depth = self.list_depth,
                 .quote_depth = self.quote_depth,
                 .flags = if (self.tight > 0) BLOCK_TIGHT else 0,
+                .background = self.background,
+                .text_align = self.text_align,
             });
         } else if (self.marker.len > 0) {
             // Empty <li>: keep the marker for whatever block comes next.
@@ -809,12 +848,16 @@ const Builder = struct {
         try self.ensureBlock();
         const flags = self.currentFlags();
         const color = self.currentColor();
-        if (self.text.items.len > 0 and (flags != self.text_flags or color != self.text_color or !std.mem.eql(u8, self.href, self.text_href))) {
+        const size = self.paint.font_size orelse -1;
+        const weight = self.currentWeight();
+        if (self.text.items.len > 0 and (flags != self.text_flags or color != self.text_color or size != self.text_size or weight != self.text_weight or !std.mem.eql(u8, self.href, self.text_href))) {
             try self.flushSpan();
         }
         self.text_flags = flags;
         self.text_color = color;
         self.text_href = self.href;
+        self.text_size = size;
+        self.text_weight = weight;
         try self.text.appendSlice(self.arena, text);
         self.has_content = true;
         self.after_anchor = false;
@@ -840,12 +883,16 @@ const Builder = struct {
         // Same for the link: the gap is part of it only when both sides are
         // the same link, so a hit box never bridges two.
         const href = if (std.mem.eql(u8, self.text_href, self.href)) self.text_href else "";
+        const size = self.paint.font_size orelse -1;
+        const weight = if (self.text_weight == self.currentWeight()) self.text_weight else 0;
 
-        if (flags != self.text_flags or color != self.text_color or !std.mem.eql(u8, href, self.text_href)) {
+        if (flags != self.text_flags or color != self.text_color or size != self.text_size or weight != self.text_weight or !std.mem.eql(u8, href, self.text_href)) {
             try self.flushSpan();
             self.text_flags = flags;
             self.text_color = color;
             self.text_href = href;
+            self.text_size = size;
+            self.text_weight = weight;
         }
         try self.text.append(self.arena, ' ');
     }
@@ -863,12 +910,14 @@ const Builder = struct {
                 try self.renderChild(child);
                 continue;
             }
-            try self.close(self.stack.pop().?.epilogue);
+            const closed = self.stack.pop().?;
+            try self.close(closed.epilogue);
+            self.paint = closed.paint;
         }
     }
 
     fn open(self: *Builder, iter: RenderTree.Slotted, epilogue: Epilogue) Error!void {
-        return self.stack.append(self.arena, .{ .iter = iter, .epilogue = epilogue });
+        return self.stack.append(self.arena, .{ .iter = iter, .epilogue = epilogue, .paint = self.paint });
     }
 
     fn renderChild(self: *Builder, child: RenderTree.Child) Error!void {
@@ -903,6 +952,22 @@ const Builder = struct {
     }
 
     fn renderElement(self: *Builder, el: *Element, display: StyleManager.Display) Error!void {
+        const previous = self.paint;
+        const owner = el.ownerFrame(self.frame) orelse self.frame;
+        self.paint = try owner._style_manager.renderStyle(el);
+        // The block approximation paints transparent descendants on their
+        // enclosing background; it does not allocate a CSS box tree.
+        if (self.paint.background == 0) self.paint.background = previous.background;
+        const depth = self.stack.items.len;
+        try self.renderStyledElement(el, display);
+        if (self.stack.items.len > depth) {
+            self.stack.items[self.stack.items.len - 1].paint = previous;
+        } else {
+            self.paint = previous;
+        }
+    }
+
+    fn renderStyledElement(self: *Builder, el: *Element, display: StyleManager.Display) Error!void {
         const tag = el.getTag();
         const boxed = display == .flex or display == .grid;
 
@@ -1108,6 +1173,36 @@ fn isBlockTag(tag: Element.Tag) bool {
 }
 
 const testing = @import("../testing.zig");
+test "browser.screenshot: CSS text styles reach the painted layout" {
+    defer testing.test_session.closeAllPages();
+    const frame = try testing.createFrame();
+    const div = try frame.document.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, div.asNode(),
+        \\<p style="color: #c00; font-size: 24px; background-color: #def; text-align: right"><b style="font-weight: normal">plain</b><span style="font-size: 50%; font-style: italic; text-decoration-line: underline line-through">small</span></p><p>default</p>
+    );
+    const blocks = try collect(testing.arena_allocator, .{ .root = div.asNode() }, frame);
+    try testing.expectEqual(2, blocks.len);
+    try testing.expectEqual(0xffddeeff, blocks[0].background);
+    try testing.expectEqual(.right, blocks[0].text_align);
+    try testing.expectEqual(0xcc0000, blocks[0].spans[0].color);
+    try testing.expectEqual(24, blocks[0].spans[0].font_size);
+    try testing.expectEqual(400, blocks[0].spans[0].font_weight);
+    try testing.expectEqual(SPAN_HAS_COLOR, blocks[0].spans[0].flags);
+    try testing.expectEqual(12, blocks[0].spans[1].font_size);
+    try testing.expectEqual(SPAN_HAS_COLOR | SPAN_ITALIC | SPAN_UNDERLINE | SPAN_STRIKE, blocks[0].spans[1].flags);
+    try testing.expectEqual(-1, blocks[1].spans[0].font_size);
+    try testing.expectEqual(0, blocks[1].spans[0].flags);
+    var laid = try layout(try rendererFor(frame), blocks, 300, 16);
+    defer laid.deinit();
+    try testing.expectEqual(24, laid.runs()[0].size);
+    try testing.expectEqual(0xcc0000, laid.runs()[0].color);
+    try testing.expectEqual(12, laid.runs()[1].size);
+    try testing.expectEqual(true, laid.runs()[1].underline.enabled != 0);
+    try testing.expectEqual(true, laid.runs()[1].strike.enabled != 0);
+    // The right-aligned first line has a larger origin than the default one.
+    try testing.expect(laid.lines()[0].x + laid.runs()[0].offset > laid.lines()[1].x + laid.runs()[2].offset);
+}
+
 test "browser.screenshot: rust abi matches" {
     var got: LpAbi = undefined;
     lp_render_abi(&got);
@@ -1123,6 +1218,8 @@ test "browser.screenshot: rust abi matches" {
         .span_color = @offsetOf(LpSpan, "color"),
         .span_href = @offsetOf(LpSpan, "href"),
         .span_href_len = @offsetOf(LpSpan, "href_len"),
+        .span_font_size = @offsetOf(LpSpan, "font_size"),
+        .span_font_weight = @offsetOf(LpSpan, "font_weight"),
 
         .block_size = @sizeOf(LpBlock),
         .block_align = @alignOf(LpBlock),
@@ -1135,6 +1232,8 @@ test "browser.screenshot: rust abi matches" {
         .block_list_depth = @offsetOf(LpBlock, "list_depth"),
         .block_quote_depth = @offsetOf(LpBlock, "quote_depth"),
         .block_flags = @offsetOf(LpBlock, "flags"),
+        .block_background = @offsetOf(LpBlock, "background"),
+        .block_text_align = @offsetOf(LpBlock, "text_align"),
 
         .opts_size = @sizeOf(LpRenderOpts),
         .opts_align = @alignOf(LpRenderOpts),
