@@ -2646,11 +2646,11 @@ test "StyleManager: inlineDeclared: scan matches the parsed style object" {
         \\<i style="width: fit-content(10px); position: relative; float: none"></i>
     );
     const expected = [_]Declarations{
-        .{ .visibility = .{ .display = .none } },
-        .{ .visibility = .{ .display = .none }, .paint = .{ .color = 0xff0000 } },
-        .{ .visibility = .{ .display = .none } },
-        .{ .visibility = .{ .display = .other } },
-        .{ .visibility = .{ .display = .none, .visibility_hidden = true } },
+        .{ .visibility = .{ .display = .none, .block_flex_or_grid = false } },
+        .{ .visibility = .{ .display = .none, .block_flex_or_grid = false }, .paint = .{ .color = 0xff0000 } },
+        .{ .visibility = .{ .display = .none, .block_flex_or_grid = false } },
+        .{ .visibility = .{ .display = .other, .block_flex_or_grid = false } },
+        .{ .visibility = .{ .display = .none, .block_flex_or_grid = false, .visibility_hidden = true } },
         .{ .visibility = .{ .opacity_zero = true, .pointer_events_none = true } },
         .{ .visibility = .{ .opacity_zero = false, .pointer_events_none = true } },
         .{ .visibility = .{ .visibility_hidden = true } },

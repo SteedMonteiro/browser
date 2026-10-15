@@ -39,6 +39,7 @@ capture_dir: ?[]const u8 = null,
 capture_final_only: bool = false,
 capture_count: u16 = 0,
 last_frame_id: ?u32 = null,
+with_results: bool,
 
 pub fn captureTo(self: *Trace, path: []const u8, final_only: bool) !void {
     try std.Io.Dir.cwd().createDirPath(lp.io, path);
@@ -77,13 +78,11 @@ pub fn browser(self: *Trace, session: *lp.Session, registry: *lp.NodeRegistry) v
     if (self.last_frame_id) |id| if (session.findFrameByFrameId(id) != null) {
         args.put(a, "frameId", .{ .integer = id }) catch return;
     };
-    const result = lp.tools.call(a, session, registry, "snapshot", .{ .object = args }, .{}) catch null;
+    const result = lp.tools.call(a, session, registry, "snapshot", .{ .object = args }, .{ .source = .script }) catch null;
     const frame = if (self.last_frame_id) |id| session.findFrameByFrameId(id) else session.currentFrame();
     const capture = if (self.capture_final_only) self.captureFrame(a, frame) else null;
     self.write(.{ .type = "browser", .t = self.elapsed(), .diagnostics = diagnostics, .snapshot = if (result) |r| r.text else null, .capture = capture, .captureMode = if (self.capture_final_only) "final" else "tool-checkpoints", .captureLimit = 128, .captureCount = self.capture_count });
 }
-with_results: bool,
-
 pub fn create(allocator: std.mem.Allocator, path: []const u8, with_results: bool) !Trace {
     const file = try std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true });
     return .{ .file = file, .line = .init(allocator), .started_ms = now(), .with_results = with_results };

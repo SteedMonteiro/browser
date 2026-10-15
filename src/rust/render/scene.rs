@@ -396,6 +396,8 @@ unsafe fn nodes_from_ffi<'a>(
         node.visual.border_colors = [node.visual.text.color; 4];
         let mut border_styles = ["none"; 4];
         let mut border_width = [0.0; 4];
+        let mut inline_container = false;
+        let mut floated = false;
         for (name, v) in props {
             if matches!(v, "inherit" | "unset")
                 && matches!(
@@ -422,6 +424,7 @@ unsafe fn nodes_from_ffi<'a>(
             }
             match name {
                 "display" => {
+                    inline_container = matches!(v, "inline-block" | "inline-flex" | "inline-grid");
                     node.inline = matches!(v, "inline" | "contents");
                     node.style.display = match v {
                         "flex" | "inline-flex" => Display::Flex,
@@ -441,6 +444,7 @@ unsafe fn nodes_from_ffi<'a>(
                         Position::Relative
                     };
                 }
+                "float" => floated = matches!(v, "left" | "right" | "inline-start" | "inline-end"),
                 "top" => set!(node.style.inset.top),
                 "right" => set!(node.style.inset.right),
                 "bottom" => set!(node.style.inset.bottom),
@@ -687,6 +691,14 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
             }
+        }
+        // Auto widths of inline containers and floats shrink to their content.
+        if (inline_container || floated) && node.style.size.width.is_auto() {
+            node.style.size.width = Dimension::fit_content();
+        }
+        if floated {
+            // shortcut: floats are blockified and sized; add float placement when needed.
+            node.inline = false;
         }
         for j in 0..4 {
             if matches!(border_styles[j], "none" | "hidden") {

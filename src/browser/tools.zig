@@ -399,11 +399,11 @@ pub const Tool = enum {
     pub fn group(self: Tool) Group {
         return switch (self) {
             .goto, .search => .navigation,
-            .markdown, .html, .screenshot, .tree, .links, .nodeDetails, .findElement, .interactiveElements, .structuredData, .detectForms => .reading,
+            .markdown, .html, .screenshot, .tree, .links, .nodeDetails, .findElement, .interactiveElements, .structuredData, .detectForms, .snapshot => .reading,
             .extract, .evaluate => .extraction,
             .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked => .interaction,
-            .waitForSelector, .waitForScript, .waitForState => .waiting,
-            .getUrl, .getCookies, .getEnv, .consoleLogs => .state,
+            .waitForSelector, .waitForScript, .waitForState, .verify => .waiting,
+            .getUrl, .getCookies, .getEnv, .consoleLogs, .diagnostics, .capabilities, .reportDiagnostic => .state,
         };
     }
 
@@ -586,12 +586,11 @@ pub const Tool = enum {
                     \\{
                     \\  "type": "object",
                     \\  "properties": {
-                    \\    "maxBytes": { "type": "integer", "minimum": 512, "maximum": 65536, "description": "Optional output budget; a truncation marker reports omitted content." },
                     \\    "url": { "type": "string", "description": "Optional URL to navigate to before fetching the semantic tree. An empty string is treated as omitted." },
                     \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." },
                     \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID to get the tree for a specific element instead of the document root. 0 is treated as omitted." },
                     \\    "maxDepth": { "type": "integer", "description": "Optional maximum depth of the tree to return. Useful for exploring high-level structure first." },
-                    \\    "maxBytes": { "type": "integer", "description": "Optional cap on output size in bytes. Past it, lines are kept by priority (alerts, dialogs, invalid fields and the focused element, then controls and named nodes, then text; list entries breadth-first), and dropped lines are counted in a '[+N more @id]' marker. id is the backendNodeId of the node holding them, often a list item or list that isn't printed itself: call tree with backendNodeId=id to read them." }
+                    \\    "maxBytes": { "type": "integer", "minimum": 512, "maximum": 65536, "description": "Optional cap on output size in bytes. Past it, lines are kept by priority (alerts, dialogs, invalid fields and the focused element, then controls and named nodes, then text; list entries breadth-first), and dropped lines are counted in a '[+N more @id]' marker. id is the backendNodeId of the node holding them, often a list item or list that isn't printed itself: call tree with backendNodeId=id to read them." }
                     \\  }
                     \\}
                 ),
@@ -1133,6 +1132,7 @@ fn telemetryOutcome(result: ToolError!ToolResult) TelemetryTool.Outcome {
 
 pub fn errorOutcome(err: ToolError) TelemetryTool.Outcome {
     return switch (err) {
+        error.ActionBlocked => .is_error,
         error.FrameNotLoaded => .frame_not_loaded,
         error.InvalidParams => .invalid_params,
         error.NodeNotFound => .node_not_found,

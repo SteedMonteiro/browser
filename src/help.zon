@@ -328,6 +328,17 @@
     \\          Also write each tool result's text to the --trace file, as the
     \\          model received it. Pages can be large and may hold personal
     \\          data, so this is off by default. Requires --trace.
+    \\  --capture-dir <PATH>
+    \\          Save PNG checkpoints of the controlled page to PATH (up to 128).
+    \\  --capture-final-only
+    \\          Capture only the final page instead of each tool checkpoint.
+    \\  --viewport-width <INT>
+    \\          Override the browser viewport width in CSS pixels.
+    \\  --viewport-height <INT>
+    \\          Override the browser viewport height in CSS pixels.
+    \\  --observe-port <INT>
+    \\          Expose this agent's page and diagnostics through a read-only MCP
+    \\          endpoint on 127.0.0.1. Use 0 to choose an available port.
     \\  --url <URL>
     \\          Open this page before the first turn. With --task it saves the
     \\          model a turn spent navigating; with --save the opening

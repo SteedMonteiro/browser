@@ -133,11 +133,8 @@ pub fn observe(self: *IntersectionObserver, target: *Element, frame: *Frame) !vo
 
     try self._tracked.put(self._arena.allocator(), target, null);
 
-    // Check intersection for this new target and schedule delivery
-    try self.checkIntersection(target, frame);
-    if (self._pending_entries.items.len > 0) {
-        try Frame.observers.scheduleIntersectionDelivery(frame);
-    }
+    // Resolve after the current script's mutations, before delivering entries.
+    Frame.observers.scheduleIntersectionChecks(frame);
 }
 
 fn unobserve(self: *IntersectionObserver, target: *Element, frame: *Frame) void {
@@ -281,6 +278,7 @@ fn calculateIntersection(self: *IntersectionObserver, target: *Element, frame: *
 }
 
 const IntersectionData = struct {
+    is_intersecting: bool,
     intersection_ratio: f64,
     intersection_rect: DOMRect.Data,
     bounding_client_rect: DOMRect.Data,

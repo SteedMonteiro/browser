@@ -35,8 +35,20 @@ const Self = @This();
 /// `Mcp-Session-Id`.
 pub const default_session_id = "default";
 
+pub const Peer = struct {
+    client_name: ?[]const u8 = null,
+    cursor: u64 = 0,
+    summary_cursor: u64 = 0,
+    subscribed: bool = false,
+    log_level: ?lp.Diagnostics.Level = null,
+    logging_disabled: bool = false,
+};
+
 allocator: std.mem.Allocator,
 app: *App,
+peers: std.StringHashMapUnmanaged(Peer) = .empty,
+active_peer_id: []const u8 = default_session_id,
+borrowed: bool = false,
 
 /// The one session this server drives; the HTTP transport runs one server
 /// per session.
@@ -78,24 +90,57 @@ pub fn initSession(allocator: std.mem.Allocator, app: *App, writer: *std.Io.Writ
         .app = app,
         .active_session = entry,
         .session_id = id,
+        .active_peer_id = id,
         .transport = .init(allocator, writer),
     };
     return self;
 }
 
 pub fn deinit(self: *Self) void {
-    const entry = self.active_session;
-    if (isDefault(self.session_id)) {
-        if (self.app.config.cookieJarFile()) |cookie_jar_path| {
-            lp.cookies.saveToFile(&entry.session.cookie_jar, cookie_jar_path);
-        }
+    var peers = self.peers.iterator();
+    while (peers.next()) |kv| {
+        if (kv.value_ptr.client_name) |name| self.allocator.free(name);
+        self.allocator.free(kv.key_ptr.*);
     }
-    entry.enterIsolate();
-    entry.deinit();
-    self.allocator.destroy(entry);
+    self.peers.deinit(self.allocator);
+    if (!self.borrowed) {
+        const entry = self.active_session;
+        if (isDefault(self.session_id)) {
+            if (self.app.config.cookieJarFile()) |cookie_jar_path| {
+                lp.cookies.saveToFile(&entry.session.cookie_jar, cookie_jar_path);
+            }
+        }
+        entry.enterIsolate();
+        entry.deinit();
+        self.allocator.destroy(entry);
+    }
 
     self.transport.deinit();
     self.allocator.destroy(self);
+}
+
+/// Borrowed sessions are dispatched only by their owning agent's idle pump.
+pub fn initBorrowed(allocator: std.mem.Allocator, app: *App, writer: *std.Io.Writer, entry: *lp.ToolSession) !*Self {
+    const self = try allocator.create(Self);
+    self.* = .{ .allocator = allocator, .app = app, .transport = .init(allocator, writer), .borrowed = true, .active_session = entry, .session_id = default_session_id };
+    return self;
+}
+
+pub fn peer(self: *Self, id: []const u8) !*Peer {
+    if (self.peers.getPtr(id)) |existing| return existing;
+    const key = try self.allocator.dupe(u8, id);
+    errdefer self.allocator.free(key);
+    try self.peers.put(self.allocator, key, .{});
+    return self.peers.getPtr(key).?;
+}
+
+pub fn usePeer(self: *Self, id: []const u8) !void {
+    _ = try self.peer(id);
+    self.active_peer_id = self.peers.getKey(id).?;
+}
+
+pub fn isObserver(self: *Self) bool {
+    return self.borrowed or !std.mem.eql(u8, self.session_id, self.active_peer_id);
 }
 
 pub fn isDefault(id: []const u8) bool {
@@ -110,7 +155,9 @@ pub fn idle(self: *Self) u31 {
     const entry = self.active_session;
     entry.enterIsolate();
     defer entry.exitIsolate();
-    return entry.session.idleSlice();
+    const wait = entry.session.idleSlice();
+    if (self.directory == null and !self.borrowed) self.sendNotifications(self.allocator, self.active_peer_id, null, false) catch {};
+    return @min(wait, 100);
 }
 
 pub fn sendError(self: *Self, id: std.json.Value, code: protocol.ErrorCode, message: []const u8) !void {
@@ -125,16 +172,82 @@ pub fn handleInitialize(self: *Self, req: protocol.Request) !void {
     const id = req.id orelse return;
     if (protocol.clientName(req.params)) |name| {
         self.app.telemetry.record(.{ .mcp_client = .fromName(name) });
+        if (name.len <= 128) {
+            const p = try self.peer(self.active_peer_id);
+            const owned = try self.allocator.dupe(u8, name);
+            if (p.client_name) |old| self.allocator.free(old);
+            p.client_name = owned;
+        }
     }
     try self.sendResult(id, protocol.InitializeResult{
         .protocolVersion = @tagName(protocol.Version.negotiate(req.params)),
         .capabilities = .{
-            .resources = .{},
+            .resources = .{ .subscribe = true },
+            .logging = .{},
             .tools = .{},
         },
         .serverInfo = .{ .name = "lightpanda", .version = "0.1.0" },
-        .instructions = lp.tools.driver_guidance,
+        .instructions = if (self.isObserver()) lp.tools.driver_guidance ++ "\nThis connection observes an existing agent session. It cannot control or navigate the page. Use diagnostics and snapshots; reportDiagnostic appends explicitly client-reported evidence only." else lp.tools.driver_guidance,
     });
+}
+
+pub fn handleLogging(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const Args = struct { level: enum { debug, info, notice, warning, @"error", critical, alert, emergency } };
+    const args = lp.tools.parseValue(Args, arena, req.params orelse return self.sendError(req.id orelse .null, .InvalidParams, "Missing level")) catch return self.sendError(req.id orelse .null, .InvalidParams, "Invalid MCP log level");
+    const p = try self.peer(self.active_peer_id);
+    p.log_level = switch (args.level) {
+        .debug => .debug,
+        .info, .notice => .info,
+        .warning => .warning,
+        else => .@"error",
+    };
+    p.logging_disabled = switch (args.level) {
+        .critical, .alert, .emergency => true,
+        else => false,
+    };
+    p.cursor = self.active_session.session.diagnostics.sequence;
+    if (req.id) |id| try self.sendResult(id, .{});
+}
+
+pub fn handleSubscribe(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const Args = struct { uri: []const u8 };
+    const args = lp.tools.parseValue(Args, arena, req.params orelse return self.sendError(req.id orelse .null, .InvalidParams, "Missing URI")) catch return self.sendError(req.id orelse .null, .InvalidParams, "Invalid URI");
+    if (!std.mem.eql(u8, args.uri, "mcp://page/diagnostics")) return self.sendError(req.id orelse .null, .InvalidParams, "Only mcp://page/diagnostics supports subscriptions");
+    const p = try self.peer(self.active_peer_id);
+    p.subscribed = std.mem.eql(u8, req.method, "resources/subscribe");
+    p.cursor = self.active_session.session.diagnostics.sequence;
+    if (req.id) |id| try self.sendResult(id, .{});
+}
+
+/// HTTP callers serialize these JSON-RPC messages as SSE; stdio writes them directly.
+pub fn sendNotifications(self: *Self, allocator: std.mem.Allocator, id: []const u8, since: ?u64, sse: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try self.peer(id);
+    const send_logs = p.log_level != null and !p.logging_disabled;
+    if (!p.subscribed and !send_logs) return;
+    const session = self.active_session.session;
+    const batch = try session.diagnostics.read(a, .{ .since = since orelse p.cursor, .minLevel = p.log_level orelse .warning, .limit = 8, .maxBytes = 8192 });
+    if (batch.events.len == 0 and !batch.historyTruncated) {
+        p.cursor = batch.cursor;
+        return;
+    }
+    var level = p.log_level orelse .warning;
+    for (batch.events) |event| if (@backingInt(event.level) > @backingInt(level)) {
+        level = event.level;
+    };
+    const notification = .{ .jsonrpc = "2.0", .method = if (send_logs) "notifications/message" else "notifications/resources/updated", .params = if (send_logs)
+        try std.json.Stringify.valueAlloc(a, .{ .level = @tagName(level), .logger = "lightpanda.diagnostics", .data = batch }, .{ .emit_null_optional_fields = false })
+    else
+        try std.json.Stringify.valueAlloc(a, .{ .uri = "mcp://page/diagnostics" }, .{}) };
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, a, notification.params, .{});
+    const wire = .{ .jsonrpc = notification.jsonrpc, .method = notification.method, .params = params };
+    if (sse) {
+        const json = try std.json.Stringify.valueAlloc(a, wire, .{ .emit_null_optional_fields = false });
+        try self.transport.writer.print("id: {d}\ndata: {s}\n\n", .{ batch.cursor, json });
+    } else try self.transport.sendResponse(wire);
+    p.cursor = batch.cursor;
 }
 
 pub fn handleToolList(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {

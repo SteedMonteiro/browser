@@ -301,7 +301,9 @@
   const width = (el) => el.getBoundingClientRect().width;
   const container = document.createElement('div');
   container.className = 'flex-row';
+  container.style.width = '80px';
   const item = document.createElement('div');
+  item.style.cssText = 'width:20px;height:5px;flex-shrink:0';
   item.textContent = 'item';
   container.appendChild(item);
   document.body.appendChild(container);
@@ -320,17 +322,19 @@
 {
   const grows = (setup) => {
     const box = document.createElement('div');
-    box.appendChild(document.createElement('span'));
+    const item = document.createElement('span');
+    item.textContent = 'item';
+    box.appendChild(item);
     (setup(box) ?? document.body).appendChild(box);
     const before = box.clientWidth;
-    box.appendChild(document.createElement('span'));
-    box.appendChild(document.createElement('span'));
+    box.appendChild(item.cloneNode(true));
+    box.appendChild(item.cloneNode(true));
     return box.clientWidth > before;
   };
 
   testing.expectTrue(grows((box) => { box.style.display = 'inline-flex'; }));
   testing.expectTrue(grows((box) => { box.style.cssText = 'display: flex; width: max-content'; }));
-  testing.expectTrue(grows((box) => { box.style.cssText = 'display: grid; position: absolute'; }));
+  testing.expectTrue(grows((box) => { box.style.cssText = 'display: grid; position: absolute; grid-auto-flow:column'; }));
   testing.expectTrue(grows((box) => { box.style.cssText = 'display: flex; float: left'; }));
   testing.expectTrue(grows((box) => {
     box.style.display = 'flex';

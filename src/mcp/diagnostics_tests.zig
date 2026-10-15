@@ -28,6 +28,20 @@ fn content(response: std.json.Value) []const u8 {
     return response.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
 }
 
+test "Diagnostics integration: incidents preserve parseable query data" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try serverWithFixture(&out);
+    defer server.deinit();
+    server.active_session.session.recordDiagnostic(.{ .kind = .application, .level = .@"error", .message = "background incident" });
+    const response = try call(server, &out, "findElement", .{ .role = "button" });
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, content(response), .{});
+    try testing.expect(data == .array and data.array.items.len > 0);
+    const structured = response.object.get("result").?.object.get("structuredContent").?.object;
+    try std.testing.expectEqualStrings(content(response), structured.get("text").?.string);
+    try testing.expect(std.mem.find(u8, content(response), "background incident") == null);
+    try testing.expect(structured.get("diagnostics").?.object.get("events").?.array.items.len > 0);
+}
+
 test "Diagnostics integration: handler exceptions and unhandled rejections reach the controlling agent" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try serverWithFixture(&out);
@@ -102,26 +116,27 @@ test "Diagnostics integration: observers share the exact page, never acquire bro
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try serverWithFixture(&out);
     defer server.deinit();
-    server.multi_session = true;
     const owner = server.active_session;
-    const observer = try server.observeSession(testing.arena_allocator, "default");
-    try testing.expectError(error.ObserverReadOnly, server.createSession(observer));
-    _ = try server.useSession(observer);
+    const observer = "observer-test";
+    try server.usePeer(observer);
     try testing.expect(server.active_session == owner);
     const blocked = try call(server, &out, "click", .{ .selector = "#save" });
     try testing.expect(blocked.object.get("result").?.object.get("isError").?.bool);
     const navigation = try call(server, &out, "tree", .{ .url = "about:blank" });
     try testing.expect(navigation.object.get("result").?.object.get("isError").?.bool);
+    const normalized_navigation = try call(server, &out, "tree", .{ .Url = "about:blank" });
+    try testing.expect(normalized_navigation.object.get("result").?.object.get("isError").?.bool);
     const escape = try call(server, &out, "tree", .{ .expect = "document.body.textContent='changed'; true" });
     try testing.expect(escape.object.get("result").?.object.get("isError").?.bool);
-    _ = try server.useSession(null);
+    try server.usePeer("default");
     _ = try call(server, &out, "click", .{ .selector = "#throw" });
     const owner_report = try call(server, &out, "diagnostics", .{ .kind = "exception" });
-    _ = try server.useSession(observer);
+    try server.usePeer(observer);
     const observer_report = try call(server, &out, "diagnostics", .{ .kind = "exception" });
     try std.testing.expectEqualStrings(content(owner_report), content(observer_report));
-    try testing.expect(server.closeSession(observer));
-    try testing.expect(server.sessions.get("default") == owner);
+    try server.usePeer("default");
+    try testing.expect(!server.isObserver());
+    try testing.expect(server.active_session == owner);
 }
 
 test "Diagnostics integration: error capture does not invoke an application stack getter" {
