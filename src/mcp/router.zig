@@ -67,6 +67,9 @@ const Method = enum {
     @"tools/call",
     @"resources/list",
     @"resources/read",
+    @"resources/subscribe",
+    @"resources/unsubscribe",
+    @"logging/setLevel",
 };
 
 const method_map = std.StaticStringMap(Method).initComptime(.{
@@ -77,6 +80,9 @@ const method_map = std.StaticStringMap(Method).initComptime(.{
     .{ "tools/call", .@"tools/call" },
     .{ "resources/list", .@"resources/list" },
     .{ "resources/read", .@"resources/read" },
+    .{ "resources/subscribe", .@"resources/subscribe" },
+    .{ "resources/unsubscribe", .@"resources/unsubscribe" },
+    .{ "logging/setLevel", .@"logging/setLevel" },
 });
 
 pub fn handleMessage(server: anytype, arena: std.mem.Allocator, msg: []const u8) !void {
@@ -103,6 +109,8 @@ pub fn handleMessage(server: anytype, arena: std.mem.Allocator, msg: []const u8)
         .@"tools/call" => try server.handleToolCall(arena, req),
         .@"resources/list" => try handleOptional(server, req, "handleResourceList", .{req}),
         .@"resources/read" => try handleOptional(server, req, "handleResourceRead", .{ arena, req }),
+        .@"resources/subscribe", .@"resources/unsubscribe" => try handleOptional(server, req, "handleSubscribe", .{ arena, req }),
+        .@"logging/setLevel" => try handleOptional(server, req, "handleLogging", .{ arena, req }),
     }
 }
 

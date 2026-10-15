@@ -249,6 +249,11 @@ pub fn viewportChanged(self: *Page) void {
     }
 }
 
+pub fn invalidateMediaStyles(self: *Page) void {
+    self.frame.invalidateMediaStyles();
+    for (self.popups.items) |popup| popup.invalidateMediaStyles();
+}
+
 // Initialize a Page and its root Frame.
 pub fn init(self: *Page, session: *Session, frame_id: u32) !void {
     const frame_arena = try session.arena_pool.acquire(.large, "Page.frame_arena");

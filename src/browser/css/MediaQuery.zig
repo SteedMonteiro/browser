@@ -27,7 +27,8 @@
 //!               `height` / `min-height` / `max-height`,
 //!               `device-width` / `min-device-width` / `max-device-width`,
 //!               `device-height` / `min-device-height` / `max-device-height`,
-//!               `orientation` (portrait | landscape).
+//!               `orientation` (portrait | landscape),
+//!               `prefers-reduced-motion` (reduce | no-preference).
 //!   - Length values: `<int>px`, `<int>em` (1em = 16px), `<int>rem`,
 //!     and bare `0`.
 //!   - Operators: `,` (OR), `and`, `not`, `only`.
@@ -43,9 +44,17 @@ const std = @import("std");
 
 const Viewport = @import("../Viewport.zig");
 
+pub const Preferences = struct {
+    reduced_motion: bool = false,
+};
+
 /// Returns true if `query` matches the given viewport. Comma-separated
 /// queries are evaluated independently and combined with OR.
 pub fn matches(query: []const u8, viewport: Viewport) bool {
+    return matchesWithPreferences(query, viewport, .{});
+}
+
+pub fn matchesWithPreferences(query: []const u8, viewport: Viewport, preferences: Preferences) bool {
     // Reject any input with an unbalanced `/* ...` before parsing. Every
     // downstream scanner is comment-aware but only on the assumption that
     // each comment is closed; an unterminated one would otherwise silently
@@ -59,7 +68,7 @@ pub fn matches(query: []const u8, viewport: Viewport) bool {
     while (rest.len > 0) {
         const cut = nextTopLevelComma(rest);
         const piece = trimWsAndComments(rest[0..cut]);
-        if (piece.len > 0 and matchesSingle(piece, viewport)) return true;
+        if (piece.len > 0 and matchesSingle(piece, viewport, preferences)) return true;
         if (cut == rest.len) break;
         rest = rest[cut + 1 ..];
     }
@@ -171,7 +180,7 @@ fn parseMediaType(word: []const u8) ?MediaType {
     return null;
 }
 
-fn matchesSingle(query: []const u8, viewport: Viewport) bool {
+fn matchesSingle(query: []const u8, viewport: Viewport, preferences: Preferences) bool {
     var negate = false;
     var type_set: ?MediaType = null;
     var features_match = true;
@@ -185,7 +194,7 @@ fn matchesSingle(query: []const u8, viewport: Viewport) bool {
         if (query[i] == '(') {
             const end = findClosingParen(query, i) orelse return false;
             const inner = query[i + 1 .. end];
-            if (!evalFeature(inner, viewport)) features_match = false;
+            if (!evalFeature(inner, viewport, preferences)) features_match = false;
             saw_token = true;
             i = end + 1;
             continue;
@@ -261,20 +270,20 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
 }
 
-fn evalFeature(text: []const u8, viewport: Viewport) bool {
+fn evalFeature(text: []const u8, viewport: Viewport, preferences: Preferences) bool {
     const trimmed = trimWsAndComments(text);
     if (trimmed.len == 0) return false;
 
     if (indexOfScalarSkippingComments(trimmed, ':')) |colon| {
         const name = trimWsAndComments(trimmed[0..colon]);
         const value = trimWsAndComments(trimmed[colon + 1 ..]);
-        return evalNameValue(name, value, viewport);
+        return evalNameValue(name, value, viewport, preferences);
     }
 
-    return evalBoolean(trimmed, viewport);
+    return evalBoolean(trimmed, viewport, preferences);
 }
 
-const max_feature_name_len = 17;
+const max_feature_name_len = "prefers-reduced-motion".len;
 
 /// Map the deprecated `device-*` features onto their viewport counterparts.
 /// `device-width` is the width of the output device; we have no separate
@@ -290,7 +299,7 @@ fn stripDevice(lname: []const u8) []const u8 {
     return lname;
 }
 
-fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
+fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport, preferences: Preferences) bool {
     if (name.len > max_feature_name_len) {
         return false;
     }
@@ -326,10 +335,15 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
         if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
         return false;
     }
+    if (std.mem.eql(u8, lname, "prefers-reduced-motion")) {
+        if (std.ascii.eqlIgnoreCase(value, "reduce")) return preferences.reduced_motion;
+        if (std.ascii.eqlIgnoreCase(value, "no-preference")) return !preferences.reduced_motion;
+        return false;
+    }
     return false;
 }
 
-fn evalBoolean(name: []const u8, viewport: Viewport) bool {
+fn evalBoolean(name: []const u8, viewport: Viewport, preferences: Preferences) bool {
     if (name.len > max_feature_name_len) {
         return false;
     }
@@ -339,6 +353,7 @@ fn evalBoolean(name: []const u8, viewport: Viewport) bool {
     if (std.mem.eql(u8, lname, "width")) return viewport.width > 0;
     if (std.mem.eql(u8, lname, "height")) return viewport.height > 0;
     if (std.mem.eql(u8, lname, "orientation")) return true;
+    if (std.mem.eql(u8, lname, "prefers-reduced-motion")) return preferences.reduced_motion;
     return false;
 }
 

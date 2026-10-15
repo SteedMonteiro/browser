@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Agent diagnostics fixture</title>
+<button id="save" onclick="document.querySelector('#status').textContent = 'saved'">Save</button>
+<button id="disabled" disabled>Disabled</button>
+<button id="throw" onclick="throw new Error('handler failed')">Throw</button>
+<button id="reject" onclick="Promise.reject(new Error('unhandled failure'))">Reject</button>
+<button id="network" onclick="fetch('/src/browser/tests/diagnostics-missing.json?token=private-query').then(r => { window.networkStatus = r.status; })">Request</button>
+<p id="status">pending</p>

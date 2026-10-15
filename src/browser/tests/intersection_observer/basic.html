@@ -34,30 +34,41 @@
 
 <script id=detached>
   {
-    // never attached
+    // A detached target receives an initial non-intersection.
     let count = 0;
+    let initial = null;
     const div = document.createElement('div');
-    new IntersectionObserver((entries) => {
+    const observer = new IntersectionObserver((entries) => {
       count += 1;
-    }).observe(div);
+      initial = entries[0];
+    });
+    observer.observe(div);
 
     testing.onload(() => {
-      testing.expectEqual(0, count);
+      testing.expectEqual(1, count);
+      testing.expectEqual(false, initial.isIntersecting);
+      testing.expectEqual(0, initial.intersectionRatio);
+      observer.disconnect();
     });
   }
 
   {
-    // not connected, but has parent
+    // Having a parent outside the document still does not intersect.
     let count = 0;
+    let initial = null;
     const div1 = document.createElement('div');
     const div2 = document.createElement('div');
-    new IntersectionObserver((entries) => {
+    const observer = new IntersectionObserver((entries) => {
       count += 1;
-    }).observe(div1);
-
+      initial = entries[0];
+    });
+    observer.observe(div1);
     div2.appendChild(div1);
     testing.onload(() => {
       testing.expectEqual(1, count);
+      testing.expectEqual(false, initial.isIntersecting);
+      testing.expectEqual(0, initial.intersectionRatio);
+      observer.disconnect();
     });
   }
 </script>

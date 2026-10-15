@@ -593,6 +593,7 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     }
 
     frame.page.recordJsError(error.JsException);
+    frame._session.reportJsError(err, .exception, frame._frame_id, frame.url);
 
     const target = self.asEventTarget();
     if (!frame._event_manager.hasDirectListeners(target, "error", self._on_error)) {
@@ -929,8 +930,7 @@ fn getInnerWidth(_: *const Window, frame: *Frame) u32 {
     return frame.page.getViewport().width;
 }
 
-// Faux-layout viewport height, used to decide whether an element is already
-// within view (e.g. scrollIntoViewIfNeeded).
+// The browsing context viewport, in CSS pixels.
 pub fn getInnerHeight(_: *const Window, frame: *Frame) u32 {
     return frame.page.getViewport().height;
 }
@@ -954,6 +954,7 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
     self._scroll_pos.x = new_x;
     self._scroll_pos.y = new_y;
     self._scroll_pos.state = .scroll;
+    Frame.observers.scheduleIntersectionChecks(self._frame);
 
     // We dispatch scroll event asynchronously after 10ms. So we can throttle
     // them.
@@ -1044,6 +1045,7 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, rejection: js.
 
     if (no_handler) {
         frame.page.recordJsError(error.JsException);
+        if (rejection.reason()) |reason| frame._session.reportJsError(reason, .rejection, frame._frame_id, frame.url);
     }
 
     const target = self.asEventTarget();

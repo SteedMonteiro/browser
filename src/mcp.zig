@@ -7,5 +7,6 @@ pub const Server = @import("mcp/Server.zig");
 pub const HttpServer = @import("mcp/HttpServer.zig");
 
 test {
+    _ = @import("mcp/diagnostics_tests.zig");
     std.testing.refAllDecls(@This());
 }

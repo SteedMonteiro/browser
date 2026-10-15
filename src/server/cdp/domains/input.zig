@@ -670,8 +670,8 @@ test "cdp.input: dispatchMouseEvent mouseWheel scrolls a scroll container, not t
     try testing.expect(split.isTrue());
 
     // The container may be declared in a stylesheet rather than inline.
-    const sheet_x = try (try ls.local.compileAndRun("document.getElementById('sheetleaf').getBoundingClientRect().x", null)).toF64();
-    const sheet_y = try (try ls.local.compileAndRun("document.getElementById('sheetleaf').getBoundingClientRect().y", null)).toF64();
+    const sheet_x = try (try ls.local.compileAndRun("{ const rect = document.getElementById('sheetscroll').getBoundingClientRect(); rect.x + rect.width / 2; }", null)).toF64();
+    const sheet_y = try (try ls.local.compileAndRun("{ const rect = document.getElementById('sheetscroll').getBoundingClientRect(); rect.y + rect.height / 2; }", null)).toF64();
     try ctx.processMessage(.{
         .id = 3,
         .method = "Input.dispatchMouseEvent",
@@ -702,8 +702,9 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try_catch.init(&ls.local);
     defer try_catch.deinit();
 
-    const leaf_x = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().x", null)).toF64();
-    const leaf_y = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().y", null)).toF64();
+    // Target the visible container while its contents move underneath it.
+    const outer_x = try (try ls.local.compileAndRun("{ const rect = document.getElementById('outerscroll').getBoundingClientRect(); rect.x + rect.width / 2; }", null)).toF64();
+    var outer_y = try (try ls.local.compileAndRun("{ const rect = document.getElementById('outerscroll').getBoundingClientRect(); rect.y + rect.height / 2; }", null)).toF64();
 
     // #outerscroll is a 100px box over 500px of content. A wheel latches to one
     // scroller: the container takes the whole delta and keeps what doesn't fit,
@@ -711,7 +712,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try ctx.processMessage(.{
         .id = 1,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 1000 },
+        .params = .{ .type = "mouseWheel", .x = outer_x, .y = outer_y, .deltaY = 1000 },
     });
     const latched = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 0", null);
     try testing.expect(latched.isTrue());
@@ -720,10 +721,13 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try ctx.processMessage(.{
         .id = 2,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 100 },
+        .params = .{ .type = "mouseWheel", .x = outer_x, .y = outer_y, .deltaY = 100 },
     });
     const chained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
     try testing.expect(chained.isTrue());
+
+    // The viewport moved, so wheel coordinates must move with the container.
+    outer_y = try (try ls.local.compileAndRun("{ const rect = document.getElementById('outerscroll').getBoundingClientRect(); rect.y + rect.height / 2; }", null)).toF64();
 
     // overscroll-behavior keeps the latch on a container that can't move, so
     // nothing scrolls at all.
@@ -731,7 +735,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try ctx.processMessage(.{
         .id = 3,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 100 },
+        .params = .{ .type = "mouseWheel", .x = outer_x, .y = outer_y, .deltaY = 100 },
     });
     const contained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
     try testing.expect(contained.isTrue());
@@ -742,7 +746,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try ctx.processMessage(.{
         .id = 4,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = -500 },
+        .params = .{ .type = "mouseWheel", .x = outer_x, .y = outer_y, .deltaY = -500 },
     });
     const upward = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 0 && window.scrollY === 100", null);
     try testing.expect(upward.isTrue());

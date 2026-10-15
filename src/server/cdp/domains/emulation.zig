@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const CDP = @import("../CDP.zig");
 const Config = @import("../../../Config.zig");
 const Mime = @import("../../../browser/Mime.zig");
+const MediaQuery = @import("../../../browser/css/MediaQuery.zig");
 const js = @import("../../../browser/js/js.zig");
 
 const log = lp.log;
@@ -59,15 +60,32 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }
 }
 
-// TODO: noop method
 fn setEmulatedMedia(cmd: *CDP.Command) !void {
-    // const input = (try const incoming.params(struct {
-    //     media: ?[]const u8 = null,
-    //     features: ?[]struct{
-    //         name: []const u8,
-    //         value: [] const u8
-    //     } = null,
-    // })) orelse return error.InvalidParams;
+    const Params = struct {
+        media: ?[]const u8 = null,
+        features: ?[]const struct {
+            name: []const u8,
+            value: []const u8,
+        } = null,
+    };
+    const params = (try cmd.params(Params)) orelse Params{};
+    // Each command replaces the feature overrides; absent/empty features reset.
+    var preferences: MediaQuery.Preferences = .{};
+    if (params.features) |features| {
+        for (features) |feature| {
+            if (std.mem.eql(u8, feature.name, "prefers-reduced-motion")) {
+                preferences.reduced_motion = std.ascii.eqlIgnoreCase(feature.value, "reduce");
+            } else {
+                log.debug(.not_implemented, "Emulation.setEmulatedMedia", .{ .feature = feature.name, .value = feature.value });
+            }
+        }
+    }
+    if (params.media) |media| {
+        if (media.len > 0 and !std.ascii.eqlIgnoreCase(media, "screen")) {
+            log.debug(.not_implemented, "Emulation.setEmulatedMedia", .{ .param = "media", .value = media });
+        }
+    }
+    cmd.cdp.browser.setEmulatedMediaPreferences(preferences);
 
     return cmd.sendResult(null, .{});
 }

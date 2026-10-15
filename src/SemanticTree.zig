@@ -82,6 +82,7 @@ fn visitAll(self: @This(), visitor: anytype) error{WriteFailed}!void {
         .label_index = &label_index,
     };
     self.walk(&ctx, visitor) catch |err| {
+        if (err == error.WriteFailed) return error.WriteFailed;
         log.err(.app, "semantic tree walk failed", .{ .err = err });
         return error.WriteFailed;
     };
@@ -95,6 +96,16 @@ pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) error{WriteFailed}!
 pub fn textStringify(self: @This(), writer: *std.Io.Writer) error{WriteFailed}!void {
     var visitor = TextVisitor{ .writer = writer, .tree = self, .depth = 0 };
     return self.visitAll(&visitor);
+}
+
+pub fn textStringifyLimited(self: @This(), writer: *std.Io.Writer, limit: ?u32) error{WriteFailed}!bool {
+    const LimitedWriter = @import("LimitedWriter.zig");
+    var limited: LimitedWriter = .init(writer, limit);
+    self.textStringify(&limited.writer) catch |err| {
+        if (!limited.truncated) return err;
+        try writer.writeAll(LimitedWriter.truncation_marker);
+    };
+    return limited.truncated;
 }
 
 const OptionData = struct {

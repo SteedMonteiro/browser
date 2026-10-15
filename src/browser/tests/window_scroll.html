@@ -135,11 +135,15 @@
 </script>
 
 <script id=nested_root_tags_are_not_roots>
-  // A <body> or <html> placed inside body is sized like any other element
-  // (5px each), not as the document root, which recursed forever.
+  // Nested root tags obey their own CSS sizes, without recursing into
+  // the document's scroll size or inheriting the viewport dimensions.
   const before = document.documentElement.scrollHeight;
   const nested_body = document.body.appendChild(document.createElement('body'));
   const nested_html = document.body.appendChild(document.createElement('html'));
+  nested_body.style.cssText = 'height: 5px; margin: 0';
+  nested_html.style.cssText = 'height: 5px; margin: 0';
+  testing.expectEqual(5, nested_body.clientHeight);
+  testing.expectEqual(5, nested_html.clientHeight);
   testing.expectEqual(before + 10, document.documentElement.scrollHeight);
   testing.expectTrue(document.documentElement.scrollWidth > 0);
   nested_body.remove();

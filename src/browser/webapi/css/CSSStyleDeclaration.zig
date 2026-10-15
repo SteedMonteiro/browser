@@ -78,13 +78,19 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     const wrapped = String.wrap(normalized);
 
     // Computed styles must reflect stylesheet rules, not just the element's
-    // inline `style=` attribute. Limited to display/visibility — what aria
-    // tree builders (Playwright ariaSnapshot) consult on every element.
+    // inline `style=` attribute, for properties tracked by the headless cascade.
     if (self._is_computed) {
         if (self._element) |element| {
+            // Resolved dimensions use layout even when CSS declares auto, %, or max-content.
+            if (element.asNode().isConnected() and element.isVisible(frame)) {
+                if (wrapped.eql(comptime .wrap("width"))) return resolvedDimension(element, .width, frame);
+                if (wrapped.eql(comptime .wrap("height"))) return resolvedDimension(element, .height, frame);
+            }
             if (element.ownerFrame(frame)) |owner| {
                 const style_manager = &owner._style_manager;
-                if (wrapped.eql(comptime .wrap("display"))) {
+                if (wrapped.eql(comptime .wrap("white-space"))) {
+                    return style_manager.whiteSpace(element);
+                } else if (wrapped.eql(comptime .wrap("display"))) {
                     if (style_manager.hasDisplayNone(element)) {
                         return "none";
                     }
@@ -120,12 +126,7 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
                 return value;
             }
 
-            // Computed width/height must agree with the synthetic layout
-            // metrics. Returning "" makes measurement code see
-            // contradictory sizes — jQuery's "shrink text until it fits"
-            // loops then never terminate. jQuery's .width() reads this
-            // value, so it must also carry clientWidth's content fallback
-            // or append-until-wide marquee loops never terminate.
+            // Preserve dimensions for elements without a live layout box.
             if (wrapped.eql(comptime .wrap("width"))) {
                 return resolvedDimension(element, .width, frame);
             }

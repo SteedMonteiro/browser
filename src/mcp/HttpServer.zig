@@ -60,6 +60,8 @@ const Job = struct {
     /// Where the worker writes the response. The connection thread owns the
     /// backing buffer and reads it back once `done` fires.
     out: *std.Io.Writer,
+    since: ?u64 = null,
+    status: std.http.Status = .ok,
 
     /// Session id the worker actually routed to; echoed back as
     /// `Mcp-Session-Id`. Stored in a fixed buffer (not a worker arena) so it
@@ -70,7 +72,7 @@ const Job = struct {
     done: std.Io.Event = .unset,
     next: ?*Job = null,
 
-    const Kind = enum { rpc, close };
+    const Kind = enum { rpc, close, events };
 
     fn assigned(self: *const Job) []const u8 {
         return self.assigned_buf[0..self.assigned_len];
@@ -144,6 +146,52 @@ conns: std.ArrayList(posix.socket_t) = .empty,
 worker_thread: std.Thread = undefined,
 worker_ready: std.Io.Event = .unset,
 worker_ok: bool = false,
+attached_server: ?*Server = null,
+attached_accept_thread: ?std.Thread = null,
+attached_out: std.Io.Writer.Allocating = undefined,
+attached_arena: std.heap.ArenaAllocator = undefined,
+pumping: bool = false,
+listener_ready: std.Io.Event = .unset,
+listener_error: ?anyerror = null,
+
+/// The agent keeps ownership of its isolate. Only its idle pump dispatches jobs.
+pub fn initAttached(allocator: std.mem.Allocator, app: *App, entry: *lp.ToolSession, port: u16) !*HttpServer {
+    const self = try allocator.create(HttpServer);
+    errdefer allocator.destroy(self);
+    self.* = .{ .allocator = allocator, .app = app, .attached_out = .init(allocator), .attached_arena = .init(allocator) };
+    errdefer self.attached_out.deinit();
+    errdefer self.attached_arena.deinit();
+    self.attached_server = try Server.initBorrowed(allocator, app, &self.attached_out.writer, entry);
+    errdefer self.attached_server.?.deinit();
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    self.attached_accept_thread = try std.Thread.spawn(.{}, attachedListener, .{ self, address });
+    self.listener_ready.waitUncancelable(lp.io);
+    if (self.listener_error) |err| {
+        self.attached_accept_thread.?.join();
+        return err;
+    }
+    return self;
+}
+
+fn attachedListener(self: *HttpServer, address: sys_net.IpAddress) void {
+    self.run(address) catch |err| {
+        self.listener_error = err;
+        self.listener_ready.set(lp.io);
+    };
+}
+
+pub fn pumpAttached(self: *HttpServer) void {
+    if (self.pumping) return;
+    const server = self.attached_server orelse return;
+    self.pumping = true;
+    defer self.pumping = false;
+    for (0..4) |_| {
+        const job = self.queue.pop(0) orelse break;
+        _ = self.attached_arena.reset(.retain_capacity);
+        process(server, self.attached_arena.allocator(), job);
+        job.done.set(lp.io);
+    }
+}
 
 /// Create the server and start its browser worker thread. Returns once the
 /// worker's default session is up (or errors if it failed to initialize).
@@ -169,6 +217,10 @@ pub fn init(allocator: std.mem.Allocator, app: *App) !*HttpServer {
 /// the worker must outlive their drain because a connection thread may still
 /// be blocked on `job.done`.
 pub fn deinit(self: *HttpServer) void {
+    if (self.attached_accept_thread) |thread| {
+        self.stop();
+        thread.join();
+    }
     {
         self.conn_mutex.lockUncancelable(lp.io);
         defer self.conn_mutex.unlock(lp.io);
@@ -177,11 +229,16 @@ pub fn deinit(self: *HttpServer) void {
         }
     }
     while (self.active_conns.load(.monotonic) > 0) {
+        if (self.attached_server != null) self.pumpAttached();
         lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
 
     self.queue.close();
-    self.worker_thread.join();
+    if (self.attached_server) |server| {
+        server.deinit();
+        self.attached_arena.deinit();
+        self.attached_out.deinit();
+    } else self.worker_thread.join();
 
     self.conns.deinit(self.allocator);
     self.allocator.destroy(self);
@@ -210,6 +267,7 @@ pub fn run(self: *HttpServer, address: sys_net.IpAddress) !void {
     log.note(.mcp, "mcp http server running", .{ .address = sys_net.addressFromSockaddr(@ptrCast(&bound)) });
 
     self.listener = listener;
+    self.listener_ready.set(lp.io);
     // On non-Linux stop() closes the listener itself to unblock accept.
     defer if (builtin.target.os.tag == .linux) {
         _ = std.c.close(listener);
@@ -316,6 +374,41 @@ fn process(server: *Server, arena: std.mem.Allocator, job: *Job) void {
         return;
     }
 
+    if (job.session_id) |sid| {
+        if (!server.sessions.contains(sid) and !server.peers.contains(sid)) {
+            job.status = .not_found;
+            return;
+        }
+        if (server.peers.get(sid)) |p| if (p.target) |target| {
+            if (!server.sessions.contains(target)) {
+                job.status = .not_found;
+                return;
+            }
+        };
+    }
+
+    if (job.kind == .events) {
+        const sid = job.session_id orelse {
+            job.status = .bad_request;
+            return;
+        };
+        _ = server.useSession(sid) catch {
+            job.status = .not_found;
+            return;
+        };
+        job.setAssigned(sid);
+        job.out.writeAll("retry: 1000\n\n") catch return;
+        server.sendNotifications(arena, sid, job.since, true) catch {
+            job.status = .bad_request;
+            return;
+        };
+        const connection = server.peer(sid) catch return;
+        job.out.print("id: {d}\ndata:\n\n", .{connection.cursor}) catch return;
+        // A bounded stream can reconnect using Last-Event-ID without retaining frames.
+        job.out.writeAll(": reconnect for further incidents\n\n") catch {};
+        return;
+    }
+
     const chosen = resolveSession(server, arena, job) catch |err| {
         log.err(.mcp, "mcp session routing", .{ .err = err });
         return;
@@ -339,7 +432,7 @@ fn resolveSession(server: *Server, arena: std.mem.Allocator, job: *Job) ![]const
     }
 
     if (isInitialize(arena, job.body)) {
-        const sid = try server.nextSessionId(arena);
+        const sid = if (server.borrowed) try server.observeSession(arena, Server.default_session_id) else try server.nextSessionId(arena);
         _ = try server.useSession(sid);
         return sid;
     }
@@ -393,7 +486,8 @@ fn handleConn(self: *HttpServer, socket: posix.socket_t) void {
 /// session named by `Mcp-Session-Id`. std.http.Server owns the framing.
 fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
     const method = request.head.method;
-    if (method != .POST and method != .DELETE) {
+    if (!std.mem.eql(u8, request.head.target, "/mcp")) return request.respond("", .{ .status = .not_found, .keep_alive = false });
+    if (method != .POST and method != .DELETE and method != .GET) {
         return request.respond("", .{ .status = .method_not_allowed, .keep_alive = false });
     }
     if (request.head.expect != null) {
@@ -409,9 +503,15 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     const session_id = checkHeaders(arena, request) catch |err| switch (err) {
         error.ForbiddenOrigin => return request.respond("Origin not allowed\n", .{ .status = .forbidden, .keep_alive = false }),
         error.ForbiddenHost => return request.respond("Host not allowed, connect to the MCP endpoint by IP address or localhost\n", .{ .status = .forbidden, .keep_alive = false }),
+        error.InvalidSession => return request.respond("Invalid session id\n", .{ .status = .bad_request, .keep_alive = false }),
         else => return err,
     };
     const keep_alive = request.head.keep_alive;
+    var since: ?u64 = null;
+    var headers_it = request.iterateHeaders();
+    while (headers_it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "last-event-id")) since = std.fmt.parseInt(u64, header.value, 10) catch return request.respond("Invalid event cursor\n", .{ .status = .bad_request, .keep_alive = false });
+    }
 
     var body_buf: [8 * 1024]u8 = undefined;
     const body = request.readerExpectNone(&body_buf).allocRemaining(arena, .limited(max_request_bytes)) catch {
@@ -419,10 +519,11 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     };
 
     var job: Job = .{
-        .kind = if (method == .DELETE) .close else .rpc,
+        .kind = if (method == .GET) .events else if (method == .DELETE) .close else .rpc,
         .body = body,
         .session_id = session_id,
         .out = out,
+        .since = since,
     };
     self.queue.push(&job);
     job.done.waitUncancelable(lp.io);
@@ -430,7 +531,7 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     const resp = out.buffered();
     var headers: [2]std.http.Header = undefined;
     var n: usize = 0;
-    headers[n] = .{ .name = "content-type", .value = "application/json" };
+    headers[n] = .{ .name = "content-type", .value = if (method == .GET) "text/event-stream" else "application/json" };
     n += 1;
     if (job.assigned_len > 0) {
         headers[n] = .{ .name = "mcp-session-id", .value = job.assigned() };
@@ -438,7 +539,7 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     }
     return request.respond(resp, .{
         // An empty body means a notification (or a close): 202, no content.
-        .status = if (resp.len == 0) .accepted else .ok,
+        .status = if (job.status != .ok) job.status else if (resp.len == 0) .accepted else .ok,
         .keep_alive = keep_alive,
         .extra_headers = headers[0..n],
     });
@@ -454,6 +555,7 @@ fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request) !?[
         const key = header.name;
         const value = header.value;
         if (std.ascii.eqlIgnoreCase(key, "mcp-session-id")) {
+            if (value.len == 0 or value.len > 128 or std.mem.findAny(u8, value, "\r\n") != null) return error.InvalidSession;
             session_id = try arena.dupe(u8, value);
         } else if (std.ascii.eqlIgnoreCase(key, "origin")) {
             log.warn(.mcp, "rejected request origin", .{

@@ -198,6 +198,7 @@ capturing_for_save: bool = false,
 /// (one-shot) mode so wrappers can capture per-task cost.
 total_usage: zenai.provider.Usage = .{},
 trace: ?Trace = null,
+observer_http: ?*lp.mcp.HttpServer = null,
 trace_phase: []const u8 = "turn",
 /// Set when the last turn ended in a model refusal (safety stop).
 last_turn_refused: bool = false,
@@ -219,6 +220,10 @@ api_error_buf: [512]u8 = undefined,
 api_error_detail: ?[]const u8 = null,
 
 pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent {
+    if (opts.capture_dir != null and opts.trace == null) return error.CaptureNeedsTrace;
+    if (opts.capture_final_only and opts.capture_dir == null) return error.CaptureNeedsDirectory;
+    if (opts.viewport_width) |width| if (width == 0 or width > 8192) return error.InvalidViewport;
+    if (opts.viewport_height) |height| if (height == 0 or height > 8192) return error.InvalidViewport;
     var providers_buf: [@typeInfo(Config.AiProvider).@"enum".field_names.len]Candidate = undefined;
     const found_providers = settings.availableProviders(&providers_buf);
     const available_providers = try allocator.alloc([]const u8, found_providers.len);
@@ -377,6 +382,12 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 
     try self.ts.init(app);
     errdefer self.ts.deinit();
+    if (opts.viewport_width != null or opts.viewport_height != null) {
+        var viewport = self.ts.browser.getViewport();
+        viewport.width = opts.viewport_width orelse viewport.width;
+        viewport.height = opts.viewport_height orelse viewport.height;
+        self.ts.browser.setViewportOverride(viewport);
+    }
 
     self.ai_client = if (self.credential) |*c| try zenai.provider.Client.init(lp.io, allocator, c.provider, c.keySlice(), .{ .base_url = opts.base_url, .retry_policy = .long_running, .bill_to = hfBillTo(c.provider), .environ = lp.environ(), .account_id = c.accountId() }) else null;
     errdefer if (self.ai_client) |c| c.deinit(allocator);
@@ -389,6 +400,9 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         self.trace.?.run(if (self.credential) |c| @tagName(c.provider) else "none", self.model, opts.task);
     }
     errdefer if (self.trace) |*t| t.deinit();
+    if (opts.capture_dir) |path| try self.trace.?.captureTo(path, opts.capture_final_only);
+    if (opts.observe_port) |port| self.observer_http = try lp.mcp.HttpServer.initAttached(allocator, app, &self.ts, port);
+    errdefer if (self.observer_http) |server| server.deinit();
     self.installSessionHooks();
     if (self.ai_client) |c| c.setInterrupt(&self.http_interrupt);
 
@@ -407,6 +421,8 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 }
 
 pub fn deinit(self: *Agent) void {
+    self.ts.session.idle_hook = null;
+    if (self.observer_http) |server| server.deinit();
     if (self.trace) |*t| {
         t.end(self.total_usage);
         t.deinit();
@@ -438,6 +454,12 @@ fn idlePump(arg: ?*anyopaque) callconv(.c) c_long {
 fn installSessionHooks(self: *Agent) void {
     self.ts.session.cancel_hook = .{ .context = @ptrCast(self), .check = checkCancel };
     if (self.trace != null) self.ts.session.tool_observer = .{ .context = @ptrCast(self), .onCall = traceToolCall };
+    if (self.observer_http) |server| self.ts.session.idle_hook = .{ .context = @ptrCast(server), .pump = pumpObserver };
+}
+
+fn pumpObserver(ctx: *anyopaque) void {
+    const server: *lp.mcp.HttpServer = @ptrCast(@alignCast(ctx));
+    server.pumpAttached();
 }
 
 // Compile-time constant; projected once per process to avoid rebuilding per call.
@@ -1575,7 +1597,7 @@ fn printSlashHelp(self: *Agent, arena: std.mem.Allocator, target: []const u8) vo
 
 fn runCommand(self: *Agent, arena: std.mem.Allocator, tc: Command.ToolCall) browser_tools.ToolResult {
     // The terminal can't show an image, but the conversation can.
-    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true }) catch |err| .{
+    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true, .actor = "native-agent" }) catch |err| .{
         .text = switch (err) {
             error.OutOfMemory => "out of memory",
             error.FrameNotLoaded => "no page loaded — run /goto <url> first",
@@ -1645,6 +1667,10 @@ fn runScript(self: *Agent, path: []const u8) bool {
         return false;
     };
     defer runtime.deinit();
+    defer if (self.trace) |*trace| trace.browser(self.ts.session, &self.ts.registry);
+    const previous_actor = self.ts.session.diagnostics.active_actor;
+    self.ts.session.diagnostics.active_actor = "native-script";
+    defer self.ts.session.diagnostics.active_actor = previous_actor;
     self.script_runtime_mutex.lockUncancelable(lp.io);
     self.active_script_runtime = runtime;
     self.script_runtime_mutex.unlock(lp.io);
@@ -2060,6 +2086,7 @@ fn toolOutcome(self: *Agent, allocator: std.mem.Allocator, tool_name: []const u8
         .inline_image = true,
         .record = self.capturing_for_save,
         .nav_note = true,
+        .actor = "native-agent",
     });
     saved.* = .{ .selector = result.selector, .navigated = result.navigated };
     const content = capToolOutput(allocator, tool_name, result.text);

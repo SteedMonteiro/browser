@@ -43,7 +43,7 @@ const String = lp.String;
 const Allocator = std.mem.Allocator;
 
 // Tracks the CSS properties the renderless layout acts on (display, visibility,
-// opacity, pointer-events, overflow, width, height) from author stylesheets.
+// opacity, pointer-events, overflow, width, height, white-space) from author stylesheets.
 // Rules are bucketed by their rightmost selector part for fast lookup.
 const StyleManager = @This();
 const CaptureStyle = @import("CaptureStyle.zig");
@@ -57,6 +57,7 @@ arena: *lp.Arena,
 
 visibility: Group(Visibility) = .{},
 geometry: Group(Geometry) = .{},
+text: Group(Text) = .{},
 paint: Group(Paint) = .{},
 capture: Group(CaptureStyle) = .{},
 // Painting is opt-in: ordinary DOM automation never buckets visual rules.
@@ -169,7 +170,7 @@ fn applyMediaAtRule(self: *StyleManager, build_arena: Allocator, text: []const u
     const block = atRuleBlock(text, "@media") orelse return;
     const query = std.mem.trim(u8, block.prelude, &std.ascii.whitespace);
 
-    if (MediaQuery.matches(query, self.frame.page.getViewport()) == false) {
+    if (MediaQuery.matchesWithPreferences(query, self.frame.page.getViewport(), self.frame.page.session.browser.emulated_media_preferences) == false) {
         return;
     }
 
@@ -1410,6 +1411,44 @@ const Geometry = struct {
     };
 };
 
+const Text = struct {
+    const WhiteSpace = enum { normal, nowrap, pre, @"pre-wrap", @"pre-line", @"break-spaces" };
+
+    const Declared = struct {
+        const names = [_][]const u8{"white-space"};
+        white_space: ??WhiteSpace = null,
+
+        fn apply(self: *Declared, name: []const u8, value: []const u8) void {
+            if (!std.ascii.eqlIgnoreCase(name, "white-space")) return;
+            if (inheritsKeyword(value)) {
+                self.white_space = @as(?WhiteSpace, null);
+            } else if (std.ascii.eqlIgnoreCase(value, "initial")) {
+                self.white_space = .normal;
+            } else {
+                inline for (comptime std.meta.fieldNames(WhiteSpace)) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(value, keyword)) {
+                        self.white_space = @field(WhiteSpace, keyword);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    pub const Cascaded = struct { white_space: ?WhiteSpace = null };
+    const Computed = struct {
+        white_space: WhiteSpace = .normal,
+
+        fn resolve(own: Cascaded, parent: Computed) Computed {
+            return .{ .white_space = own.white_space orelse parent.white_space };
+        }
+    };
+
+    pub fn finish(p: *Cascaded, el: *Element, _: *Frame, priorities: *const Priorities(Declared)) void {
+        if (priorities.get(.white_space) == 0 and el.getTag() == .pre) p.white_space = .pre;
+    }
+};
+
 pub const TextAlign = enum(u8) { left, center, right, justify };
 
 pub const RenderStyle = struct {
@@ -1557,15 +1596,16 @@ const Paint = struct {
     }
 };
 
-// Keep the hot renderless parser's property list unchanged.
+// Visual properties stay out of the renderless parser.
 const HeadlessDeclarations = struct {
-    const names = Visibility.Declared.names ++ Geometry.Declared.names;
+    const names = Visibility.Declared.names ++ Geometry.Declared.names ++ Text.Declared.names;
 
     visibility: Visibility.Declared = .{},
     geometry: Geometry.Declared = .{},
+    text: Text.Declared = .{},
 
     fn apply(self: *HeadlessDeclarations, name: []const u8, value: []const u8) void {
-        inline for (.{ "visibility", "geometry" }) |field| {
+        inline for (.{ "visibility", "geometry", "text" }) |field| {
             @field(self, field).apply(name, value);
         }
     }
@@ -1582,6 +1622,7 @@ const Declarations = struct {
     const names = HeadlessDeclarations.names ++ Paint.Declared.names ++ CaptureStyle.Declared.names;
     visibility: Visibility.Declared = .{},
     geometry: Geometry.Declared = .{},
+    text: Text.Declared = .{},
     paint: Paint.Declared = .{},
     capture: CaptureStyle.Declared = .{},
 
@@ -1747,7 +1788,7 @@ fn Slots(comptime Declared: type) type {
         slots: [Declared.names.len]Slot = @splat(.{}),
 
         pub fn apply(self: *Self, name: []const u8, value: []const u8, important: bool) void {
-            if (comptime Declared != HeadlessDeclarations and Declared != Visibility.Declared and Declared != Geometry.Declared and Declared != Paint.Declared) {
+            if (comptime Declared != HeadlessDeclarations and Declared != Visibility.Declared and Declared != Geometry.Declared and Declared != Text.Declared and Declared != Paint.Declared) {
                 if (CaptureStyle.expand(self, name, value, important)) return;
             }
             if (CssParser.axisShorthand(name)) |shorthand| {
@@ -1824,7 +1865,9 @@ fn importantRuleWins(self: *StyleManager, el: *Element, name: []const u8, value:
         var slots: Slots(HeadlessDeclarations) = .{};
         slots.apply(name, value, false);
         const declared = slots.props(.any);
-        return self.visibility.importantRuleWins(declared.visibility, el, self.frame) or self.geometry.importantRuleWins(declared.geometry, el, self.frame);
+        return self.visibility.importantRuleWins(declared.visibility, el, self.frame) or
+            self.geometry.importantRuleWins(declared.geometry, el, self.frame) or
+            self.text.importantRuleWins(declared.text, el, self.frame);
     }
     var slots: Slots(Declarations) = .{};
     slots.apply(name, value, false);
@@ -1924,6 +1967,12 @@ pub const DEFAULT_FONT_SIZE = 16;
 pub fn computedFontSize(self: *StyleManager, element: ?*Element) f64 {
     self.assertOwns(element);
     return self.computedFontSizeAt(element, 0);
+}
+
+pub fn whiteSpace(self: *StyleManager, el: *Element) []const u8 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return "normal";
+    return @tagName(self.text.inheritedProps(self.arena.allocator(), el, self.frame).white_space);
 }
 
 /// Visual properties are parsed, bucketed and memoized only after a consumer
@@ -2091,6 +2140,10 @@ test "StyleManager: important cascade across external sheets, inline styles and 
 
 test "StyleManager: custom properties" {
     try testing.htmlRunner("css/custom_properties.html", .{});
+}
+
+test "StyleManager: white-space" {
+    try testing.htmlRunner("css/white_space.html", .{});
 }
 
 test "StyleManager: computeSpecificity: element selector" {

@@ -35,13 +35,14 @@ const read_only: protocol.ToolAnnotations = .{ .readOnlyHint = true, .destructiv
 /// storage, and waiting lets page scripts run, so neither qualifies.
 fn annotations(tool: BrowserTool) protocol.ToolAnnotations {
     return switch (tool) {
-        .nodeDetails, .findElement, .getUrl, .getCookies, .getEnv, .extract => read_only,
+        .nodeDetails, .findElement, .getUrl, .getCookies, .getEnv, .extract, .diagnostics, .capabilities, .snapshot => read_only,
         // Drains the buffer: a second call returns something else.
         .consoleLogs => .{ .readOnlyHint = true, .destructiveHint = false, .openWorldHint = false },
         .goto, .search, .markdown, .html, .links, .tree, .interactiveElements, .structuredData, .detectForms => .{ .destructiveHint = false, .idempotentHint = true },
         // Overwrites `path` when given.
         .screenshot => .{ .idempotentHint = true },
-        .waitForSelector, .waitForScript, .waitForState => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
+        .waitForSelector, .waitForScript, .waitForState, .verify => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
+        .reportDiagnostic => .{ .destructiveHint = false, .openWorldHint = false },
         .evaluate, .click, .press => .{},
         .fill, .selectOption, .setChecked, .hover => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .scroll => .{ .destructiveHint = false, .openWorldHint = false },
@@ -94,6 +95,13 @@ const session_id_schema = browser_tools.minify(
 
 const extra_tools = [_]McpTool{
     .{
+        .name = "session_observe",
+        .title = "Observe an existing agent's browser session",
+        .annotations = .{ .destructiveHint = false, .openWorldHint = false },
+        .description = "Attach a read-only observer to an existing browsing session. Returns a separate Mcp-Session-Id with its own diagnostic cursor. It reads the exact same page without taking control. HTTP transport only.",
+        .inputSchema = session_id_schema,
+    },
+    .{
         .name = "save",
         .title = "Save the session as an agent script",
         .annotations = .{ .idempotentHint = true, .openWorldHint = false },
@@ -127,6 +135,7 @@ const all_tools = browser_tool_list ++ extra_tools;
 
 /// Tools that bypass the browser-tool dispatch and have their own handlers.
 const ExtraTool = enum {
+    session_observe,
     save,
     session_new,
     session_list,
@@ -134,9 +143,25 @@ const ExtraTool = enum {
 };
 
 pub fn handleList(server: *Server, arena: std.mem.Allocator, req: protocol.Request) !void {
-    _ = arena;
     const id = req.id orelse return;
+    if (server.isObserver()) {
+        var visible: std.ArrayList(McpTool) = .empty;
+        for (browser_tool_list) |tool| {
+            if (observerAllowed(std.meta.stringToEnum(BrowserTool, tool.name).?)) try visible.append(arena, tool);
+        }
+        for (extra_tools) |tool| {
+            if (std.mem.eql(u8, tool.name, "session_list") or std.mem.eql(u8, tool.name, "session_observe")) try visible.append(arena, tool);
+        }
+        return server.sendResult(id, .{ .tools = visible.items });
+    }
     try server.sendResult(id, .{ .tools = &all_tools });
+}
+
+fn observerAllowed(tool: BrowserTool) bool {
+    return switch (tool) {
+        .diagnostics, .capabilities, .snapshot, .tree, .nodeDetails, .findElement, .getUrl, .interactiveElements, .markdown, .html, .links, .structuredData, .detectForms, .reportDiagnostic => true,
+        else => false,
+    };
 }
 
 pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Request) !void {
@@ -149,6 +174,7 @@ pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
 
     if (std.meta.stringToEnum(ExtraTool, call_params.name)) |tool| {
         return switch (tool) {
+            .session_observe => handleSessionObserve(server, arena, id, call_params.arguments),
             .save => handleSave(server, arena, id, call_params.arguments),
             .session_new => handleSessionNew(server, arena, id, call_params.arguments),
             .session_list => handleSessionList(server, arena, id),
@@ -171,7 +197,19 @@ fn dispatchBrowserTool(
     };
 
     const active = server.active_session;
-    const result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true }) catch |err| {
+    if (server.isObserver()) {
+        const safe = observerAllowed(tool);
+        const navigates = if (arguments) |args| (args == .object and ((tool != .reportDiagnostic and args.object.contains("url")) or args.object.contains("expect"))) else false;
+        if (!safe or navigates) return sendToolResultText(server, id, "ObserverReadOnly: this connection can inspect the existing page and diagnostics but cannot control it or navigate.", true);
+    }
+    const peer = try server.peer(server.active_peer_id);
+    const previous_cursor = active.session.diagnostic_cursor;
+    active.session.diagnostic_cursor = peer.summary_cursor;
+    defer {
+        peer.summary_cursor = active.session.diagnostic_cursor;
+        active.session.diagnostic_cursor = previous_cursor;
+    }
+    const result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true, .actor = server.active_peer_id }) catch |err| {
         // evaluate/extract surface failures in-band so the LLM can self-correct;
         // other tools' operational failures are protocol-level.
         if (surfacesErrorInBand(tool)) {
@@ -179,7 +217,7 @@ fn dispatchBrowserTool(
         }
         const code: protocol.ErrorCode = switch (err) {
             error.FrameNotLoaded => .FrameNotLoaded,
-            error.NodeNotFound, error.InvalidParams => .InvalidParams,
+            error.NodeNotFound, error.InvalidParams, error.ActionBlocked => .InvalidParams,
             error.Cancelled => .Cancelled,
             error.Timeout, error.NavigationTimeout => .Timeout,
             error.NavigationFailed, error.InternalError, error.OutOfMemory => .InternalError,
@@ -203,6 +241,15 @@ fn dispatchBrowserTool(
             .isError = result.is_error,
         });
     }
+    if (result.diagnostics) |diagnostics| if (tool != .diagnostics and tool != .capabilities and tool != .snapshot and (diagnostics.events.len > 0 or result.verification != null)) {
+        const Metadata = struct { text: []const u8, operationId: ?u64, verification: ?browser_tools.Verification, diagnostics: lp.Diagnostics.Batch };
+        const content = [_]protocol.TextContent([]const u8){.{ .text = result.text }};
+        return server.sendResult(id, protocol.StructuredCallToolResult([]const protocol.TextContent([]const u8), Metadata){
+            .content = &content,
+            .isError = result.is_error,
+            .structuredContent = .{ .text = result.data_text orelse result.text, .operationId = result.operation_id, .verification = result.verification, .diagnostics = diagnostics },
+        });
+    };
     try sendToolResultText(server, id, result.text, result.is_error);
 }
 
@@ -211,6 +258,7 @@ fn surfacesErrorInBand(tool: BrowserTool) bool {
 }
 
 fn handleSave(server: *Server, arena: std.mem.Allocator, id: std.json.Value, arguments: ?std.json.Value) !void {
+    if (server.isObserver()) return sendToolResultText(server, id, "ObserverReadOnly", true);
     const Args = struct { path: []const u8, script: []const u8 };
     const args = browser_tools.parseArgs(Args, arena, arguments) catch {
         return server.sendError(id, .InvalidParams, "expected { path: string, script: string }");
@@ -249,11 +297,14 @@ fn requireMultiSession(server: *Server, id: std.json.Value) !bool {
 }
 
 fn handleSessionNew(server: *Server, arena: std.mem.Allocator, id: std.json.Value, arguments: ?std.json.Value) !void {
+    if (server.isObserver()) return sendToolResultText(server, id, "ObserverReadOnly", true);
     if (!try requireMultiSession(server, id)) return;
     const Args = struct { name: ?[]const u8 = null };
     const args = browser_tools.parseArgsOrDefault(Args, arena, arguments) catch {
         return server.sendError(id, .InvalidParams, "expected { name?: string }");
     };
+
+    if (args.name) |name| if (name.len > 128 or std.mem.findAny(u8, name, "\r\n") != null) return server.sendError(id, .InvalidParams, "session names must be at most 128 bytes without newlines");
 
     const requested: ?[]const u8 = if (args.name) |n| (if (n.len > 0) n else null) else null;
     const sid = requested orelse (server.nextSessionId(arena) catch
@@ -267,13 +318,14 @@ fn handleSessionNew(server: *Server, arena: std.mem.Allocator, id: std.json.Valu
 
 fn handleSessionList(server: *Server, arena: std.mem.Allocator, id: std.json.Value) !void {
     if (!try requireMultiSession(server, id)) return;
-    const Entry = struct { id: []const u8, url: ?[]const u8 };
+    const Entry = struct { id: []const u8, url: ?[]const u8, controller: ?[]const u8, diagnosticCursor: u64 };
     var list: std.ArrayList(Entry) = .empty;
 
     var it = server.sessions.iterator();
     while (it.next()) |kv| {
         const url: ?[]const u8 = if (kv.value_ptr.*.session.currentFrame()) |frame| frame.url else null;
-        list.append(arena, .{ .id = kv.key_ptr.*, .url = url }) catch
+        const controller = if (server.borrowed) "native-agent" else if (server.peers.get(kv.key_ptr.*)) |p| p.client_name else null;
+        list.append(arena, .{ .id = kv.key_ptr.*, .url = if (url) |u| try lp.redact.url(arena, u) else null, .controller = controller, .diagnosticCursor = kv.value_ptr.*.session.diagnostics.sequence }) catch
             return sendErrorContent(server, id, "out of memory");
     }
 
@@ -283,6 +335,7 @@ fn handleSessionList(server: *Server, arena: std.mem.Allocator, id: std.json.Val
 }
 
 fn handleSessionClose(server: *Server, arena: std.mem.Allocator, id: std.json.Value, arguments: ?std.json.Value) !void {
+    if (server.isObserver()) return sendToolResultText(server, id, "ObserverReadOnly", true);
     if (!try requireMultiSession(server, id)) return;
     const Args = struct { id: []const u8 };
     const args = browser_tools.parseArgs(Args, arena, arguments) catch {
@@ -302,6 +355,14 @@ fn handleSessionClose(server: *Server, arena: std.mem.Allocator, id: std.json.Va
     }
 
     return sendToolResultFmt(server, arena, id, "closed session {s}", .{args.id});
+}
+
+fn handleSessionObserve(server: *Server, arena: std.mem.Allocator, id: std.json.Value, arguments: ?std.json.Value) !void {
+    if (!try requireMultiSession(server, id)) return;
+    const Args = struct { id: []const u8 };
+    const args = browser_tools.parseArgs(Args, arena, arguments) catch return server.sendError(id, .InvalidParams, "expected { id: string }");
+    const observer_id = server.observeSession(arena, args.id) catch |err| return sendToolResultText(server, id, @errorName(err), true);
+    try sendToolResultFmt(server, arena, id, "observer {s}; use this Mcp-Session-Id to inspect session {s}", .{ observer_id, args.id });
 }
 
 fn writeScript(path: []const u8, content: []const u8) !void {
@@ -1246,7 +1307,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
         out.clearRetainingCapacity();
     }
 
-    for ([_][]const u8{ "#btnPreventDefault", "#btnDisabled", "#focusTarget", "#plain" }) |selector| {
+    for ([_][]const u8{ "#btnPreventDefault", "#focusTarget", "#plain" }) |selector| {
         const msg = try aa.print("{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"click\",\"arguments\":{{\"selector\":\"{s}\"}}}}}}", .{selector});
         try router.handleMessage(server, aa, msg);
         try testing.expect(std.mem.find(u8, out.written(), "Clicked element") != null);
@@ -1277,16 +1338,16 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
         out.clearRetainingCapacity();
     }
 
-    // A scroll container, and a node with no scroll-container ancestor, are
-    // scrolled themselves.
+    // Scroll containers move; a target without overflow stays put and must
+    // report its actual offset rather than the requested one.
     const scrollbox = frame.document.getElementById("scrollbox", frame).?.asNode();
     const scrollbox_id = (try server.active_session.registry.register(scrollbox)).id;
     const plain = frame.document.getElementById("plain", frame).?.asNode();
     const plain_id = (try server.active_session.registry.register(plain)).id;
-    for ([_]struct { id: lp.NodeRegistry.Id, y: i32 }{ .{ .id = scrollbox_id, .y = 50 }, .{ .id = plain_id, .y = 7 } }) |c| {
+    for ([_]struct { id: lp.NodeRegistry.Id, y: i32, expected_y: u32 }{ .{ .id = scrollbox_id, .y = 50, .expected_y = 50 }, .{ .id = plain_id, .y = 7, .expected_y = 0 } }) |c| {
         const msg = try aa.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"scroll\",\"arguments\":{{\"backendNodeId\":{d},\"y\":{d}}}}}}}", .{ c.id, c.y });
         try router.handleMessage(server, aa, msg);
-        const expected = try aa.print("Scrolled element (backendNodeId: {d}) to x: 0, y: {d}", .{ c.id, c.y });
+        const expected = try aa.print("Scrolled element (backendNodeId: {d}) to x: 0, y: {d}", .{ c.id, c.expected_y });
         try testing.expect(std.mem.find(u8, out.written(), expected) != null);
         out.clearRetainingCapacity();
     }
@@ -1416,14 +1477,14 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
         \\   'pointerup:0:0:0:mouse:true', 'mouseup:0:0:1::true', 'click:0:0:1:mouse:true'
         \\ ]) &&
         \\ JSON.stringify(window.seqPrevented) === JSON.stringify(['pointerdown', 'pointerup', 'click']) &&
-        \\ JSON.stringify(window.disabledEvents) === JSON.stringify(['pointerdown', 'pointerup']) &&
+        \\ JSON.stringify(window.disabledEvents) === JSON.stringify([]) &&
         \\ window.focusTargetFocused === true && window.plainBlurred === true &&
         \\ window.clicked === true && window.inputVal === 'hello' &&
         \\ window.changed === true && window.selChanged === 'opt2' &&
         \\ document.getElementById('outerscroll').scrollTop === 30 &&
         \\ document.getElementById('innerleaf').scrollTop === 0 &&
         \\ document.getElementById('sheetscroll').scrollTop === 30 &&
-        \\ document.getElementById('plain').scrollTop === 7 &&
+        \\ document.getElementById('plain').scrollTop === 0 &&
         \\ window.scrollX === 5 && window.scrollY === 20 &&
         \\ window.hovered === true &&
         \\ window.keyPressed === 'Enter' && window.keyCode === 'Enter' && window.keyReleased === 'Enter' &&
@@ -1929,7 +1990,7 @@ test "MCP - getCookies: defaults to current page, url filter, all flag" {
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"getCookies"}}
     ;
     try router.handleMessage(server, testing.arena_allocator, default_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "session=abc") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "session=[redacted]") != null);
     try testing.expect(std.mem.find(u8, out.written(), "tracking=xyz") == null);
 
     out.clearRetainingCapacity();
@@ -1937,12 +1998,12 @@ test "MCP - getCookies: defaults to current page, url filter, all flag" {
         \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"getCookies","arguments":{"url":"http://other.test/"}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, url_msg);
-    try testing.expect(std.mem.find(u8, out.written(), "tracking=xyz") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "tracking=[redacted]") != null);
     try testing.expect(std.mem.find(u8, out.written(), "session=abc") == null);
 
     out.clearRetainingCapacity();
     const all_msg =
-        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getCookies","arguments":{"all":true}}}
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getCookies","arguments":{"all":true,"includeValues":true}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, all_msg);
     try testing.expect(std.mem.find(u8, out.written(), "session=abc") != null);

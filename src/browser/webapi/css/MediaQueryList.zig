@@ -33,7 +33,7 @@ pub const Proto = EventTarget;
 _proto: *EventTarget,
 _frame: *Frame,
 _media: []const u8,
-// What listeners last observed; `change` fires when the viewport flips it.
+// What listeners last observed; `change` fires when media features flip it.
 _matches: bool,
 _on_change: ?js.Function.Global = null,
 
@@ -43,7 +43,7 @@ pub fn init(query: []const u8, frame: *Frame) !*MediaQueryList {
         ._proto = undefined,
         ._media = media,
         ._frame = frame,
-        ._matches = MediaQuery.matches(media, frame.page.getViewport()),
+        ._matches = MediaQuery.matchesWithPreferences(media, frame.page.getViewport(), frame.page.session.browser.emulated_media_preferences),
     });
     try frame._media_query_lists.append(frame.arena, self);
     return self;
@@ -57,15 +57,13 @@ pub fn getMedia(self: *const MediaQueryList) []const u8 {
     return self._media;
 }
 
-/// Re-evaluates the stored query against the current viewport on every call
-/// so the result stays in sync with viewport emulation. The viewport comes
-/// from the page (overridable via Emulation.setDeviceMetricsOverride),
-/// matching `Window.innerWidth` / `innerHeight`.
+/// Re-evaluates against the same viewport and media preferences as CSS @media.
 fn getMatches(self: *const MediaQueryList) bool {
-    return MediaQuery.matches(self._media, self._frame.page.getViewport());
+    const page = self._frame.page;
+    return MediaQuery.matchesWithPreferences(self._media, page.getViewport(), page.session.browser.emulated_media_preferences);
 }
 
-pub fn viewportChanged(self: *MediaQueryList) void {
+pub fn mediaFeaturesChanged(self: *MediaQueryList) void {
     const matches = self.getMatches();
     if (matches == self._matches) return;
     self._matches = matches;

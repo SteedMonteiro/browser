@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, link, rm, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, link, open, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -42,6 +43,59 @@ export async function screenshot(cdp, { path, fullPage = true }) {
   await writeFile(path, png, { flag: 'wx' });
 }
 
+function encoding(extension) {
+  // Per-frame palettes stream without buffering the whole GIF or dithering UI colors.
+  return extension === '.gif'
+    ? ['-filter_complex', '[0:v]split[frames][palette];[palette]palettegen=stats_mode=single[colors];[frames][colors]paletteuse=new=1:dither=none', '-c:v', 'gif', '-loop', '0']
+    : ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', ...(extension === '.mp4'
+      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-movflags', '+faststart']
+      : ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-crf', '32', '-b:v', '0']), '-pix_fmt', 'yuv420p'];
+}
+
+/** Encode bounded native tool checkpoints without replaying or waiting in real time. */
+export async function encodeFrames({ directory, count, path, fps = 5, ffmpeg = 'ffmpeg', signal }) {
+  const extension = extname(path ?? '').toLowerCase();
+  if (!['.mp4', '.webm', '.gif'].includes(extension)) throw new Error('Recording path must end in .mp4, .webm or .gif');
+  if (!Number.isInteger(count) || count < 1 || count > 128) throw new Error('Checkpoint count must be between 1 and 128');
+  if (!Number.isFinite(fps) || fps < 1 || fps > 60) throw new Error('fps must be between 1 and 60');
+  signal?.throwIfAborted();
+  let first;
+  for (let index = 1; index <= count; index++) {
+    const file = await open(join(directory, `${String(index).padStart(6, '0')}.png`));
+    const png = Buffer.alloc(24);
+    try {
+      const { bytesRead } = await file.read(png, 0, 24, 0);
+      if (bytesRead < 24 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('Invalid checkpoint PNG');
+    } finally { await file.close(); }
+    first ??= png;
+    if (!png.subarray(16, 24).equals(first.subarray(16, 24))) throw new Error('The viewport size changed during recording');
+    signal?.throwIfAborted();
+  }
+  await mkdir(dirname(resolve(path)), { recursive: true });
+  const temporary = await mkdtemp(join(dirname(resolve(path)), '.lightpanda-video-'));
+  const output = join(temporary, `video${extension}`);
+  const encoder = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-xerror', '-y', '-framerate', String(fps), '-start_number', '1', '-i', '%06d.png', '-frames:v', String(count), '-an', ...encoding(extension), output], { cwd: resolve(directory), stdio: ['ignore', 'ignore', 'pipe'] });
+  let diagnostics = '', spawnError;
+  encoder.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-8192); });
+  const closed = new Promise(resolve => { encoder.once('error', error => { spawnError = error; }); encoder.once('close', resolve); });
+  const cancel = () => encoder.kill('SIGKILL');
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const code = await bounded(closed, 30000, 'Checkpoint encoding');
+    signal?.throwIfAborted();
+    if (code !== 0) throw new Error(spawnError ? `Cannot start FFmpeg: ${spawnError.message}` : `FFmpeg exited with ${code}: ${diagnostics.trim()}`);
+    await link(output, resolve(path));
+    return { frames: count, duration: count / fps, width: first.readUInt32BE(16), height: first.readUInt32BE(20), mode: 'tool-checkpoints' };
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    if (encoder.exitCode === null && encoder.signalCode === null) {
+      encoder.kill('SIGKILL');
+      await bounded(closed, 1000, 'FFmpeg shutdown').catch(() => encoder.unref());
+    }
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
 /**
  * Sample the native viewport into MP4, WebM or GIF. Only one CDP capture and one
  * encoder write run at a time. Missed intervals hold the preceding image,
@@ -63,19 +117,10 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
   await mkdir(dirname(resolve(path)), { recursive: true });
   const temporary = await mkdtemp(join(dirname(resolve(path)), '.lightpanda-video-'));
   const output = join(temporary, `video${extension}`);
-  // Per-frame palettes keep GIF encoding streaming; a whole-clip palette
-  // would buffer frames until recording ends. Avoid dithering flat UI colors,
-  // so subtle differences between card backgrounds and borders stay intact.
-  // GIF retains odd dimensions.
-  const encoding = extension === '.gif'
-    ? ['-filter_complex', '[0:v]split[frames][palette];[palette]palettegen=stats_mode=single[colors];[frames][colors]paletteuse=new=1:dither=none', '-c:v', 'gif', '-loop', '0']
-    : ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', ...(extension === '.mp4'
-      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-movflags', '+faststart']
-      : ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-crf', '32', '-b:v', '0']), '-pix_fmt', 'yuv420p'];
   const encoder = spawn(ffmpeg, [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
     '-f', 'image2pipe', '-framerate', String(fps), '-vcodec', 'png', '-i', 'pipe:0',
-    '-an', ...encoding, output,
+    '-an', ...encoding(extension), output,
   ], { stdio: ['pipe', 'ignore', 'pipe'] });
   let diagnostics = '';
   encoder.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk.toString()).slice(-8192); });
@@ -244,6 +289,6 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

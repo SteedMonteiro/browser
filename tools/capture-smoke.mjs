@@ -64,10 +64,21 @@ try {
   const updated = spawnSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'changed.png'), '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
   assert.equal(updated.status, 0, updated.stderr.toString());
   assert.deepEqual(updated.stdout.subarray((2 * 80 + 2) * 3, (2 * 80 + 2) * 3 + 3), Buffer.from([0, 255, 0]));
+  const translated = await cdp.send('Runtime.evaluate', {
+    expression: "const box = document.getElementById('first'); box.style.transform = 'translateX(20px)'; ({x:box.getBoundingClientRect().x,offset:box.offsetLeft,width:box.offsetWidth})",
+    returnByValue: true,
+  });
+  assert.equal(translated.exceptionDetails, undefined);
+  assert.deepEqual(translated.result.value, { x: 20, offset: 0, width: 40 });
+  await screenshot(cdp, { path: join(dir, 'translated.png'), fullPage: false });
+  const pixels = spawnSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'translated.png'), '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
+  assert.equal(pixels.status, 0, pixels.stderr.toString());
+  assert.deepEqual(pixels.stdout.subarray((2 * 80 + 2) * 3, (2 * 80 + 2) * 3 + 3), Buffer.from([255, 255, 255]));
+  assert.deepEqual(pixels.stdout.subarray((2 * 80 + 22) * 3, (2 * 80 + 22) * 3 + 3), Buffer.from([0, 255, 0]));
   for (const extension of ['mp4', 'webm', 'gif']) {
     const path = join(dir, `page.${extension}`);
     const recording = await recordVideo(cdp, { path, fps: 5, duration: 0.4 });
-    assert.equal(recording.frames, 2);
+    assert.equal(recording.frames, 3);
     assert.ok((await readFile(path)).length > 0);
     const probe = spawnSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', path]);
     assert.equal(probe.status, 0, probe.stderr.toString());
@@ -76,7 +87,7 @@ try {
     assert.equal(stream.height, 40);
   }
   await browser.send('Target.closeTarget', { targetId });
-  console.log('Native CSS flex/color pixels, live DOM/style changes and PNG, MP4, WebM, GIF exports verified.');
+  console.log('Native CSS flex/color/translation pixels, layout offsets, live changes and PNG, MP4, WebM, GIF exports verified.');
 } finally {
   browser?.close();
   child.kill('SIGTERM');

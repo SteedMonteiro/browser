@@ -483,7 +483,10 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
     const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
 
     switch (node.dom._type) {
-        .element => {},
+        .element => {
+            const frame = node.dom.ownerFrame(bc.mainFrame() orelse return error.FrameNotLoaded) orelse return error.FrameNotLoaded;
+            node.dom.subtype(DOMNode.Element).scrollIntoViewIfNeeded(true, frame);
+        },
         .document => {},
         .cdata => {},
         else => return error.NodeDoesNotHaveGeometry,
@@ -1489,6 +1492,12 @@ test "cdp.dom: getBoxModel" {
     });
     try ctx.expectSentResult(.{ .nodeId = 3 }, .{ .id = 4 });
 
+    try ctx.processMessage(.{
+        .id = 40,
+        .method = "Runtime.evaluate",
+        .params = .{ .expression = "document.querySelector('p').style.cssText = 'width:80px;height:20px;margin:0'" },
+    });
+
     // Box model on the <p> nodeId returned above.
     // Note: nodeId 6 is <head>, which is `display: none` per HTML Rendering
     // §15.3.1, so its box model is all-zeros — exercise a visible element.
@@ -1498,11 +1507,11 @@ test "cdp.dom: getBoxModel" {
         .params = .{ .nodeId = 3 },
     });
     try ctx.expectSentResult(.{ .model = BoxModel{
-        .content = Quad{ 0.0, 25.0, 5.0, 25.0, 5.0, 30.0, 0.0, 30.0 },
-        .padding = Quad{ 0.0, 25.0, 5.0, 25.0, 5.0, 30.0, 0.0, 30.0 },
-        .border = Quad{ 0.0, 25.0, 5.0, 25.0, 5.0, 30.0, 0.0, 30.0 },
-        .margin = Quad{ 0.0, 25.0, 5.0, 25.0, 5.0, 30.0, 0.0, 30.0 },
-        .width = 5,
-        .height = 5,
+        .content = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .padding = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .border = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .margin = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .width = 80,
+        .height = 20,
     } }, .{ .id = 5 });
 }

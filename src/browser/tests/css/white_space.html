@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<style>
+  .pre { white-space: pre-line }
+  .normal { white-space: normal }
+  .important { white-space: pre-line !important }
+  .invalid { white-space: invalid !important }
+  @layer theme { .layered { white-space: pre-line !important } }
+  .layered { white-space: normal !important }
+  @media (min-width: 1px) { .media { white-space: pre-line } }
+</style>
+<div id="inline" style="white-space:pre-line">first
+second</div>
+<div id="pre" class="pre">first
+second</div>
+<div id="normal" class="normal">first
+second</div>
+
+<script id="inline_and_stylesheet">
+  for (const [id, expected] of [['inline', 'pre-line'], ['pre', 'pre-line'], ['normal', 'normal']]) {
+    const style = getComputedStyle(document.getElementById(id));
+    testing.expectEqual(expected, style.whiteSpace);
+    testing.expectEqual(expected, style.getPropertyValue('white-space'));
+  }
+  testing.expectEqual('pre-line', document.styleSheets[0].cssRules[0].style.whiteSpace);
+  testing.expectEqual('', document.getElementById('pre').style.whiteSpace);
+</script>
+
+<script id="cascade_inheritance_and_live_view">
+{
+  const parent = document.getElementById('pre');
+  const child = document.createElement('span');
+  parent.appendChild(child);
+  const style = getComputedStyle(child);
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.style.whiteSpace = 'initial';
+  testing.expectEqual('normal', style.whiteSpace);
+  child.style.whiteSpace = 'inherit';
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.style.whiteSpace = 'unset';
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.style.whiteSpace = 'nowrap';
+  testing.expectEqual('nowrap', style.whiteSpace);
+  child.className = 'important';
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.style.setProperty('white-space', 'pre-wrap', 'important');
+  testing.expectEqual('pre-wrap', style.whiteSpace);
+  child.style.removeProperty('white-space');
+  child.className = 'layered';
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.className = 'normal';
+  testing.expectEqual('normal', style.whiteSpace);
+  child.className = 'media';
+  testing.expectEqual('pre-line', style.whiteSpace);
+  child.className = '';
+  parent.className = 'normal';
+  testing.expectEqual('normal', style.whiteSpace);
+  document.styleSheets[0].insertRule('.normal { white-space: pre-line }', 2);
+  testing.expectEqual('pre-line', style.whiteSpace);
+  document.styleSheets[0].deleteRule(2);
+  testing.expectEqual('normal', style.whiteSpace);
+}
+</script>
+
+<script id="defaults_and_keywords">
+{
+  const pre = document.createElement('pre');
+  document.body.appendChild(pre);
+  testing.expectEqual('pre', getComputedStyle(pre).whiteSpace);
+  pre.style.whiteSpace = 'normal';
+  testing.expectEqual('normal', getComputedStyle(pre).whiteSpace);
+  const div = document.createElement('div');
+  document.body.appendChild(div);
+  testing.expectEqual('normal', getComputedStyle(div).whiteSpace);
+  for (const value of ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']) {
+    div.style.whiteSpace = value.toUpperCase();
+    testing.expectEqual(value, getComputedStyle(div).whiteSpace);
+  }
+  div.className = 'invalid';
+  div.style.whiteSpace = 'nowrap';
+  testing.expectEqual('nowrap', getComputedStyle(div).whiteSpace);
+}
+</script>

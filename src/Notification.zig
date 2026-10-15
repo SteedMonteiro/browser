@@ -94,6 +94,7 @@ const EventListeners = struct {
     javascript_dialog_opening: List = .{},
     console_message: List = .{},
     runtime_console_message: List = .{},
+    javascript_error: List = .{},
     model_context_tool_added: List = .{},
     model_context_tool_removed: List = .{},
     cookie_changed: List = .{},
@@ -125,6 +126,7 @@ const Events = union(enum) {
     javascript_dialog_opening: *const JavascriptDialogOpening,
     console_message: *const ConsoleMessage,
     runtime_console_message: *const ConsoleMessage,
+    javascript_error: *const @import("Diagnostics.zig").Event,
     model_context_tool_added: *const ModelContextToolEvent,
     model_context_tool_removed: *const ModelContextToolEvent,
     cookie_changed: *const CookieChanged,
@@ -368,7 +370,13 @@ pub const ConsoleMessage = struct {
     url: ?[]const u8 = null,
     line: ?u32 = null,
     columns: ?u32 = null,
+    frame_id: ?u32 = null,
+    stack: ?[]const u8 = null,
 };
+
+pub fn hasListeners(self: *const Notification, comptime event: EventType) bool {
+    return @field(self.event_listeners, @tagName(event)).first != null;
+}
 
 pub fn init(allocator: Allocator) !*Notification {
     const notification = try allocator.create(Notification);

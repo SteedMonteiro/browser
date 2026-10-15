@@ -536,6 +536,10 @@ const DispatchError = error{
     CompilationError,
     JsException,
     ExecutionTerminated,
+    WriteFailed,
+    CaptureTreeLimit,
+    RendererInit,
+    LayoutFailed,
 };
 
 fn dispatch(bidi: *BiDi, frame: *Frame, source: *Source, action: *const Action) DispatchError!void {

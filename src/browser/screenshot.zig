@@ -177,6 +177,163 @@ pub fn rendererFor(frame: *Frame) !*Renderer {
     return r;
 }
 
+const DOMRect = @import("webapi/DOMRect.zig");
+
+const SceneRect = extern struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+    client_width: f32 = 0,
+    client_height: f32 = 0,
+    scroll_width: f32 = 0,
+    scroll_height: f32 = 0,
+    client_left: f32 = 0,
+    client_top: f32 = 0,
+    css_width: f32 = 0,
+    css_height: f32 = 0,
+    flags: u32 = 0,
+    order: u32 = 0,
+};
+extern "c" fn lp_scene_layout(renderer: *Renderer, boxes: [*]const capture.Box, len: usize, width: u32, height: u32, out: [*]SceneRect) i32;
+extern "c" fn lp_scene_rect_abi(out: [*]u32) void;
+
+test "screenshot geometry: rust ABI" {
+    var got: [2 + @typeInfo(SceneRect).@"struct".field_names.len]u32 = undefined;
+    lp_scene_rect_abi(&got);
+    var expected: @TypeOf(got) = undefined;
+    expected[0] = @sizeOf(SceneRect);
+    expected[1] = @alignOf(SceneRect);
+    inline for (@typeInfo(SceneRect).@"struct".field_names, 2..) |name, i| expected[i] = @offsetOf(SceneRect, name);
+    try std.testing.expectEqualSlices(u32, &expected, &got);
+}
+
+// The scene is computed once per style/viewport revision, shared by CSSOM,
+// hit-testing and scroll limits. Offsets are applied at read time.
+pub const GeometryCache = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    version: ?usize = null,
+    width: u32 = 0,
+    height: u32 = 0,
+    boxes: []const capture.Box = &.{},
+    elements: []const ?*Element = &.{},
+    rects: []SceneRect = &.{},
+    indices: std.AutoHashMapUnmanaged(*Element, usize) = .empty,
+    extent_width: f64 = 0,
+    extent_height: f64 = 0,
+
+    pub fn deinit(self: *GeometryCache) void {
+        if (self.arena) |arena| arena.deinit();
+        self.* = .{};
+    }
+
+    pub fn clientRect(self: *const GeometryCache, index: usize, frame: *Frame) DOMRect.Data {
+        const raw = self.rects[index];
+        var rect: DOMRect.Data = .{ .x = raw.x + self.boxes[index].translate_x, .y = raw.y, .width = raw.width, .height = raw.height };
+        if (raw.flags & 16 != 0) return rect;
+        if (raw.flags & 2 == 0) {
+            rect.x -= @floatFromInt(frame.window.getScrollX());
+            rect.y -= @floatFromInt(frame.window.getScrollY());
+        }
+        var parent = self.boxes[index].parent;
+        while (parent != 0) : (parent = self.boxes[parent].parent) {
+            rect.x += self.boxes[parent].translate_x;
+            if (self.elements[parent]) |element| {
+                if (frame.page.element_scroll_positions.get(element)) |pos| {
+                    rect.x -= @floatFromInt(pos.x);
+                    rect.y -= @floatFromInt(pos.y);
+                }
+            }
+            if (self.rects[parent].flags & 16 != 0) break;
+        }
+        return rect;
+    }
+
+    pub fn paddingRect(self: *const GeometryCache, index: usize, frame: *Frame) DOMRect.Data {
+        const raw = self.rects[index];
+        const rect = self.clientRect(index, frame);
+        return .{ .x = rect.x + raw.client_left, .y = rect.y + raw.client_top, .width = raw.client_width, .height = raw.client_height };
+    }
+
+    pub fn hitTest(self: *const GeometryCache, x: f64, y: f64, ignore_x: bool, frame: *Frame) ?*Element {
+        var hit: ?*Element = null;
+        var order: u32 = 0;
+        for (self.elements, 0..) |maybe_element, i| {
+            const element = maybe_element orelse continue;
+            const raw = self.rects[i];
+            if (raw.flags & 1 == 0 or (hit != null and raw.order < order)) continue;
+            if (frame._style_manager.hasVisibilityHiddenInherited(element) or frame._style_manager.hasPointerEventsNone(element)) continue;
+            const rect = self.clientRect(i, frame);
+            if (rect.width <= 0 or rect.height <= 0 or y < rect.y or y >= rect.y + rect.height or (!ignore_x and (x < rect.x or x >= rect.x + rect.width))) continue;
+            var clipped = false;
+            if (raw.flags & 16 == 0) {
+                var parent = self.boxes[i].parent;
+                while (parent != 0) : (parent = self.boxes[parent].parent) {
+                    const ancestor = self.rects[parent];
+                    const clip = self.paddingRect(parent, frame);
+                    if ((ancestor.flags & 8 != 0 and (y < clip.y or y >= clip.y + clip.height)) or
+                        (!ignore_x and ancestor.flags & 4 != 0 and (x < clip.x or x >= clip.x + clip.width)))
+                    {
+                        clipped = true;
+                        break;
+                    }
+                    if (ancestor.flags & 16 != 0) break;
+                }
+            }
+            if (!clipped) {
+                hit = element;
+                order = raw.order;
+            }
+        }
+        return hit;
+    }
+};
+
+pub fn geometryFor(frame: *Frame) !*GeometryCache {
+    const cache = &frame._geometry;
+    const viewport = frame.page.getViewport();
+    if (cache.version == frame.page.style_version and cache.width == viewport.width and cache.height == viewport.height) return cache;
+    cache.deinit();
+    cache.arena = .init(frame._session.browser.allocator);
+    errdefer cache.deinit();
+    const arena = cache.arena.?.allocator();
+    const snapshot = try capture.snapshot(arena, .{ .root = frame.document.asNode() }, frame);
+    const rects = try arena.alloc(SceneRect, snapshot.boxes.len);
+    const rc = lp_scene_layout(try rendererFor(frame), snapshot.boxes.ptr, snapshot.boxes.len, viewport.width, viewport.height, rects.ptr);
+    if (rc != RC_OK) return error.LayoutFailed;
+    cache.boxes = snapshot.boxes;
+    cache.elements = snapshot.elements;
+    cache.rects = rects;
+    for (snapshot.elements, 0..) |maybe_element, i| {
+        if (maybe_element) |element| try cache.indices.put(arena, element, i);
+    }
+    cache.extent_width = rects[0].scroll_width;
+    cache.extent_height = rects[0].scroll_height;
+    cache.version = frame.page.style_version;
+    cache.width = viewport.width;
+    cache.height = viewport.height;
+    return cache;
+}
+
+pub fn elementRect(frame: *Frame, element: *Element) ?DOMRect.Data {
+    if (!element.asNode().isConnected()) return null;
+    const cache = geometryFor(frame) catch return .{};
+    const index = cache.indices.get(element) orelse return .{};
+    return cache.clientRect(index, frame);
+}
+
+pub fn elementAxis(frame: *Frame, element: *Element, comptime axis: Element.Axis, comptime scroll: bool) ?f64 {
+    const raw = elementLayout(frame, element) orelse return null;
+    return @round(if (axis == .width) (if (scroll) raw.scroll_width else raw.client_width) else (if (scroll) raw.scroll_height else raw.client_height));
+}
+
+pub fn elementLayout(frame: *Frame, element: *Element) ?SceneRect {
+    if (!element.asNode().isConnected()) return null;
+    const cache = geometryFor(frame) catch return .{};
+    const index = cache.indices.get(element) orelse return .{};
+    return cache.rects[index];
+}
+
 pub fn png(arena: Allocator, state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: *Frame) !u32 {
     const prepared = try preparePng(arena, state, opts, frame);
     return prepared.write(writer);
@@ -199,6 +356,8 @@ pub fn preparePng(arena: Allocator, state: RenderTree.State, opts: Opts, frame: 
         .opts = opts,
         .nodes = try capture.collect(arena, state, frame),
         .viewport_height = frame.page.getViewport().height,
+        .scroll_x = if (opts.height != 0 and opts.clip == null) @floatFromInt(frame.window.getScrollX()) else 0,
+        .scroll_y = if (opts.height != 0 and opts.clip == null) @floatFromInt(frame.window.getScrollY()) else 0,
         .renderer = try rendererFor(frame),
     };
 }
@@ -232,6 +391,8 @@ fn renderFailed(comptime what: []const u8, rc: i32) error{WriteFailed} {
 pub const Prepared = struct {
     opts: Opts,
     viewport_height: u32,
+    scroll_x: f32 = 0,
+    scroll_y: f32 = 0,
     nodes: []const capture.Box,
     renderer: *Renderer,
 
@@ -269,7 +430,7 @@ pub const Prepared = struct {
             .clip_h = clip.height,
             .scale = opts.scale,
             .flags = flags,
-        }, self.viewport_height, &content_height, &sink, Sink.write);
+        }, self.viewport_height, self.scroll_x, self.scroll_y, &content_height, &sink, Sink.write);
 
         if (rc == RC_OK) {
             return content_height;
@@ -630,6 +791,8 @@ extern "c" fn lp_render_scene_png(
     blocks_len: usize,
     opts: LpRenderOpts,
     viewport_height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
     content_height: *u32,
     ctx: *anyopaque,
     write: *const fn (ctx: *anyopaque, data: [*]const u8, len: usize) callconv(.c) bool,
@@ -1360,6 +1523,38 @@ test "browser.screenshot: rust abi matches" {
             return err;
         };
     }
+}
+
+test "browser.screenshot: white-space from a stylesheet matches inline pixels" {
+    defer testing.test_session.closeAllPages();
+    const frame = try testing.createFrame();
+    const html = try frame.document.createElement("html", null, frame);
+    _ = try frame.document.asNode().appendChild(html.asNode(), frame);
+    const body = try frame.document.createElement("body", null, frame);
+    _ = try html.asNode().appendChild(body.asNode(), frame);
+    try Frame.parse.htmlAsChildren(frame, body.asNode(),
+        \\<div style="white-space:pre-line">first
+        \\second</div><div class="pre">first
+        \\second</div><div class="normal">first
+        \\second</div>
+    );
+    const style = (try frame.document.createElement("style", null, frame)).as(Element.Html.Style);
+    try style.asNode().setTextContent(".pre { white-space: pre-line } .normal { white-space: normal }", frame);
+    _ = try body.asNode().appendChild(style.asNode(), frame);
+    var element = body.firstElementChild().?;
+    try testing.expectEqual("pre-line", frame._style_manager.whiteSpace(element.nextElementSibling().?));
+    try testing.expectEqual(false, frame._style_manager.paint_enabled);
+    var images: [3][]const u8 = undefined;
+    for (&images) |*image| {
+        var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+        _ = try png(testing.arena_allocator, .{ .root = element.asNode() }, .{ .width = 300 }, &out.writer, frame);
+        image.* = out.written();
+        element = element.nextElementSibling() orelse element;
+    }
+    try testing.expectEqualSlices(u8, images[0], images[1]);
+    const preserved_height = std.mem.readInt(u32, images[1][20..24], .big);
+    const collapsed_height = std.mem.readInt(u32, images[2][20..24], .big);
+    try testing.expect(preserved_height > collapsed_height);
 }
 
 test "browser.screenshot: png signature and dimensions" {

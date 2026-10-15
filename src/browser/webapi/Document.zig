@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const screenshot = @import("../screenshot.zig");
 const lp = @import("lightpanda");
 
 const idna = @import("../../sys/idna.zig");
@@ -83,13 +84,6 @@ _script_created_parser: ?Parser.Streaming = null,
 _close_requested: bool = false,
 _adopted_style_sheets: ?js.Object.Global = null,
 _selection: Selection = .{ ._rc = .init(1) },
-// extent() cache, keyed on style version and viewport.
-_extent: ?struct {
-    version: usize,
-    viewport_width: u32,
-    viewport_height: u32,
-    extent: Extent,
-} = null,
 // Ordered stack of currently-showing popovers
 _open_popovers: std.ArrayList(*Element) = .empty,
 
@@ -505,66 +499,11 @@ pub fn getDocumentElement(self: *Document) ?*Element {
 
 pub const Extent = struct { width: f64, height: f64 };
 
-/// The document's size. Height: enough for every synthetic position (5px per
-/// node), the bottom of every element with an inline height, and body's
-/// stacked children. Width: body's widest child. An inline size on body
-/// stretches both. A document without a frame isn't rendered, so it has no
-/// size.
+/// CSS scrollable extent from the same layout used for painting and hit-testing.
 pub fn extent(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
-    const version = frame.page.style_version;
-    const viewport = frame.page.getViewport();
-    if (self._extent) |cached| {
-        if (cached.version == version and cached.viewport_width == viewport.width and cached.viewport_height == viewport.height) {
-            return cached.extent;
-        }
-    }
-
-    const style_manager = &frame._style_manager;
-    var size: Extent = .{ .width = 0, .height = 0 };
-
-    // A nested spacer (virtualized lists) must extend the document even when
-    // its auto-height ancestors count as 5px each. Body's own children are
-    // stacked below instead. Only inline heights: virtualizers set theirs
-    // inline, and the cascade per element is too slow on every mutation.
-    var index: f64 = 0;
-    var tw = @import("TreeWalker.zig").Full.init(self.asNode(), .{});
-    while (tw.next()) |node| : (index += 1) {
-        const el = node.is(Element) orelse continue;
-        const parent = el.parentElement() orelse continue;
-        if (parent.isRootContainer()) {
-            continue;
-        }
-        if (style_manager.inlineSize(el, .height)) |height| {
-            size.height = @max(size.height, index * 5.0 + height);
-        }
-    }
-    size.height = @max(size.height, index * 5.0);
-
-    if (self.is(HTMLDocument)) |html_doc| {
-        if (html_doc.getBody()) |html_body| {
-            const body = html_body.asElement();
-            size.height = @max(size.height, body.contentAxis(frame, .height), style_manager.inlineSize(body, .height) orelse 0);
-            size.width = style_manager.inlineSize(body, .width) orelse 0;
-            var child = body.asNode().firstChild();
-            while (child) |node| : (child = node.nextSibling()) {
-                const el = node.is(Element) orelse continue;
-                if (!style_manager.hasDisplayNone(el)) {
-                    size.width = @max(size.width, el.getElementAxis(frame, .width).value);
-                }
-            }
-        }
-    }
-
-    // Whole pixels, like scroll offsets
-    size = .{ .width = @ceil(size.width), .height = @ceil(size.height) };
-    self._extent = .{
-        .version = version,
-        .viewport_width = viewport.width,
-        .viewport_height = viewport.height,
-        .extent = size,
-    };
-    return size;
+    const geometry = screenshot.geometryFor(frame) catch return .{ .width = 0, .height = 0 };
+    return .{ .width = @ceil(geometry.extent_width), .height = @ceil(geometry.extent_height) };
 }
 
 /// What the viewport scrolls over: the document, at least viewport-sized.
@@ -978,73 +917,16 @@ pub fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Eleme
     return self.elementFromPointImpl(x, y, false, frame);
 }
 
-// The faux layout gives most elements no useful horizontal extent, so
-// viewport-relative hit-testing (WebDriver scroll actions) matches on the
-// vertical axis only.
+// WebDriver wheel actions can request the vertical band alone.
 pub fn elementFromVerticalPoint(self: *Document, y: f64, frame: *Frame) !?*Element {
     return self.elementFromPointImpl(0, y, true, frame);
 }
 
-fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, frame: *Frame) !?*Element {
-    // DFS in document order; topmost = last visited element whose rect contains (x, y).
-    //
-    // Faux-layout shortcut: rect.top is calculateDocumentPosition × 5, which is
-    // monotonically increasing in document order. So we maintain a running
-    // preorder counter instead of calling calculateDocumentPosition per node
-    // (which itself is O(N)). Once the counter's y passes the query y, no
-    // later element can contain the point, and we can return.
-    //
-    // Hidden subtrees still count towards the index so positions agree with
-    // getBoundingClientRect; the hidden verdict just rides down the stack.
-    var topmost: ?*Element = null;
-
-    const root = self.asNode();
-    const style_manager = &(root.ownerFrame(frame) orelse return null)._style_manager;
-    const Entry = struct { node: *Node, hidden: bool };
-    var stack: std.ArrayList(Entry) = .empty;
-    try stack.append(frame.local_arena, .{ .node = root, .hidden = false });
-
-    var preorder_index: f64 = 0;
-
-    while (stack.items.len > 0) {
-        const entry = stack.pop() orelse break;
-        const node = entry.node;
-        var hidden = entry.hidden;
-        const pos = preorder_index * 5.0;
-
-        if (pos > y) {
-            // Monotonic: no later element has top <= y, so none can contain (x, y).
-            return topmost;
-        }
-
-        preorder_index += 1;
-        if (node.is(Element)) |element| {
-            hidden = hidden or style_manager.hasDisplayNone(element);
-            if (!hidden) {
-                if (y >= pos and y <= pos + element.boxAxis(frame, .height)) {
-                    if (ignore_x) {
-                        topmost = element;
-                    } else {
-                        // only bother calculating the horiziontal position for
-                        // elements contained by the vertical band
-                        const left = element.horizontalPosition(frame);
-                        if (x >= left and x <= left + element.boxAxis(frame, .width)) {
-                            topmost = element;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add children to stack in reverse order so we process them in document order
-        var child = node.lastChild();
-        while (child) |c| {
-            try stack.append(frame.local_arena, .{ .node = c, .hidden = hidden });
-            child = c.previousSibling();
-        }
-    }
-
-    return topmost;
+fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, _: *Frame) !?*Element {
+    const owner = self._frame orelse return null;
+    const viewport = owner.page.getViewport();
+    if (y < 0 or y >= @as(f64, @floatFromInt(viewport.height)) or (!ignore_x and (x < 0 or x >= @as(f64, @floatFromInt(viewport.width))))) return null;
+    return (try screenshot.geometryFor(owner)).hitTest(x, y, ignore_x, owner);
 }
 
 fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {

@@ -470,6 +470,11 @@ const Commands = cli.Builder(.{
             .{ .name = "system_prompt", .type = ?[:0]const u8 },
             .{ .name = "task", .type = ?[]const u8 },
             .{ .name = "trace", .type = ?[]const u8 },
+            .{ .name = "capture_dir", .type = ?[]const u8 },
+            .{ .name = "capture_final_only", .type = bool },
+            .{ .name = "viewport_width", .type = ?u32 },
+            .{ .name = "viewport_height", .type = ?u32 },
+            .{ .name = "observe_port", .type = ?u16 },
             .{ .name = "save", .type = ?[]const u8 },
             .{ .name = "attach", .short = 'a', .type = []const u8, .multiple = true },
             .{ .name = "verbosity", .type = ?AgentVerbosity },
@@ -950,7 +955,7 @@ pub fn httpSessionTimeout(self: *const Config) ?u64 {
 pub fn maxPendingConnections(self: *const Config) u31 {
     return switch (self.mode) {
         .serve => |opts| opts.cdp_max_pending_connections,
-        .mcp => 128,
+        .mcp, .agent => 128,
         else => unreachable,
     };
 }

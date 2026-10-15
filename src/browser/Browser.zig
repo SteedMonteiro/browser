@@ -28,6 +28,7 @@ const js = @import("js/js.zig");
 const Page = @import("Page.zig");
 const Session = @import("Session.zig");
 const Viewport = @import("Viewport.zig");
+const MediaQuery = @import("css/MediaQuery.zig");
 const DocumentRegistry = @import("DocumentRegistry.zig");
 
 const Selector = @import("webapi/selector/Selector.zig");
@@ -69,6 +70,9 @@ permissions: std.StringHashMapUnmanaged(PermissionState) = .empty,
 
 // Runtime viewport override
 viewport_override: ?Viewport = null,
+
+// Connection-scoped media preferences survive document and Session navigation.
+emulated_media_preferences: MediaQuery.Preferences = .{},
 
 // Screenshot renderer (fonts, glyph cache); created on the first screenshot.
 renderer: ?*lp.screenshot.Renderer = null,
@@ -231,7 +235,19 @@ pub fn clearPermissions(self: *Browser) void {
 // otherwise the compile-time default.
 pub fn setViewportOverride(self: *Browser, viewport: ?Viewport) void {
     self.viewport_override = viewport;
+    self.mediaFeaturesChanged();
+}
+
+pub fn setEmulatedMediaPreferences(self: *Browser, preferences: MediaQuery.Preferences) void {
+    if (std.meta.eql(self.emulated_media_preferences, preferences)) return;
+    self.emulated_media_preferences = preferences;
+    self.mediaFeaturesChanged();
+}
+
+fn mediaFeaturesChanged(self: *Browser) void {
     const session = &(self.session orelse return);
+    // A listener may read styles in another frame; invalidate all of them first.
+    for (session.pages.items) |page| page.invalidateMediaStyles();
     for (session.pages.items) |page| page.viewportChanged();
 }
 

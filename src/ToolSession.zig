@@ -54,6 +54,7 @@ pub fn init(self: *ToolSession, app: *App) !void {
 pub fn restartSession(self: *ToolSession) !void {
     self.session = try self.browser.newSession(self.notification);
     try self.session.enableConsoleCapture();
+    try self.session.enableDiagnostics();
 }
 
 /// The isolate must be current (`enterIsolate` if parked): Browser.deinit's

@@ -1073,7 +1073,7 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
                 try wba.signRequest(transfer, authority);
             }
 
-            if (self.serve_mode) {
+            if (self.serve_mode or (if (transfer.req.notification) |n| n.hasListeners(.http_request_start) else false)) {
                 transfer._notify_cdp = true;
                 transfer.notify(.http_request_start, &.{
                     .transfer = transfer,
@@ -2473,6 +2473,10 @@ pub const Transfer = struct {
 
     // Mirror this transfer's lifecycle as CDP Network.* events (serve mode).
     _notify_cdp: bool = false,
+    diagnostic_action_id: ?u64 = null,
+    diagnostic_actor: ?[]const u8 = null,
+    diagnostic_started_ms: u64 = 0,
+    diagnostic_body: std.ArrayList(u8) = .empty,
 
     // Response came from the http cache; drives the served-from-cache
     // notification at delivery.

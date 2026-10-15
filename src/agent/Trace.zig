@@ -35,6 +35,53 @@ started_ms: u64,
 model_started_ms: u64 = 0,
 model_calls: u32 = 0,
 tool_calls: u32 = 0,
+capture_dir: ?[]const u8 = null,
+capture_final_only: bool = false,
+capture_count: u16 = 0,
+last_frame_id: ?u32 = null,
+
+pub fn captureTo(self: *Trace, path: []const u8, final_only: bool) !void {
+    try std.Io.Dir.cwd().createDirPath(lp.io, path);
+    self.capture_dir = path;
+    self.capture_final_only = final_only;
+}
+
+const Capture = struct { path: ?[]const u8 = null, frameId: ?u32 = null, err: ?[]const u8 = null, truncated: bool = false };
+
+fn captureFrame(self: *Trace, a: std.mem.Allocator, frame: ?*lp.Frame) ?Capture {
+    const directory = self.capture_dir orelse return null;
+    const f = frame orelse return null;
+    if (self.capture_count == 128) return .{ .frameId = f._frame_id, .truncated = true };
+    f._session.browser.env.isolate.enter();
+    defer f._session.browser.env.isolate.exit();
+    const path = a.print("{s}/{d:0>6}.png", .{ directory, self.capture_count + 1 }) catch return .{ .err = "OutOfMemory" };
+    const state = lp.RenderTree.resolve(a, f.document.asNode(), .{}, f) catch |err| return .{ .err = @errorName(err) };
+    var prepared = lp.screenshot.preparePng(a, state, .fromViewport(f.page.getViewport(), false), f) catch |err| return .{ .err = @errorName(err) };
+    _ = lp.tools.writePng(&prepared, path) catch |err| return .{ .err = @errorName(err) };
+    self.capture_count += 1;
+    return .{ .path = path, .frameId = f._frame_id };
+}
+
+/// One final bounded journal/snapshot, including incidents after the last tool.
+pub fn browser(self: *Trace, session: *lp.Session, registry: *lp.NodeRegistry) void {
+    var arena: std.heap.ArenaAllocator = .init(self.line.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    session.browser.env.isolate.enter();
+    defer session.browser.env.isolate.exit();
+    const diagnostics = session.diagnostics.read(a, .{ .limit = 128, .maxBytes = 65536, .minLevel = .warning }) catch return;
+    const observer = session.tool_observer;
+    session.tool_observer = null;
+    defer session.tool_observer = observer;
+    var args: std.json.ObjectMap = .empty;
+    if (self.last_frame_id) |id| if (session.findFrameByFrameId(id) != null) {
+        args.put(a, "frameId", .{ .integer = id }) catch return;
+    };
+    const result = lp.tools.call(a, session, registry, "snapshot", .{ .object = args }, .{}) catch null;
+    const frame = if (self.last_frame_id) |id| session.findFrameByFrameId(id) else session.currentFrame();
+    const capture = if (self.capture_final_only) self.captureFrame(a, frame) else null;
+    self.write(.{ .type = "browser", .t = self.elapsed(), .diagnostics = diagnostics, .snapshot = if (result) |r| r.text else null, .capture = capture, .captureMode = if (self.capture_final_only) "final" else "tool-checkpoints", .captureLimit = 128, .captureCount = self.capture_count });
+}
 
 pub fn create(allocator: std.mem.Allocator, path: []const u8) !Trace {
     const file = try std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true });
@@ -47,7 +94,7 @@ pub fn deinit(self: *Trace) void {
 }
 
 pub fn run(self: *Trace, provider: []const u8, model: []const u8, task: ?[]const u8) void {
-    self.write(.{ .type = "run", .t = self.elapsed(), .provider = provider, .model = model, .task = task });
+    self.write(.{ .type = "run", .t = self.elapsed(), .provider = provider, .model = model, .task_bytes = if (task) |t| t.len else 0 });
 }
 
 pub fn modelStarted(self: *Trace) void {
@@ -69,18 +116,31 @@ pub fn modelCall(self: *Trace, phase: []const u8, result: *const zenai.provider.
 }
 
 pub fn toolCall(self: *Trace, name: []const u8, arguments: ?std.json.Value, result: *const ToolResult, ms: u64, frame: ?*lp.Frame) void {
+    var arena: std.heap.ArenaAllocator = .init(self.line.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (frame) |f| self.last_frame_id = f._frame_id;
+    const capture = if (!self.capture_final_only and !std.mem.eql(u8, name, "screenshot")) self.captureFrame(a, frame) else null;
+    const safe_args = if (arguments) |args| lp.redact.value(a, args, 0) catch null else null;
+    const page = if (frame) |f| lp.tools.pageState(f) else null;
     self.tool_calls += 1;
     self.write(.{
         .type = "tool",
         .t = self.elapsed(),
         .step = self.tool_calls,
         .name = name,
-        .args = arguments,
+        .args = safe_args,
         .ms = ms,
         .result_bytes = result.text.len,
         .@"error" = result.is_error,
+        .errorMessage = if (result.is_error) lp.redact.text(a, @import("../string.zig").truncateUtf8(result.text, 2048)) catch "[unavailable]" else null,
         .navigated = result.navigated,
-        .page = if (frame) |f| lp.tools.pageState(f) else null,
+        .page = if (page) |p| .{ .url = lp.redact.url(a, p.url) catch "[redacted]", .httpStatus = p.httpStatus } else null,
+        .operationId = result.operation_id,
+        .actor = result.actor,
+        .verification = result.verification,
+        .diagnostics = result.diagnostics,
+        .capture = capture,
     });
 }
 
@@ -130,7 +190,7 @@ fn write(self: *Trace, record: anytype) void {
     self.offset += self.line.written().len;
 }
 
-test "Trace writes one JSON line per step, arguments as given" {
+test "Trace writes one JSON line per step and redacts input values" {
     const path = "trace-test.jsonl";
     defer std.Io.Dir.cwd().deleteFile(lp.io, path) catch {};
 
@@ -169,9 +229,47 @@ test "Trace writes one JSON line per step, arguments as given" {
     try std.testing.expectEqual(70, tokens.get("cached").?.integer);
 
     const tool = records[2].value.object;
-    try std.testing.expectEqualStrings("$LP_PASSWORD", tool.get("args").?.object.get("value").?.string);
+    try std.testing.expectEqualStrings("[redacted]", tool.get("args").?.object.get("value").?.string);
     try std.testing.expectEqual(7, tool.get("result_bytes").?.integer);
     try std.testing.expect(tool.get("page") == null);
 
     try std.testing.expectEqual(1, records[3].value.object.get("model_calls").?.integer);
+}
+
+test "Trace final-only capture and semantic journal are bounded and release allocations" {
+    const testing = @import("../testing.zig");
+    const path = "trace-capture-test.jsonl";
+    const directory = "trace-capture-test-frames";
+    defer std.Io.Dir.cwd().deleteDir(lp.io, directory) catch {};
+    defer std.Io.Dir.cwd().deleteFile(lp.io, directory ++ "/000001.png") catch {};
+    defer std.Io.Dir.cwd().deleteFile(lp.io, path) catch {};
+    var trace: Trace = try .create(testing.allocator, path);
+    defer trace.deinit();
+    try trace.captureTo(directory, true);
+
+    var ts: lp.ToolSession = undefined;
+    try ts.init(testing.test_app);
+    defer ts.deinit();
+    ts.browser.setViewportOverride(.{ .width = 32, .height = 24 });
+    const page = try ts.session.createPage();
+    try page.navigate("about:blank", .{});
+    var runner = ts.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 2000, .{ .until = .done });
+    const frame = ts.session.currentFrame().?;
+    trace.toolCall("evaluate", null, &.{ .text = "ok" }, 0, frame);
+    try testing.expectEqual(0, trace.capture_count);
+    trace.browser(ts.session, &ts.registry);
+    try testing.expectEqual(1, trace.capture_count);
+
+    const png = try std.Io.Dir.cwd().readFileAlloc(lp.io, directory ++ "/000001.png", testing.allocator, .limited(32768));
+    defer testing.allocator.free(png);
+    try testing.expectEqualSlices(u8, &.{ 137, 80, 78, 71, 13, 10, 26, 10 }, png[0..8]);
+    const written = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, testing.allocator, .limited(65536));
+    defer testing.allocator.free(written);
+    try testing.expect(std.mem.find(u8, written, "\"type\":\"browser\"") != null);
+    try testing.expect(std.mem.find(u8, written, "\"snapshot\":") != null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    trace.capture_count = 128;
+    try testing.expect(trace.captureFrame(arena.allocator(), frame).?.truncated);
 }

@@ -384,6 +384,7 @@ pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, rej
 
     if (no_handler) {
         self.page.recordJsError(error.JsException);
+        if (rejection.reason()) |reason| self._session.reportJsError(reason, .rejection, self.page.frame._frame_id, self.url);
     }
 
     const target = self.asEventTarget();
@@ -474,6 +475,7 @@ pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
     }
 
     self.page.recordJsError(error.JsException);
+    self._session.reportJsError(err, .exception, self.page.frame._frame_id, self.url);
 
     self._reporting_error = true;
     defer self._reporting_error = false;

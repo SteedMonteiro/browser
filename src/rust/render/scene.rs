@@ -34,6 +34,9 @@ pub struct BoxNode {
     text_len: usize,
     declarations: *const Declaration,
     declarations_len: usize,
+    scroll_x: f32,
+    scroll_y: f32,
+    translate_x: f32,
 }
 
 // The ABI only borrows buffers owned by the capture arena for this call.
@@ -108,6 +111,9 @@ struct Node<'a> {
     visual: Visual,
     inline: bool,
     fixed: bool,
+    scroll_x: f32,
+    scroll_y: f32,
+    translate_x: f32,
     kind: u32,
     tag: &'a str,
     text: &'a str,
@@ -282,6 +288,9 @@ unsafe fn nodes_from_ffi<'a>(
             },
             inline: r.kind == 1 || is_inline(tag),
             fixed: false,
+            scroll_x: r.scroll_x,
+            scroll_y: r.scroll_y,
+            translate_x: r.translate_x,
             kind: r.kind,
             tag,
             text: string(r.text, r.text_len)?,
@@ -342,6 +351,8 @@ unsafe fn nodes_from_ffi<'a>(
         if matches!(tag, "input" | "textarea") {
             node.inline = false;
             node.style.size.width = Dimension::length(185.0);
+            node.style.item_is_replaced = true;
+            node.visual.text.whitespace = if tag == "input" { "pre" } else { "pre-wrap" }.into();
         }
         let declarations = if r.declarations_len == 0 {
             &[][..]
@@ -421,6 +432,9 @@ unsafe fn nodes_from_ffi<'a>(
                 }
                 "position" => {
                     node.fixed = v == "fixed";
+                    if matches!(v, "absolute" | "fixed") {
+                        node.inline = false;
+                    }
                     node.style.position = if matches!(v, "absolute" | "fixed") {
                         Position::Absolute
                     } else {
@@ -592,7 +606,8 @@ unsafe fn nodes_from_ffi<'a>(
                     };
                 }
                 "font-style" => node.visual.text.italic = matches!(v, "italic" | "oblique"),
-                "font-family" => node.visual.text.family = v.into(),
+                // Named fonts may be absent from the bundled font set.
+                "font-family" => node.visual.text.family = format!("{v}, sans-serif"),
                 "line-height" => {
                     if let Some(n) = number(v).filter(|n| *n >= 0.0) {
                         node.visual.text.line_height = LineHeight::FontSizeRelative(n);
@@ -705,12 +720,14 @@ unsafe fn nodes_from_ffi<'a>(
 struct TextBox {
     layout: parley::Layout<Rgb>,
     nowrap: bool,
+    intrinsic_height: f32,
     align: Alignment,
 }
 struct Item {
     id: NodeId,
     source: usize,
     text: Option<usize>,
+    text_sources: Vec<usize>,
     anonymous: bool,
     children: Vec<usize>,
 }
@@ -810,7 +827,11 @@ impl<'a> Scene<'a> {
                     line_start = n.text.ends_with('\n');
                 } else {
                     for c in n.text.chars() {
-                        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000c}') {
+                        if c == '\n' && t.whitespace == "pre-line" {
+                            content.push('\n');
+                            pending_space = false;
+                            line_start = true;
+                        } else if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000c}') {
                             pending_space = true;
                         } else {
                             if pending_space && !line_start {
@@ -835,9 +856,22 @@ impl<'a> Scene<'a> {
         }
         let (layout, _) = builder.build();
         let index = self.texts.len();
+        let control_rows = match self.nodes[source].tag {
+            "input" => 1.0,
+            "textarea" => 2.0,
+            _ => 0.0,
+        };
+        let line_height = match base.line_height {
+            LineHeight::Absolute(value) => value,
+            LineHeight::FontSizeRelative(value) | LineHeight::MetricsRelative(value) => {
+                value * base.size
+            }
+        };
         self.texts.push(TextBox {
             layout,
-            nowrap: matches!(base.whitespace.as_str(), "nowrap" | "pre"),
+            nowrap: self.nodes[source].tag == "input"
+                || matches!(base.whitespace.as_str(), "nowrap" | "pre"),
+            intrinsic_height: control_rows * line_height,
             align: base.align,
         });
         index
@@ -862,6 +896,7 @@ impl<'a> Scene<'a> {
             id,
             source,
             text: Some(text),
+            text_sources: indices.to_vec(),
             anonymous: true,
             children: Vec::new(),
         });
@@ -885,9 +920,15 @@ impl<'a> Scene<'a> {
             kind != 2 && children.iter().all(|c| self.nodes[*c].inline) && !children.is_empty();
         let mut item_children = Vec::new();
         let mut text = None;
+        let mut text_sources = Vec::new();
         let id = if kind == 2 {
             self.tree.new_leaf(style)?
-        } else if kind == 1 || only_inline && inline_context || !n.text.is_empty() {
+        } else if kind == 1
+            || only_inline && inline_context
+            || !n.text.is_empty()
+            || matches!(n.tag, "input" | "textarea")
+        {
+            text_sources = children.clone();
             let t = self.text_box(renderer, i, &children, scale);
             text = Some(t);
             self.tree.new_leaf_with_context(style, t)?
@@ -925,6 +966,7 @@ impl<'a> Scene<'a> {
             id,
             source: i,
             text,
+            text_sources,
             anonymous: false,
             children: item_children,
         });
@@ -964,6 +1006,7 @@ impl<'a> Scene<'a> {
                 id,
                 source: 0,
                 text: None,
+                text_sources: Vec::new(),
                 anonymous: true,
                 children: self.fixed.clone(),
             });
@@ -1000,7 +1043,10 @@ impl<'a> Scene<'a> {
                             .break_all_lines(width.map(|w| w.max(0.0) * scale));
                         Size {
                             width: known.width.unwrap_or(text.layout.width() / scale),
-                            height: known.height.unwrap_or(text.layout.height() / scale),
+                            // Empty text controls retain their UA line/row box.
+                            height: known.height.unwrap_or(
+                                (text.layout.height() / scale).max(text.intrinsic_height),
+                            ),
                         }
                     },
                 )
@@ -1020,9 +1066,20 @@ impl<'a> Scene<'a> {
         Ok((root, max_bottom.ceil().max(1.0) as u32))
     }
     fn paint(&mut self, renderer: &mut Renderer, root: usize, pixmap: &mut Pixmap, scale: f32) {
+        self.paint_scrolled(renderer, root, pixmap, scale, 0.0, 0.0);
+    }
+    fn paint_scrolled(
+        &mut self,
+        renderer: &mut Renderer,
+        root: usize,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) {
         let bounds =
             Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
-        let mut stack = vec![(root, 0.0, 0.0, bounds)];
+        let mut stack = vec![(root, -scroll_x * scale, -scroll_y * scale, bounds)];
         while let Some((i, px, py, clip)) = stack.pop() {
             let item = &self.items[i];
             let l = self.tree.layout(item.id).unwrap();
@@ -1030,7 +1087,19 @@ impl<'a> Scene<'a> {
             if node.style.display == Display::None {
                 continue;
             }
-            let x = px + l.location.x * scale;
+            let (px, py, clip) = if node.fixed && !item.anonymous {
+                (0.0, 0.0, bounds)
+            } else {
+                (px, py, clip)
+            };
+            let x = px
+                + (l.location.x
+                    + if item.anonymous {
+                        0.0
+                    } else {
+                        node.translate_x
+                    })
+                    * scale;
             let y = py + l.location.y * scale;
             let w = l.size.width * scale;
             let h = l.size.height * scale;
@@ -1143,22 +1212,22 @@ impl<'a> Scene<'a> {
                 || node.style.overflow.y != Overflow::Visible
             {
                 let cx = if node.style.overflow.x != Overflow::Visible {
-                    x.max(clip.left())
+                    (x + l.border.left * scale).max(clip.left())
                 } else {
                     clip.left()
                 };
                 let cy = if node.style.overflow.y != Overflow::Visible {
-                    y.max(clip.top())
+                    (y + l.border.top * scale).max(clip.top())
                 } else {
                     clip.top()
                 };
                 let cr = if node.style.overflow.x != Overflow::Visible {
-                    (x + w).min(clip.right())
+                    (x + w - l.border.right * scale).min(clip.right())
                 } else {
                     clip.right()
                 };
                 let cb = if node.style.overflow.y != Overflow::Visible {
-                    (y + h).min(clip.bottom())
+                    (y + h - l.border.bottom * scale).min(clip.bottom())
                 } else {
                     clip.bottom()
                 };
@@ -1170,11 +1239,163 @@ impl<'a> Scene<'a> {
                 let mut children = item.children.clone();
                 children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
                 for child in children.into_iter().rev() {
-                    stack.push((child, x, y, child_clip));
+                    stack.push((
+                        child,
+                        x - node.scroll_x * scale,
+                        y - node.scroll_y * scale,
+                        child_clip,
+                    ));
                 }
             }
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SceneRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    client_width: f32,
+    client_height: f32,
+    scroll_width: f32,
+    scroll_height: f32,
+    client_left: f32,
+    client_top: f32,
+    css_width: f32,
+    css_height: f32,
+    flags: u32,
+    order: u32,
+}
+
+impl Scene<'_> {
+    fn rects(&self, root: usize, out: &mut [SceneRect]) {
+        let mut stack = vec![(root, 0.0, 0.0, false)];
+        let mut order = 0;
+        while let Some((i, px, py, fixed)) = stack.pop() {
+            let item = &self.items[i];
+            let node = &self.nodes[item.source];
+            if node.style.display == Display::None {
+                continue;
+            }
+            let l = self.tree.layout(item.id).unwrap();
+            let (px, py) = if node.fixed && !item.anonymous {
+                (0.0, 0.0)
+            } else {
+                (px, py)
+            };
+            let fixed = fixed || node.fixed;
+            let x = px + l.location.x;
+            let y = py + l.location.y;
+            if !item.anonymous {
+                out[item.source] = SceneRect {
+                    x,
+                    y,
+                    width: l.size.width,
+                    height: l.size.height,
+                    client_width: (l.size.width - l.border.left - l.border.right).max(0.0),
+                    client_height: (l.size.height - l.border.top - l.border.bottom).max(0.0),
+                    scroll_width: l.scrollable_overflow_rect.right.max(l.size.width),
+                    scroll_height: l.scrollable_overflow_rect.bottom.max(l.size.height),
+                    client_left: l.border.left,
+                    client_top: l.border.top,
+                    css_width: if node.style.box_sizing == BoxSizing::BorderBox {
+                        l.size.width
+                    } else {
+                        (l.size.width
+                            - l.border.left
+                            - l.border.right
+                            - l.padding.left
+                            - l.padding.right)
+                            .max(0.0)
+                    },
+                    css_height: if node.style.box_sizing == BoxSizing::BorderBox {
+                        l.size.height
+                    } else {
+                        (l.size.height
+                            - l.border.top
+                            - l.border.bottom
+                            - l.padding.top
+                            - l.padding.bottom)
+                            .max(0.0)
+                    },
+                    flags: 1
+                        | if fixed { 2 } else { 0 }
+                        | if node.fixed { 16 } else { 0 }
+                        | if node.style.overflow.x != Overflow::Visible {
+                            4
+                        } else {
+                            0
+                        }
+                        | if node.style.overflow.y != Overflow::Visible {
+                            8
+                        } else {
+                            0
+                        },
+                    order,
+                };
+                order += 1;
+            }
+            // Inline descendants share the shaped text box until range geometry
+            // is exported by Parley; they must never regain synthetic positions.
+            if item.text.is_some() {
+                let rect = SceneRect {
+                    x,
+                    y,
+                    width: l.size.width,
+                    height: l.size.height,
+                    flags: 1 | if fixed { 2 } else { 0 },
+                    order,
+                    ..Default::default()
+                };
+                let mut inline = item.text_sources.clone();
+                while let Some(source) = inline.pop() {
+                    out[source] = rect;
+                    inline.extend_from_slice(&self.nodes[source].children);
+                }
+                order += 1;
+            }
+            let mut children = item.children.clone();
+            children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
+            for child in children.into_iter().rev() {
+                stack.push((child, x, y, fixed));
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lp_scene_layout(
+    renderer: *mut Renderer,
+    raw: *const BoxNode,
+    len: usize,
+    width: u32,
+    height: u32,
+    out: *mut SceneRect,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if renderer.is_null() || out.is_null() || width == 0 {
+            return RC_INVALID;
+        }
+        let viewport = Size {
+            width: width as f32,
+            height: height.max(1) as f32,
+        };
+        let Some(nodes) = nodes_from_ffi(raw, len, viewport) else {
+            return RC_INVALID;
+        };
+        let mut scene = Scene::new(nodes);
+        let Ok((root, _)) = scene.compute(&mut *renderer, viewport, 1.0) else {
+            return RC_INVALID;
+        };
+        let out = std::slice::from_raw_parts_mut(out, len);
+        out.fill(SceneRect::default());
+        scene.rects(root, out);
+        RC_OK
+    }))
+    .unwrap_or(RC_PANIC)
 }
 
 fn rounded(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<tiny_skia::Path> {
@@ -1322,6 +1543,8 @@ pub unsafe extern "C" fn lp_render_scene_png(
     len: usize,
     opts: LpRenderOpts,
     viewport_height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
     content_height: *mut u32,
     ctx: *mut c_void,
     write: LpWriteFn,
@@ -1369,7 +1592,7 @@ pub unsafe extern "C" fn lp_render_scene_png(
             return RC_NO_RASTER;
         };
         pixmap.fill(Color::WHITE);
-        scene.paint(renderer, root, &mut pixmap, opts.scale);
+        scene.paint_scrolled(renderer, root, &mut pixmap, opts.scale, scroll_x, scroll_y);
         let cropped = if opts.clip_w > 0.0 {
             let x = ((opts.clip_x * opts.scale).floor().max(0.0) as u32).min(pixmap.width() - 1);
             let y = ((opts.clip_y * opts.scale).floor().max(0.0) as u32).min(pixmap.height() - 1);
@@ -1422,12 +1645,40 @@ pub unsafe extern "C" fn lp_scene_abi(out: *mut u32) {
         offset_of!(BoxNode, text_len),
         offset_of!(BoxNode, declarations),
         offset_of!(BoxNode, declarations_len),
+        offset_of!(BoxNode, scroll_x),
+        offset_of!(BoxNode, scroll_y),
         size_of::<Declaration>(),
         align_of::<Declaration>(),
         offset_of!(Declaration, name),
         offset_of!(Declaration, name_len),
         offset_of!(Declaration, value),
         offset_of!(Declaration, value_len),
+        offset_of!(BoxNode, translate_x),
+    ]
+    .map(|n| n as u32);
+    std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lp_scene_rect_abi(out: *mut u32) {
+    use std::mem::{align_of, offset_of, size_of};
+    let values = [
+        size_of::<SceneRect>(),
+        align_of::<SceneRect>(),
+        offset_of!(SceneRect, x),
+        offset_of!(SceneRect, y),
+        offset_of!(SceneRect, width),
+        offset_of!(SceneRect, height),
+        offset_of!(SceneRect, client_width),
+        offset_of!(SceneRect, client_height),
+        offset_of!(SceneRect, scroll_width),
+        offset_of!(SceneRect, scroll_height),
+        offset_of!(SceneRect, client_left),
+        offset_of!(SceneRect, client_top),
+        offset_of!(SceneRect, css_width),
+        offset_of!(SceneRect, css_height),
+        offset_of!(SceneRect, flags),
+        offset_of!(SceneRect, order),
     ]
     .map(|n| n as u32);
     std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
@@ -1472,6 +1723,9 @@ mod tests {
             text_len: text.len(),
             declarations: d.as_ptr(),
             declarations_len: d.len(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            translate_x: 0.0,
         }
     }
     fn scene<'a>(raw: &[BoxNode]) -> (Scene<'a>, Renderer, usize) {
@@ -1582,6 +1836,39 @@ mod tests {
         assert!(h < 40.0);
     }
     #[test]
+    fn pre_line_preserves_breaks_and_collapses_spaces_across_nodes() {
+        for (mode, expected_lines) in [("normal", 1), ("pre-line", 3), ("pre", 3)] {
+            let style = decls(&[("white-space", mode)]);
+            let nodes = vec![
+                raw(0, 0, "document", "", &[]),
+                raw(0, 0, "div", "", &style),
+                raw(1, 1, "", "  first \t", &[]),
+                raw(1, 0, "span", "", &[]),
+                raw(3, 1, "", " \n  second  \n", &[]),
+                raw(1, 1, "", "\tthird   word  ", &[]),
+            ];
+            let (s, _, _) = scene(&nodes);
+            assert_eq!(s.texts[0].layout.lines().count(), expected_lines, "{mode}");
+            if mode == "pre-line" {
+                let reference_style = decls(&[("white-space", "pre")]);
+                let reference = vec![
+                    raw(0, 0, "document", "", &[]),
+                    raw(0, 0, "div", "", &reference_style),
+                    raw(1, 1, "", "first\nsecond\nthird word", &[]),
+                ];
+                let (reference, _, _) = scene(&reference);
+                let widths = |s: &Scene| {
+                    s.texts[0]
+                        .layout
+                        .lines()
+                        .map(|l| l.metrics().advance)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(widths(&s), widths(&reference));
+            }
+        }
+    }
+    #[test]
     fn explicit_line_breaks_and_inline_visibility() {
         let hidden = decls(&[("visibility", "hidden")]);
         let raw = vec![
@@ -1629,6 +1916,167 @@ mod tests {
         assert_eq!(p.pixel(500, 350).unwrap().green(), 0);
         assert_eq!(p.pixel(500, 390).unwrap().green(), 255);
     }
+    #[test]
+    fn empty_text_controls_keep_intrinsic_rows_when_filled() {
+        let style = decls(&[("font-size", "20px"), ("line-height", "1.5")]);
+        let explicit = decls(&[("width", "100px"), ("height", "10px")]);
+        let mut initial = None;
+        for value in ["", "native input"] {
+            let raw = vec![
+                raw(0, 0, "document", "", &[]),
+                raw(0, 0, "input", value, &style),
+                raw(0, 0, "textarea", value, &style),
+                raw(0, 0, "input", value, &explicit),
+            ];
+            let (s, _, root) = scene(&raw);
+            let mut rects = vec![SceneRect::default(); raw.len()];
+            s.rects(root, &mut rects);
+            assert_eq!(rects[1].width, 185.0);
+            assert_eq!(rects[1].height, 30.0);
+            assert_eq!(rects[1].client_height, 30.0);
+            assert_eq!(rects[2].height, 60.0);
+            assert_eq!(rects[3].width, 100.0);
+            assert_eq!(rects[3].height, 10.0);
+            let current = (rects[1].width, rects[1].height, rects[2].height);
+            if let Some(initial) = initial {
+                assert_eq!(current, initial);
+            }
+            initial = Some(current);
+        }
+    }
+
+    #[test]
+    fn mixed_inline_runs_preserve_block_button_geometry() {
+        let button = decls(&[
+            ("display", "block"),
+            ("width", "80px"),
+            ("height", "30px"),
+            ("background-color", "red"),
+        ]);
+        let raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &[]),
+            raw(1, 0, "span", "", &[]),
+            raw(2, 1, "", "intro", &[]),
+            raw(1, 0, "button", "", &button),
+            raw(1, 0, "span", "", &[]),
+            raw(5, 1, "", "tail", &[]),
+        ];
+        let (mut s, mut r, root) = scene(&raw);
+        let mut rects = vec![SceneRect::default(); raw.len()];
+        s.rects(root, &mut rects);
+        assert_eq!(rects[4].width, 80.0);
+        assert_eq!(rects[4].height, 30.0);
+        assert!(rects[4].y > rects[2].y);
+        assert!(rects[5].y >= rects[4].y + rects[4].height);
+        assert!(rects[2].order < rects[4].order);
+        assert!(rects[4].order < rects[5].order);
+        let mut p = Pixmap::new(600, 400).unwrap();
+        p.fill(Color::WHITE);
+        s.paint(&mut r, root, &mut p, 1.0);
+        let pixel = p
+            .pixel((rects[4].x + 40.0) as u32, (rects[4].y + 15.0) as u32)
+            .unwrap();
+        assert_eq!(pixel.red(), 255);
+        assert_eq!(pixel.green(), 0);
+    }
+
+    #[test]
+    fn fixed_parent_keeps_inline_runs_at_its_origin() {
+        let fixed = decls(&[
+            ("position", "fixed"),
+            ("left", "50px"),
+            ("top", "100px"),
+            ("width", "200px"),
+        ]);
+        let button = decls(&[
+            ("display", "block"),
+            ("width", "80px"),
+            ("height", "30px"),
+            ("background-color", "red"),
+        ]);
+        let raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &fixed),
+            raw(1, 0, "span", "", &[]),
+            raw(2, 1, "", "intro", &[]),
+            raw(1, 0, "button", "", &button),
+            raw(1, 0, "span", "", &[]),
+            raw(5, 1, "", "tail", &[]),
+        ];
+        let (mut s, mut r, root) = scene(&raw);
+        let mut rects = vec![SceneRect::default(); raw.len()];
+        s.rects(root, &mut rects);
+        assert_eq!(rects[2].x, 50.0);
+        assert_eq!(rects[2].y, 100.0);
+        assert_eq!(rects[5].x, 50.0);
+        assert!(rects[5].y >= rects[4].y + rects[4].height);
+        let mut p = Pixmap::new(600, 400).unwrap();
+        p.fill(Color::WHITE);
+        s.paint_scrolled(&mut r, root, &mut p, 1.0, 0.0, 60.0);
+        let pixel = p.pixel(90, (rects[4].y + 15.0) as u32).unwrap();
+        assert_eq!(pixel.red(), 255);
+        assert_eq!(pixel.green(), 0);
+    }
+
+    #[test]
+    fn geometry_and_paint_share_scroll_offsets_and_fixed_boxes() {
+        let container = decls(&[
+            ("width", "200px"),
+            ("height", "80px"),
+            ("overflow-y", "scroll"),
+        ]);
+        let spacer = decls(&[("height", "100px")]);
+        let button = decls(&[
+            ("width", "80px"),
+            ("height", "20px"),
+            ("background-color", "red"),
+        ]);
+        let fixed = decls(&[
+            ("position", "fixed"),
+            ("left", "300px"),
+            ("top", "10px"),
+            ("width", "20px"),
+            ("height", "20px"),
+            ("background-color", "blue"),
+        ]);
+        let mut raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &container),
+            raw(1, 0, "div", "", &spacer),
+            raw(1, 0, "button", "", &button),
+            raw(0, 0, "div", "", &fixed),
+        ];
+        raw[1].scroll_y = 50.0;
+        let (mut s, mut r, root) = scene(&raw);
+        let mut rects = vec![SceneRect::default(); raw.len()];
+        s.rects(root, &mut rects);
+        assert_eq!(rects[3].y, 100.0);
+        assert_eq!(rects[3].width, 80.0);
+        assert!(rects[1].scroll_height >= 120.0);
+        assert_eq!(rects[4].flags & 18, 18);
+        let mut p = Pixmap::new(600, 400).unwrap();
+        p.fill(Color::WHITE);
+        s.paint_scrolled(&mut r, root, &mut p, 1.0, 0.0, 10.0);
+        assert_eq!(p.pixel(10, 45).unwrap().green(), 0);
+        assert_eq!(p.pixel(10, 65).unwrap().green(), 255);
+        assert_eq!(p.pixel(305, 15).unwrap().blue(), 255);
+        assert_eq!(p.pixel(305, 15).unwrap().red(), 0);
+    }
+
+    #[test]
+    fn unavailable_named_font_keeps_generic_fallback() {
+        let style = decls(&[("font-family", "Arial")]);
+        let raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &style),
+            raw(1, 1, "", "Visible text", &[]),
+        ];
+        let (s, _, _) = scene(&raw);
+        assert_eq!(s.nodes[1].visual.text.family, "Arial, sans-serif");
+        assert!(s.texts[0].layout.width() > 0.0);
+    }
+
     #[test]
     fn viewport_units_clipping_svg_and_invisible_space() {
         let container = decls(&[

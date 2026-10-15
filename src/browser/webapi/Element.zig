@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const screenshot = @import("../screenshot.zig");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
@@ -1632,7 +1633,7 @@ fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.viewportAxis(frame, axis) orelse self.boxAxis(frame, axis);
+    return self.viewportAxis(frame, axis) orelse screenshot.elementAxis(self.ownerFrame(frame) orelse frame, self, axis, false) orelse self.boxAxis(frame, axis);
 }
 
 /// Document.scrollSize, when self is the root scroller (see viewportAxis).
@@ -1661,6 +1662,9 @@ fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
 
 // Caller must have made sure self is visible.
 pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    if (screenshot.elementLayout(self.ownerFrame(frame) orelse frame, self)) |box| {
+        return if (axis == .width) box.css_width else box.css_height;
+    }
     const own = self.getElementAxis(frame, axis);
     if (own.explicit) {
         // an explicitly set value always wins
@@ -1691,12 +1695,26 @@ pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
 
 // Some cases need the bounding rect but have already done the visibility check.
 pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect.Data {
-    return .{
+    const owner = self.ownerFrame(frame) orelse frame;
+    if (screenshot.elementRect(owner, self)) |rect| return rect;
+    var rect: DOMRect.Data = .{
         .x = self.horizontalPosition(frame),
         .y = calculateDocumentPosition(self.asNode()),
         .width = self.boxAxis(frame, .width),
         .height = self.boxAxis(frame, .height),
     };
+    if (self.asNode().isConnected()) {
+        rect.x -= @floatFromInt(owner.window.getScrollX());
+        rect.y -= @floatFromInt(owner.window.getScrollY());
+        var parent = self.parentElement();
+        while (parent) |el| : (parent = el.parentElement()) {
+            if (owner.page.element_scroll_positions.get(el)) |pos| {
+                rect.x -= @floatFromInt(pos.x);
+                rect.y -= @floatFromInt(pos.y);
+            }
+        }
+    }
+    return rect;
 }
 
 pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
@@ -1714,6 +1732,7 @@ pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
 // fired events and the document comparison stay in the element's frame.
 pub fn getScrollTop(self: *Element, frame: *Frame) u32 {
     const owner = self.ownerFrame(frame) orelse return 0;
+    if (self.viewportAxis(owner, .height) != null) return owner.window.getScrollY();
     const pos = owner.page.element_scroll_positions.get(self) orelse return 0;
     return pos.y;
 }
@@ -1724,6 +1743,7 @@ pub fn setScrollTop(self: *Element, value: i32, frame: *Frame) !void {
 
 pub fn getScrollLeft(self: *Element, frame: *Frame) u32 {
     const owner = self.ownerFrame(frame) orelse return 0;
+    if (self.viewportAxis(owner, .width) != null) return owner.window.getScrollX();
     const pos = owner.page.element_scroll_positions.get(self) orelse return 0;
     return pos.x;
 }
@@ -1774,11 +1794,9 @@ pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
     const height = self.getElementAxis(frame, .height).value;
 
     // The root scroller reports what the viewport scrolls over.
-    if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .height) orelse height;
-    }
+    if (self.rootScrollSize(frame, .height)) |size| return size;
 
-    return @max(height, self.contentAxis(frame, .height));
+    return screenshot.elementAxis(self.ownerFrame(frame) orelse frame, self, .height, true) orelse @max(height, self.contentAxis(frame, .height));
 }
 
 pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
@@ -1788,19 +1806,20 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
 
     const width = self.getElementAxis(frame, .width).value;
 
-    // Roots don't sum their children side by side. The root scroller
-    // reports what the viewport scrolls over.
-    if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .width) orelse width;
-    }
+    if (self.rootScrollSize(frame, .width)) |size| return size;
 
-    return @max(width, self.contentAxis(frame, .width));
+    return screenshot.elementAxis(self.ownerFrame(frame) orelse frame, self, .width, true) orelse @max(width, self.contentAxis(frame, .width));
 }
 
 /// Null where we can't prove a limit, which leaves the offset unbounded:
 /// without an explicit size the client and content measurements collapse onto
 /// the same sum. html and body scroll the viewport, clamped by Window.
 fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
+    if (self.viewportAxis(frame, axis) == null) {
+        if (screenshot.elementAxis(self.ownerFrame(frame) orelse frame, self, axis, true)) |size| {
+            return @max(0, size - self.clientAxis(frame, axis));
+        }
+    }
     if (self.isRootContainer() or !self.getElementAxis(frame, axis).explicit) {
         return null;
     }
@@ -1875,28 +1894,46 @@ pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .height);
+    const box = screenshot.elementLayout(self.ownerFrame(frame) orelse frame, self) orelse return 0;
+    return @round(box.height);
 }
 
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .width);
+    const box = screenshot.elementLayout(self.ownerFrame(frame) orelse frame, self) orelse return 0;
+    return @round(box.width);
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return calculateDocumentPosition(self.asNode());
+    return self.offsetPosition(frame, .height);
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.horizontalPosition(frame);
+    return self.offsetPosition(frame, .width);
+}
+
+fn offsetPosition(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    if (self.getTag() == .body) return 0;
+    const owner = self.ownerFrame(frame) orelse return 0;
+    const box = screenshot.elementLayout(owner, self) orelse return 0;
+    if (box.flags & 1 == 0) return 0;
+    var position: f64 = if (axis == .width) box.x else box.y;
+    if (self.getOffsetParent(owner)) |parent| {
+        const style = parent.positionStyle(owner);
+        if (parent.getTag() != .body or (style.len > 0 and !std.mem.eql(u8, style, "static"))) {
+            const parent_box = screenshot.elementLayout(owner, parent) orelse return 0;
+            position -= if (axis == .width) parent_box.x + parent_box.client_left else parent_box.y + parent_box.client_top;
+        }
+    }
+    return @round(position);
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -1941,18 +1978,23 @@ pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
 }
 
 fn positionStyle(self: *Element, frame: *Frame) []const u8 {
-    const style = self.inlineStyle(frame) orelse return "";
-    return style.asCSSStyleDeclaration().getPropertyValue("position", frame);
+    const owner = self.ownerFrame(frame) orelse return "";
+    const cache = screenshot.geometryFor(owner) catch return "";
+    const index = cache.indices.get(self) orelse return "";
+    for (cache.boxes[index].declarations[0..cache.boxes[index].declarations_len]) |declaration| {
+        if (std.mem.eql(u8, declaration.name[0..declaration.name_len], "position")) return declaration.value[0..declaration.value_len];
+    }
+    return "";
 }
 
-pub fn getClientTop(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientTop(self: *Element, frame: *Frame) f64 {
+    const box = screenshot.elementLayout(self.ownerFrame(frame) orelse frame, self) orelse return 0;
+    return @round(box.client_top);
 }
 
-pub fn getClientLeft(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
+    const box = screenshot.elementLayout(self.ownerFrame(frame) orelse frame, self) orelse return 0;
+    return @round(box.client_left);
 }
 
 // Calculates document position by counting all nodes that appear before this one
@@ -2103,27 +2145,64 @@ pub fn clone(self: *Element, deep: bool, document: *const Node.Document, frame: 
 }
 
 pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *Frame) void {
-    _ = center_if_needed;
-    const y = calculateDocumentPosition(self.asNode());
-    const scroll_y: f64 = @floatFromInt(frame.window.getScrollY());
-    const viewport_height: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
-    if (y >= scroll_y and y <= scroll_y + viewport_height) {
-        return;
-    }
-    self.scrollIntoView(null, frame);
+    self.scrollIntoViewAligned(if (center_if_needed orelse true) .center else .nearest, .nearest, true, frame);
 }
 
-const ScrollIntoViewOpts = union {
+const ScrollIntoViewOpts = union(enum) {
     align_to_top: bool,
     obj: js.Object,
 };
+const ScrollAlignment = enum { start, center, end, nearest };
+
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
-    _ = opts;
-    // Scroll the window so the element's top is brought into the viewport.
-    // Positions come from the faux-layout document position (top = preorder
-    // depth-scaled y), the same source getBoundingClientRect uses.
-    const y = calculateDocumentPosition(self.asNode());
-    frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+    var block: ScrollAlignment = .start;
+    var horizontal: ScrollAlignment = .nearest;
+    if (opts) |o| switch (o) {
+        .align_to_top => |top| {
+            block = if (top) .start else .end;
+        },
+        .obj => |obj| {
+            const values = obj.toZig(struct { block: []const u8 = "start", @"inline": []const u8 = "nearest" }) catch return;
+            block = std.meta.stringToEnum(ScrollAlignment, values.block) orelse .start;
+            horizontal = std.meta.stringToEnum(ScrollAlignment, values.@"inline") orelse .nearest;
+        },
+    };
+    self.scrollIntoViewAligned(block, horizontal, false, frame);
+}
+
+fn scrollDelta(start: f64, size: f64, viewport: f64, alignment: ScrollAlignment, only_if_needed: bool) i32 {
+    if ((only_if_needed or alignment == .nearest) and start >= 0 and start + size <= viewport) return 0;
+    const delta = switch (alignment) {
+        .start => start,
+        .center => start + (size - viewport) / 2,
+        .end => start + size - viewport,
+        .nearest => if (start < 0) start else start + size - viewport,
+    };
+    return @intFromFloat(std.math.clamp(@round(delta), std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+fn scrollIntoViewAligned(self: *Element, block: ScrollAlignment, horizontal: ScrollAlignment, only_if_needed: bool, frame: *Frame) void {
+    const owner = self.ownerFrame(frame) orelse return;
+    if (!self.asNode().isConnected()) return;
+    var ancestor = self.parentElement();
+    while (ancestor) |container| : (ancestor = container.parentElement()) {
+        if (container.isRootContainer()) break;
+        const axes = owner._style_manager.overflowAxes(container);
+        if (!axes.x and !axes.y) continue;
+        const rect = self.boundingClientRectValues(owner);
+        const clip = container.boundingClientRectValues(owner);
+        const dx = if (axes.x) scrollDelta(rect.x - clip.x, rect.width, container.getClientWidth(owner), horizontal, only_if_needed) else 0;
+        const dy = if (axes.y) scrollDelta(rect.y - clip.y, rect.height, container.getClientHeight(owner), block, only_if_needed) else 0;
+        container.scrollBy(.{ .opts = .{ .left = dx, .top = dy } }, null, owner) catch return;
+    }
+    const cache = screenshot.geometryFor(owner) catch return;
+    if (cache.indices.get(self)) |index| if (cache.rects[index].flags & 2 != 0) return;
+    const rect = self.boundingClientRectValues(owner);
+    const viewport = owner.page.getViewport();
+    owner.window.scrollBy(.{ .opts = .{
+        .left = scrollDelta(rect.x, rect.width, @floatFromInt(viewport.width), horizontal, only_if_needed),
+        .top = scrollDelta(rect.y, rect.height, @floatFromInt(viewport.height), block, only_if_needed),
+    } }, null, owner) catch {};
 }
 
 // The scrollTo/scrollBy argument shape shared with Window: positional (x, y)
@@ -2193,6 +2272,15 @@ const ScrollWrite = union(enum) {
 /// that lands where the offsets already are doesn't even take a map entry.
 fn writeScroll(self: *Element, write: ScrollWrite, frame: *Frame) !bool {
     const owner = self.ownerFrame(frame) orelse return false;
+    if (self.viewportAxis(owner, .height) != null) {
+        const x = owner.window.getScrollX();
+        const y = owner.window.getScrollY();
+        switch (write) {
+            .to => |o| try owner.window.scrollTo(.{ .opts = .{ .left = o.left, .top = o.top } }, null, owner),
+            .by => |o| try owner.window.scrollBy(.{ .opts = .{ .left = o.left, .top = o.top } }, null, owner),
+        }
+        return x != owner.window.getScrollX() or y != owner.window.getScrollY();
+    }
     const current: ScrollPosition = owner.page.element_scroll_positions.get(self) orelse .{};
 
     var x = current.x;
@@ -2213,6 +2301,7 @@ fn writeScroll(self: *Element, write: ScrollWrite, frame: *Frame) !bool {
     }
     gop.value_ptr.x = x;
     gop.value_ptr.y = y;
+    Frame.observers.scheduleIntersectionChecks(owner);
     try self.scheduleScrollEvents(gop.value_ptr, owner);
     return true;
 }

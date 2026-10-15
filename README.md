@@ -226,6 +226,110 @@ frames are retained in the browser between requests. Lower `--fps` to reduce
 CPU usage. Run the recorder tests with `node --test tools/capture.test.mjs`
 (encoding tests require FFmpeg and FFprobe).
 
+### Run a scenario, verify it and produce a demo
+
+`tools/scenario.mjs` runs both saved Lightpanda JavaScript and the existing
+**App Studio QA Scenario v3** contract:
+the original graph, reusable subscenarios, seed variables, preparation hooks,
+portable targets and assertions. It starts and stops its own headless native
+browser; no desktop automation or vision model is needed.
+
+From a project with `@app-studio/qa-studio` and `puppeteer-core` available:
+
+```bash
+# Fast check: assertions, UI observations and diagnostics; no PNG or encoder.
+node /path/to/browser/tools/scenario.mjs 'qa/scenarios/*.scenario.json' \
+  --url http://localhost:3000 --id projects/browser:create
+
+# The same run, with a readable GIF and checkpoint PNGs.
+node /path/to/browser/tools/scenario.mjs 'qa/scenarios/*.scenario.json' \
+  --url http://localhost:3000 --id projects/browser:create \
+  --record gif --screenshots --width 640 --height 360
+```
+
+Use `--record mp4` or `--record webm` for video. FFmpeg is required only for
+recording; it samples the **scenario's own page**, including its actions and
+final state. Recording defaults to 5 fps with 300 ms holds after actions for
+legibility. `--pace-ms 0` removes these holds; ordinary tests have none. The
+encoder and captures stay serialized with at most one pending frame.
+
+The command uses QA's verified native browser bundle. To use this checkout,
+build/package it once with `node tools/build-qa.mjs --output .lp-cache/qa-local`,
+then pass `--browser /path/to/browser/.lp-cache/qa-local/lightpanda`. A bundle
+also includes the same command as `lightpanda-scenario.mjs`. `--qa-root /path/to/qa`
+can select a built QA checkout instead of project-installed QA packages.
+If `zig-out/bin/lightpanda` is already built, add `--skip-build` to package it
+without recompiling.
+
+Use `--root PROJECT` for relative scenario paths, repeat `--subscenarios GLOB`
+and `--forms GLOB` for the existing composition graph, and supply
+`--prepare ./qa/browser-prepare.mjs` when the application needs seeding or
+system actions. That module exports `prepare` and/or `onSystemAction`, either
+named or on its default object. Hooks receive the original QA arguments plus
+`baseUrl` and a cancellation `signal`; `prepare` returns a `ScenarioWorld` or
+`{world: ScenarioWorld}`. The runner does not invent seed data or system actions.
+`QA_SCENARIO_ID`, `QA_SCENARIO_FEATURE` and `QA_SCENARIO_MODE` retain their QA
+meaning; `--id` selects one path without changing its declared mock/live mode.
+
+For JavaScript created with `--save`, use the same command (no QA dependency):
+
+```bash
+node tools/scenario.mjs saved.js --record gif --screenshots --output demo-run
+```
+
+The original file executes in the native script runtime, including loops,
+parallel navigation and multiple pages. It is never translated or rewritten.
+`--browser` selects an executable; the default is the adjacent bundle binary
+or this checkout's `zig-out/bin/lightpanda`. Scripts keep their own URLs and
+setup; `--url` optionally preloads a page, as with `lightpanda agent`.
+`verify` or an action's `expect` predicate produces a verified assertion.
+A script with no such predicate is labelled **RECORDED**, with exit status 0
+for successful execution, rather than claiming its application outcome was
+verified. Unexpected incidents still fail the run. For intentional HTTP error
+responses, repeat `--expect-http-error STATUS`; this allowlist applies only to
+native scripts and should be kept narrow.
+
+Native media uses the actual controlled page after each tool call, up to 128
+checkpoints, then encodes them offline at `--fps` (default 5). This is a clip of
+tool steps, not wall-clock video or a capture of every intermediate animation.
+Exceeding the limit explicitly fails requested recording. A screenshot without
+recording captures only the final page. Native runs retain `trace.jsonl`, a
+bounded final semantic snapshot and diagnostic journal alongside their report.
+The command stops runaway traces above 4 MiB and reports the incomplete run.
+
+Each execution writes a fresh directory containing `summary.json` and a
+self-contained `index.html` with step results, assertion messages and links to
+the original QA reports, diagnostics and requested media. `observed-ui.json`
+for QA contains up to 64 controls already inspected by assertions, including their
+last observed text and visible/enabled state. It is explicitly partial, omits
+input values and requires no extra browser queries. No image or video is
+generated unless requested. Read the textual verdict first; open media when
+the evidence needs visual inspection.
+
+Exit status is nonzero for failed assertions, an empty/invalid selection,
+unexpected console/JavaScript/API failures, timeout or requested-media failure.
+Negative API scenarios remain valid when a passed `request-made` assertion
+explicitly expects that HTTP error. Passive asset HTTP errors are retained in
+diagnostics without automatically failing an otherwise valid scenario.
+Assertions passing does not make an unexpected application crash green.
+The run timeout defaults to 120 seconds (`--timeout-ms`, at most ten minutes;
+per script for native script batches).
+Ctrl+C cancels the run and closes its owned browser. This exit status can be
+used directly as a CI alert; it does not install a background monitor.
+
+`--json` emits a compact final `lightpanda-scenario-summary` record after QA's
+diagnostic records. Detailed step data stays in files. `--output NEW_DIR`
+chooses a fresh destination; existing directories are preserved. Automatic
+summaries scrub known `LP_*` credentials and common credential patterns.
+Detailed QA artifacts and pixels can contain application data; review them
+before sharing. Native CSS captures retain the rendering limits described
+above and do not establish Chrome visual parity.
+
+Run `node --test tools/scenario.test.mjs tools/capture.test.mjs` for the scenario
+and encoder checks. Native scenario checks use a built QA checkout
+(`LP_TEST_QA_ROOT`) and executable (`LP_TEST_BINARY`); encoder checks also need
+FFmpeg/FFprobe.
+
 ### Start a CDP server
 
 ```console
@@ -356,6 +460,86 @@ longer clobber each other's page:
   explicitly. Sending `DELETE /mcp` with an `Mcp-Session-Id` closes that session.
 
 [Read full documentation](https://lightpanda.io/docs/open-source/guides/mcp-server)
+
+#### Application diagnostics and observing an agent
+
+Browser tools and the native agent collect a bounded journal of console messages,
+uncaught JavaScript exceptions, unhandled promise rejections, navigation events,
+HTTP responses/failures and tool operations. Responses include a short summary of
+new warnings/errors. Page actions also return `operationId` and a verification
+status. `dispatched` means the gesture was sent; it does not prove that the
+application saved, submitted or otherwise completed the intended operation.
+Disabled controls fail with `ActionBlocked` before sending a click.
+
+The following tools are available through MCP and the agent:
+
+| Tool | Purpose |
+| --- | --- |
+| `diagnostics` | Read events without clearing them. Keep the returned `cursor` and pass it as `since` next time. Filter by `minLevel`, `kind`, `actionId` or `frameId`. |
+| `verify` | Wait for exactly one `selector` or JavaScript `script` predicate, then report `verified` or `failed`. |
+| `snapshot` | Read a bounded semantic tree, or added/removed lines using a previous snapshot ID as `since`. Select a `frameId` from `capabilities` for an iframe. |
+| `capabilities` | Report loaded resource settings, frames, diagnostic limits and unsupported or approximate rendering/DevTools features. |
+| `reportDiagnostic` | Explicitly append an application/backend incident. These events are labeled `client-reported`, rather than browser-verified. |
+| `session_observe` | HTTP MCP only: attach to an existing session ID and return an independent observer session ID. |
+
+For example, call `click` with
+`{"selector":"#save","expect":"document.querySelector('#status').textContent === 'Saved'"}`.
+The optional `expect` predicate waits up to 5000 ms. Use `verify` separately to
+choose a timeout (at most 30000 ms). Predicates run in the page and must be free
+of side effects. Only the requested condition is verified. An event's action
+correlation is temporal, not proof of causality.
+
+`diagnostics` defaults to 20 events and an 8192-byte event budget; `limit` and
+`maxBytes` adjust these within fixed bounds. Pending requests are listed
+separately, capped at 16 with an explicit truncation flag. The journal retains
+at most 128 groups, favors higher severity when full, and reports
+`historyTruncated`, `droppedTotal` and `hasMore`. Repeated adjacent events are
+grouped with a cumulative `occurrences` count. Readers own their cursors;
+reading never removes another reader's evidence. The legacy `consoleLogs` tool
+still drains its own buffer, and now reports dropped messages.
+
+Response bodies are omitted by default. `includeBodies:true` reveals only the
+sanitized JSON prefix of failed responses (capture is capped at 2048 bytes).
+Known `LP_*` values, cookie values, URL credentials/query values and recognized
+credential fields are scrubbed from automatic evidence. Free-form application
+logs still need application-specific scrubbing for unknown secrets. Cookie
+inspection defaults to metadata; `getCookies {includeValues:true}` explicitly
+reveals values. Agent traces omit prompt contents, redact input values/scripts,
+and retain operation IDs, verification results and diagnostic evidence.
+
+`snapshot` retains four baselines. A new document, a different scope or an
+expired baseline returns `SnapshotExpired`; take a fresh snapshot. A truncated
+or depth-limited snapshot cannot prove that nothing else changed. Cursors and
+baselines restart with a reset/new browser session. Deltas include `changed`:
+reordering can change the tree even when the added/removed line sets are empty.
+
+To inspect the **same page** controlled by a running native agent, enable its
+local observer endpoint:
+
+```bash
+lightpanda agent --observe-port 9224 --url http://localhost:3000
+```
+
+Connect an MCP client to `http://127.0.0.1:9224/mcp`. Each initialized client gets
+its own observer ID and cursor. Observers can inspect the page and report
+explicit diagnostic evidence, but cannot navigate, execute page scripts, save
+files or perform page actions. The agent retains control. This also works with
+`--no-llm` and piped REPL input. A separate `--cdp-port` browser does not inspect
+this session.
+
+For notifications, send `logging/setLevel` (for example `{"level":"error"}`),
+or subscribe to `mcp://page/diagnostics` using `resources/subscribe`. Stdio emits
+JSON-RPC notifications while pumping the browser. HTTP clients issue
+`GET /mcp` with `Accept: text/event-stream` and their `Mcp-Session-Id`. Streams
+are bounded: reconnect using `Last-Event-ID` and the advertised retry interval.
+Observers are serviced between browser operations; a long operation can delay
+delivery. The host agent application decides whether a notification starts a
+new model turn. New incidents are also returned with subsequent tool responses.
+
+Run the Zig suite with `make test`; `make test F="Diagnostics"` runs the focused
+diagnostic checks. After building the executable, run
+`node --test tools/diagnostics.test.mjs` for HTTP/SSE, backend reporting and native
+agent observation tests (`LP_TEST_BINARY` selects another executable).
 
 A skill is available in [lightpanda-io/agent-skill](https://github.com/lightpanda-io/agent-skill).
 

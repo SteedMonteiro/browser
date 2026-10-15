@@ -3,12 +3,12 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { recordVideo, screenshot } from './capture.mjs';
+import { encodeFrames, recordVideo, screenshot } from './capture.mjs';
 
 const available = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 function png(color, size = '34x26') {
@@ -220,4 +220,33 @@ test('invalid recording options fail before capturing', async () => {
   await assert.rejects(recordVideo(cdp, { path: 'a.mp4', fps: 0 }), /fps/);
   await assert.rejects(recordVideo(cdp, { path: 'a.mp4', duration: Infinity }), /duration/);
   await assert.rejects(recordVideo(cdp, { path: 'a.avi' }), /mp4, .webm or .gif/);
+});
+
+test('checkpoint clips preserve all frames, odd dimensions and existing destinations', { skip: !available }, async () => {
+  await temporary(async dir => {
+    await writeFile(join(dir, '000001.png'), png('red', '35x27'));
+    await writeFile(join(dir, '000002.png'), png('blue', '35x27'));
+    const path = join(dir, 'checkpoints.gif');
+    const result = await encodeFrames({ directory: dir, count: 2, path, fps: 5 });
+    assert.equal(result.mode, 'tool-checkpoints');
+    assert.equal(result.duration, 0.4);
+    const info = probe(path).streams[0];
+    assert.equal(info.nb_read_frames, '2');
+    assert.equal(info.width, 35); assert.equal(info.height, 27);
+    const original = await readFile(path);
+    await assert.rejects(encodeFrames({ directory: dir, count: 2, path }), { code: 'EEXIST' });
+    assert.deepEqual(await readFile(path), original);
+    await assert.rejects(encodeFrames({ directory: dir, count: 3, path: join(dir, 'missing.mp4') }), { code: 'ENOENT' });
+    await assert.rejects(encodeFrames({ directory: dir, count: 2, path: join(dir, 'failed.mp4'), ffmpeg: '/missing/ffmpeg' }), /Cannot start FFmpeg/);
+    for (const format of ['mp4', 'webm']) {
+      const video = join(dir, `checkpoints.${format}`);
+      await encodeFrames({ directory: dir, count: 2, path: video });
+      const stream = probe(video).streams[0];
+      assert.equal(stream.nb_read_frames, '2');
+      assert.equal(stream.width, 36); assert.equal(stream.height, 28);
+    }
+    await writeFile(join(dir, '000002.png'), png('blue', '40x30'));
+    await assert.rejects(encodeFrames({ directory: dir, count: 2, path: join(dir, 'resized.mp4') }), /viewport size changed/);
+    assert.deepEqual((await readdir(dir)).sort(), ['000001.png', '000002.png', 'checkpoints.gif', 'checkpoints.mp4', 'checkpoints.webm']);
+  });
 });

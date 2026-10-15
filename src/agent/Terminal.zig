@@ -57,6 +57,8 @@ md_stream: md_term.Stream = .{ .show_table_placeholder = true },
 
 const CompletionSource = prompt_assist.CompletionSource;
 pub const HistoryPaths = prompt_assist.HistoryPaths;
+var idle_fun: ?*const c.ic_idle_fun_t = null;
+var idle_arg: ?*anyopaque = null;
 
 /// Wires the isocline completer, hinter, and highlighter to `self.assist`.
 /// Must run after the Terminal is in its final memory location and before
@@ -89,6 +91,7 @@ pub fn isRepl(self: *const Terminal) bool {
 }
 
 pub fn deinit(self: *Terminal) void {
+    if (self.isRepl()) setIdleCallback(null, null);
     self.spinner.deinit();
     if (self.repl_arena) |*a| a.deinit();
 }
@@ -145,10 +148,13 @@ fn formatBulletLine(arena: std.mem.Allocator, name: []const u8, args: []const u8
 }
 
 pub fn setIdleCallback(fun: ?*const c.ic_idle_fun_t, arg: ?*anyopaque) void {
+    idle_fun = fun;
+    idle_arg = arg;
     c.ic_set_idle_callback(fun, arg);
 }
 
 pub fn readLine(prompt: [*:0]const u8) ?[]const u8 {
+    if (!(std.Io.File.stdin().isTty(lp.io) catch false)) return readPipe();
     // Kitty-keyboard "disambiguate" (Ctrl+Enter as a distinct CSI-u, not bare
     // \r) only while isocline reads: while active, Ctrl-C arrives as a CSI-u
     // escape rather than raw \x03, so the tty driver raises no SIGINT. Leaving
@@ -158,6 +164,35 @@ pub fn readLine(prompt: [*:0]const u8) ?[]const u8 {
     // Isocline auto-appends the line to its (optionally-persisted) history.
     const line = c.ic_readline(prompt) orelse return null;
     return std.mem.sliceTo(line, 0);
+}
+
+// Isocline's pipe path blocks in fgetc and never invokes its idle callback.
+fn readPipe() ?[]const u8 {
+    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer out.deinit();
+    var wait_ms: i32 = 0;
+    while (true) {
+        var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, wait_ms) catch continue;
+        if (ready == 0) {
+            wait_ms = if (idle_fun) |pump| @intCast(@min(@max(pump(idle_arg), 0), 250)) else 250;
+            continue;
+        }
+        wait_ms = 0;
+        var ch: u8 = undefined;
+        const n = std.c.read(std.posix.STDIN_FILENO, @ptrCast(&ch), 1);
+        if (n <= 0) {
+            if (out.written().len == 0) return null;
+            break;
+        }
+        if (ch == '\n') break;
+        out.writer.writeByte(ch) catch return null;
+    }
+    const text = out.written();
+    const buffer: [*]u8 = @ptrCast(c.ic_malloc(text.len + 1) orelse return null);
+    @memcpy(buffer[0..text.len], text);
+    buffer[text.len] = 0;
+    return buffer[0..text.len];
 }
 
 pub fn freeLine(line: []const u8) void {

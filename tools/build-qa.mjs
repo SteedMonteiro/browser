@@ -27,7 +27,7 @@ function digest(path) { return createHash('sha256').update(readFileSync(path)).d
 
 try {
   if (values.help) {
-    console.log('node tools/build-qa.mjs [--output DIR] [--skip-build]\nBuilds a native macOS/Linux release bundle with the PNG/video/GIF recorder.\nZIG and ZIGFLAGS are forwarded to make. --skip-build packages an existing binary.');
+    console.log('node tools/build-qa.mjs [--output DIR] [--skip-build]\nBuilds a native macOS/Linux release bundle with the PNG/video/GIF recorder and saved-script/Scenario v3 command.\nZIG and ZIGFLAGS are forwarded to make. --skip-build packages an existing binary.');
   } else {
     if (!supported.includes(platform)) throw new Error(`Unsupported QA build platform: ${platform}. Use macOS or Linux on x64/arm64.`);
     if (!values['skip-build']) {
@@ -51,6 +51,8 @@ try {
       copyFileSync(join(root, 'zig-out', 'bin', 'lightpanda'), join(stage, 'lightpanda'));
       chmodSync(join(stage, 'lightpanda'), 0o755);
       copyFileSync(join(root, 'tools', 'capture.mjs'), join(stage, 'lightpanda-capture.mjs'));
+      copyFileSync(join(root, 'tools', 'scenario.mjs'), join(stage, 'lightpanda-scenario.mjs'));
+      copyFileSync(join(root, 'tools', 'native-scenario.mjs'), join(stage, 'native-scenario.mjs'));
       copyFileSync(join(root, 'LICENSE'), join(stage, 'LICENSE'));
       const sources = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root });
       if (sources.status !== 0) throw new Error('Cannot enumerate corresponding browser source');
@@ -72,14 +74,16 @@ try {
         files: {
           lightpanda: digest(join(stage, 'lightpanda')),
           'lightpanda-capture.mjs': digest(join(stage, 'lightpanda-capture.mjs')),
+          'lightpanda-scenario.mjs': digest(join(stage, 'lightpanda-scenario.mjs')),
+          'native-scenario.mjs': digest(join(stage, 'native-scenario.mjs')),
           LICENSE: digest(join(stage, 'LICENSE')),
           'source.tar.gz': digest(join(stage, 'source.tar.gz')),
         },
       };
       writeFileSync(join(stage, 'lightpanda-build.json'), `${JSON.stringify(manifest, null, 2)}\n`);
       // A failed build/probe leaves the previous working bundle in place.
-      for (const name of ['lightpanda', 'lightpanda-capture.mjs', 'LICENSE', 'source.tar.gz', 'lightpanda-build.json']) renameSync(join(stage, name), join(output, name));
-      console.log(`QA bundle: ${output}\n${version}\nNative CSS PNG, MP4/WebM and GIF; Node.js 22+ and FFmpeg for recording.`);
+      for (const name of ['lightpanda', 'lightpanda-capture.mjs', 'lightpanda-scenario.mjs', 'native-scenario.mjs', 'LICENSE', 'source.tar.gz', 'lightpanda-build.json']) renameSync(join(stage, name), join(output, name));
+      console.log(`QA bundle: ${output}\n${version}\nScenario v3 and native CSS PNG, MP4/WebM and GIF; Node.js 22+ and FFmpeg for recording.`);
     } finally { rmSync(stage, { recursive: true, force: true }); }
   }
 } catch (error) {

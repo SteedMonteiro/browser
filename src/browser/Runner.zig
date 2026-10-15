@@ -415,6 +415,7 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
 
         const s = ls.local.compile(src, "wait_script") catch |err| {
             const caught = try_catch.caughtOrError(frame.local_arena, err);
+            session.recordDiagnostic(.{ .kind = .exception, .level = .@"error", .message = caught.exception orelse @errorName(err), .stack = caught.stack, .line = caught.line, .url = frame.url, .frameId = frame._frame_id });
             log.err(.app, "wait script error", .{ .err = caught });
             return error.ScriptError;
         };
@@ -443,6 +444,7 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
         const script = compiled.get(ls.local.isolate).bindToCurrentContext(&ls.local);
         const value = script.run() catch |err| {
             const caught = try_catch.caughtOrError(frame.local_arena, err);
+            session.recordDiagnostic(.{ .kind = .exception, .level = .@"error", .message = caught.exception orelse @errorName(err), .stack = caught.stack, .line = caught.line, .url = frame.url, .frameId = frame._frame_id });
             log.err(.app, "wait script error", .{ .err = caught });
             return error.ScriptError;
         };

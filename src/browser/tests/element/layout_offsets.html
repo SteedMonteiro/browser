@@ -1,0 +1,55 @@
+<!doctype html>
+<style>
+  body { margin: 0 }
+  #parent { position:relative; width:200px; height:100px; padding:7px; border:3px solid; margin-left:13px }
+  #child { width:20px; height:10px }
+</style>
+<div id="parent"><div id="child"></div></div>
+<script src="../testing.js"></script>
+<script id="layout_metrics_share_css_boxes">
+  const parent = document.getElementById('parent');
+  const child = document.getElementById('child');
+  testing.expectEqual(parent, child.offsetParent);
+  testing.expectEqual(7, child.offsetLeft);
+  testing.expectEqual(7, child.offsetTop);
+  testing.expectEqual(220, parent.offsetWidth);
+  testing.expectEqual(214, parent.clientWidth);
+  testing.expectEqual(3, parent.clientLeft);
+  testing.expectEqual(3, parent.clientTop);
+  testing.expectEqual('200px', getComputedStyle(parent).width);
+  testing.expectEqual(20, child.offsetWidth);
+  testing.expectEqual(10, child.offsetHeight);
+  const before = child.getBoundingClientRect().x;
+  parent.style.transform = 'translateX(12.5px)';
+  testing.expectEqual(before + 12.5, child.getBoundingClientRect().x);
+  testing.expectEqual(7, child.offsetLeft);
+  testing.expectEqual(20, child.offsetWidth);
+  parent.style.transform = '';
+</script>
+<script id="scroll_does_not_change_layout_offsets">
+  const scroller = document.createElement('div');
+  scroller.style.cssText = 'position:relative;width:50px;height:40px;padding:2px;border:1px solid;overflow:auto';
+  const content = document.createElement('div');
+  content.style.cssText = 'width:200px;height:150px';
+  scroller.appendChild(content);
+  document.body.appendChild(scroller);
+  const x = content.offsetLeft, y = content.offsetTop;
+  const rect = content.getBoundingClientRect();
+  testing.expectEqual(2, x);
+  testing.expectEqual(2, y);
+  scroller.scrollTo(20, 30);
+  testing.expectEqual(x, content.offsetLeft);
+  testing.expectEqual(y, content.offsetTop);
+  testing.expectEqual(rect.x - 20, content.getBoundingClientRect().x);
+  testing.expectEqual(rect.y - 30, content.getBoundingClientRect().y);
+  scroller.remove();
+</script>
+<script id="used_auto_width_tracks_layout">
+  const auto = document.createElement('div');
+  parent.appendChild(auto);
+  testing.expectEqual('200px', getComputedStyle(auto).width);
+  parent.style.width = '240px';
+  testing.expectEqual('240px', getComputedStyle(auto).width);
+  testing.expectEqual(240, auto.offsetWidth);
+  auto.remove();
+</script>

@@ -7,6 +7,8 @@ const protocol = @import("protocol.zig");
 const Server = @import("Server.zig");
 
 const resource_list = [_]protocol.Resource{
+    .{ .uri = "mcp://page/diagnostics", .name = "Application diagnostics", .description = "Bounded incident journal; supports subscriptions. Read with the diagnostics tool for independent cursors and filters.", .mimeType = "application/json" },
+    .{ .uri = "mcp://page/capabilities", .name = "Effective browser capabilities", .mimeType = "application/json" },
     .{
         .uri = "mcp://page/html",
         .name = "Page HTML",
@@ -69,12 +71,16 @@ const ResourceStreamingResult = struct {
 };
 
 const ResourceUri = enum {
+    @"mcp://page/diagnostics",
+    @"mcp://page/capabilities",
     @"mcp://page/html",
     @"mcp://page/markdown",
     @"mcp://skill/pandascript",
 };
 
 const resource_map = std.StaticStringMap(ResourceUri).initComptime(.{
+    .{ "mcp://page/diagnostics", .@"mcp://page/diagnostics" },
+    .{ "mcp://page/capabilities", .@"mcp://page/capabilities" },
     .{ "mcp://page/html", .@"mcp://page/html" },
     .{ "mcp://page/markdown", .@"mcp://page/markdown" },
     .{ "mcp://skill/pandascript", .@"mcp://skill/pandascript" },
@@ -104,6 +110,15 @@ pub fn handleRead(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
         });
     }
 
+    if (uri == .@"mcp://page/diagnostics" or uri == .@"mcp://page/capabilities") {
+        const session = server.active_session.session;
+        const text = if (uri == .@"mcp://page/capabilities")
+            try lp.tools.execCapabilities(arena, session)
+        else
+            try std.json.Stringify.valueAlloc(arena, try session.diagnostics.read(arena, .{ .minLevel = .warning }), .{ .emit_null_optional_fields = false });
+        return server.sendResult(req_id, .{ .contents = &.{.{ .uri = params.uri, .mimeType = "application/json", .text = text }} });
+    }
+
     const frame = server.active_session.session.currentFrame() orelse {
         return server.sendError(req_id, .FrameNotLoaded, "Page not loaded");
     };
@@ -111,12 +126,12 @@ pub fn handleRead(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
     const format: Format = switch (uri) {
         .@"mcp://page/html" => .html,
         .@"mcp://page/markdown" => .markdown,
-        .@"mcp://skill/pandascript" => unreachable,
+        .@"mcp://skill/pandascript", .@"mcp://page/diagnostics", .@"mcp://page/capabilities" => unreachable,
     };
     const mime_type: []const u8 = switch (uri) {
         .@"mcp://page/html" => "text/html",
         .@"mcp://page/markdown" => "text/markdown",
-        .@"mcp://skill/pandascript" => unreachable,
+        .@"mcp://skill/pandascript", .@"mcp://page/diagnostics", .@"mcp://page/capabilities" => unreachable,
     };
 
     const result: ResourceStreamingResult = .{

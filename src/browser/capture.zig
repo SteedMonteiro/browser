@@ -24,6 +24,7 @@ const RenderTree = @import("RenderTree.zig");
 const CaptureStyle = @import("CaptureStyle.zig");
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
+const CSS = @import("webapi/CSS.zig");
 const Slot = @import("webapi/element/html/Slot.zig");
 
 // C ABI mirrored in rust/render/scene.rs. Parents precede children; 0 is
@@ -37,11 +38,23 @@ pub const Box = extern struct {
     text_len: usize,
     declarations: [*]const CaptureStyle.Declaration,
     declarations_len: usize,
+    scroll_x: f32 = 0,
+    scroll_y: f32 = 0,
+    // shortcut: pixel X translations only; full transform matrices need renderer support.
+    translate_x: f32 = 0,
 };
 
+pub const Snapshot = struct { boxes: []const Box, elements: []const ?*Element };
+
 pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) ![]const Box {
+    return (try snapshot(arena, state, frame)).boxes;
+}
+
+pub fn snapshot(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) !Snapshot {
     const tree: RenderTree = .{ .frame = frame, .state = state, .visual = true };
     var boxes: std.ArrayList(Box) = .empty;
+    var elements: std.ArrayList(?*Element) = .empty;
+    try elements.append(arena, null);
     try boxes.append(arena, .{ .parent = 0, .kind = 0, .tag = "document", .tag_len = 8, .text = "", .text_len = 0, .declarations = &.{}, .declarations_len = 0 });
     const Entry = struct { parent: u32, iter: RenderTree.Slotted };
     var stack: std.ArrayList(Entry) = .empty;
@@ -63,7 +76,10 @@ pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame)
         if (stack.items.len == 1 and state.root._type != .document and state.root._type != .document_fragment) entry.iter.fallback.next_node = null;
         if (boxes.items.len >= 65536 or stack.items.len >= 256) return error.CaptureTreeLimit;
         switch (child.what) {
-            .text => |text| try boxes.append(arena, .{ .parent = parent, .kind = 1, .tag = "", .tag_len = 0, .text = text.ptr, .text_len = text.len, .declarations = &.{}, .declarations_len = 0 }),
+            .text => |text| {
+                try boxes.append(arena, .{ .parent = parent, .kind = 1, .tag = "", .tag_len = 0, .text = text.ptr, .text_len = text.len, .declarations = &.{}, .declarations_len = 0 });
+                try elements.append(arena, null);
+            },
             .element => |display| {
                 const el = child.node.subtype(Element);
                 const owner = el.ownerFrame(frame) orelse frame;
@@ -97,7 +113,16 @@ pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame)
                 };
                 try attrs.appendSlice(arena, declarations);
                 const index: u32 = @intCast(boxes.items.len);
-                try boxes.append(arena, .{ .parent = parent, .kind = kind, .tag = tag.ptr, .tag_len = tag.len, .text = text.ptr, .text_len = text.len, .declarations = attrs.items.ptr, .declarations_len = attrs.items.len });
+                const scroll = owner.page.element_scroll_positions.get(el);
+                var translate_x: f32 = 0;
+                for (declarations) |declaration| {
+                    if (std.mem.eql(u8, declaration.name[0..declaration.name_len], "transform")) {
+                        const x = CSS.parseTranslateX(declaration.value[0..declaration.value_len]);
+                        if (std.math.isFinite(x)) translate_x = @floatCast(std.math.clamp(x, -1000000, 1000000));
+                    }
+                }
+                try boxes.append(arena, .{ .parent = parent, .kind = kind, .tag = tag.ptr, .tag_len = tag.len, .text = text.ptr, .text_len = text.len, .declarations = attrs.items.ptr, .declarations_len = attrs.items.len, .scroll_x = if (scroll) |pos| @floatFromInt(pos.x) else 0, .scroll_y = if (scroll) |pos| @floatFromInt(pos.y) else 0, .translate_x = translate_x });
+                try elements.append(arena, el);
                 if (!replaced) {
                     const iter = if (el.is(Slot)) |slot| tree.slotted(slot) else RenderTree.Slotted.init(tree.content(el, display == .flex or display == .grid));
                     try stack.append(arena, .{ .parent = index, .iter = iter });
@@ -106,18 +131,18 @@ pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame)
         }
         if (state.root._type != .document and state.root._type != .document_fragment and stack.items.len == 1) break;
     }
-    return boxes.items;
+    return .{ .boxes = boxes.items, .elements = elements.items };
 }
 
 const testing = @import("../testing.zig");
 extern "c" fn lp_scene_abi(out: [*]u32) void;
 
 test "browser.capture: rust ABI" {
-    var got: [16]u32 = undefined;
+    var got: [19]u32 = undefined;
     lp_scene_abi(&got);
     const expected = [_]u32{
-        @sizeOf(Box),                      @alignOf(Box),                      @offsetOf(Box, "parent"),                    @offsetOf(Box, "kind"),                          @offsetOf(Box, "tag"),                        @offsetOf(Box, "tag_len"),                        @offsetOf(Box, "text"), @offsetOf(Box, "text_len"), @offsetOf(Box, "declarations"), @offsetOf(Box, "declarations_len"),
-        @sizeOf(CaptureStyle.Declaration), @alignOf(CaptureStyle.Declaration), @offsetOf(CaptureStyle.Declaration, "name"), @offsetOf(CaptureStyle.Declaration, "name_len"), @offsetOf(CaptureStyle.Declaration, "value"), @offsetOf(CaptureStyle.Declaration, "value_len"),
+        @sizeOf(Box),                      @alignOf(Box),                      @offsetOf(Box, "parent"),                    @offsetOf(Box, "kind"),                          @offsetOf(Box, "tag"),                        @offsetOf(Box, "tag_len"),                        @offsetOf(Box, "text"),        @offsetOf(Box, "text_len"), @offsetOf(Box, "declarations"), @offsetOf(Box, "declarations_len"), @offsetOf(Box, "scroll_x"), @offsetOf(Box, "scroll_y"),
+        @sizeOf(CaptureStyle.Declaration), @alignOf(CaptureStyle.Declaration), @offsetOf(CaptureStyle.Declaration, "name"), @offsetOf(CaptureStyle.Declaration, "name_len"), @offsetOf(CaptureStyle.Declaration, "value"), @offsetOf(CaptureStyle.Declaration, "value_len"), @offsetOf(Box, "translate_x"),
     };
     try testing.expectEqualSlices(u32, &expected, &got);
 }

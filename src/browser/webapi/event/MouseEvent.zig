@@ -181,14 +181,14 @@ pub fn getMetaKey(self: *const MouseEvent) bool {
     return self._meta_key;
 }
 
-fn getPageX(self: *const MouseEvent) f64 {
-    // this should be clientX + window.scrollX
-    return self.compatCoordinate(self._client_x);
+fn getPageX(self: *const MouseEvent, frame: *Frame) f64 {
+    const window = self._proto._view orelse frame.window;
+    return self.compatCoordinate(self._client_x + @as(f64, @floatFromInt(window.getScrollX())));
 }
 
-fn getPageY(self: *const MouseEvent) f64 {
-    // this should be clientY + window.scrollY
-    return self.compatCoordinate(self._client_y);
+fn getPageY(self: *const MouseEvent, frame: *Frame) f64 {
+    const window = self._proto._view orelse frame.window;
+    return self.compatCoordinate(self._client_y + @as(f64, @floatFromInt(window.getScrollY())));
 }
 
 fn getRelatedTarget(self: *const MouseEvent) ?*EventTarget {

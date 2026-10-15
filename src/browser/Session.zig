@@ -34,6 +34,7 @@ const Frame = @import("Frame.zig");
 const Browser = @import("Browser.zig");
 pub const Runner = @import("Runner.zig");
 const Notification = @import("../Notification.zig");
+const Diagnostics = @import("../Diagnostics.zig");
 const QueuedNavigation = Frame.QueuedNavigation;
 const SharedWorkerGlobalScope = @import("webapi/SharedWorkerGlobalScope.zig");
 const ServiceWorkerGlobalScope = @import("webapi/ServiceWorkerGlobalScope.zig");
@@ -119,6 +120,11 @@ experimental_features: Config.ExperimentalFeatures,
 /// timeout.
 cancel_hook: ?CancelHook = null,
 tool_observer: ?@import("tools.zig").Observer = null,
+idle_hook: ?struct { context: *anyopaque, pump: *const fn (*anyopaque) void } = null,
+diagnostics: Diagnostics,
+snapshots: @import("../Snapshots.zig"),
+diagnostic_cursor: u64 = 0,
+_console_dropped: usize = 0,
 
 // Download handling configured via the `Browser.setDownloadBehavior` CDP
 // method (see issue #2701). When `download_behavior` is `.allow` or
@@ -174,6 +180,8 @@ pub fn init(self: *Session, browser: *Browser, notification: *Notification) !voi
         .notification = notification,
         .cookie_jar = storage.Cookie.Jar.init(allocator, notification),
         ._console_messages = .init(allocator),
+        .diagnostics = .init(allocator),
+        .snapshots = .init(allocator),
         .load_resources = browser.app.config.loadResources(),
         .experimental_features = browser.app.config.experimentalFeatures(),
     };
@@ -181,6 +189,7 @@ pub fn init(self: *Session, browser: *Browser, notification: *Notification) !voi
 }
 
 pub fn deinit(self: *Session) void {
+    self.notification.unregisterAll(self);
     if (self._console_capture) {
         self.notification.unregister(.console_message, self);
     }
@@ -224,6 +233,8 @@ pub fn deinit(self: *Session) void {
         self.bridge_store.deinit(allocator);
     }
     self._console_messages.deinit();
+    self.diagnostics.deinit();
+    self.snapshots.deinit();
     self.arena.release();
 }
 
@@ -238,14 +249,19 @@ fn onConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !v
     const self: *Session = @ptrCast(@alignCast(ctx));
     const aw = &self._console_messages;
     const start = aw.written().len;
-    if (start >= max_console_bytes) return;
+    if (start >= max_console_bytes) {
+        self._console_dropped += 1;
+        return;
+    }
 
     // Format into a scratch buffer sized to the remaining budget so a single
     // 10 MB `console.log` can't bust the cap before the post-hoc check fires.
     const remaining = max_console_bytes - start;
     var scratch_buf: [max_console_bytes]u8 = undefined;
     var scratch: std.Io.Writer = .fixed(scratch_buf[0..remaining]);
-    appendConsoleMessageInner(&scratch, msg) catch {};
+    appendConsoleMessageInner(&scratch, msg) catch {
+        self._console_dropped += 1;
+    };
     aw.writer.writeAll(scratch.buffered()) catch {
         aw.shrinkRetainingCapacity(start);
     };
@@ -264,9 +280,186 @@ fn appendConsoleMessageInner(w: *std.Io.Writer, msg: *const Notification.Console
 /// until the next dispatched `console_message` reuses the backing storage,
 /// so callers must consume or copy it before that happens.
 pub fn drainConsoleMessages(self: *Session) []const u8 {
+    if (self._console_dropped > 0) {
+        self._console_messages.writer.print("\n[truncated: {d} console message(s) lost; use diagnostics with a cursor]\n", .{self._console_dropped}) catch {};
+        self._console_dropped = 0;
+    }
     const text = self._console_messages.written();
     self._console_messages.clearRetainingCapacity();
     return text;
+}
+
+pub fn enableDiagnostics(self: *Session) !void {
+    if (self.diagnostics.enabled) return;
+    errdefer {
+        self.notification.unregister(.javascript_error, self);
+        self.notification.unregister(.runtime_console_message, self);
+        self.notification.unregister(.http_request_start, self);
+        self.notification.unregister(.http_request_done, self);
+        self.notification.unregister(.http_request_fail, self);
+        self.notification.unregister(.http_response_data, self);
+        self.notification.unregister(.frame_navigated, self);
+        self.notification.unregister(.frame_navigated_within_document, self);
+        self.notification.unregister(.frame_navigate_failed, self);
+    }
+    try self.notification.register(.javascript_error, self, onJavascriptError);
+    try self.notification.register(.runtime_console_message, self, onDiagnosticConsole);
+    try self.notification.register(.http_request_start, self, onRequestStart);
+    try self.notification.register(.http_request_done, self, onRequestDone);
+    try self.notification.register(.http_request_fail, self, onRequestFail);
+    try self.notification.register(.http_response_data, self, onResponseData);
+    try self.notification.register(.frame_navigated, self, onNavigated);
+    try self.notification.register(.frame_navigated_within_document, self, onNavigatedWithinDocument);
+    try self.notification.register(.frame_navigate_failed, self, onNavigationFailed);
+    self.diagnostics.enabled = true;
+}
+
+pub fn recordDiagnostic(self: *Session, input: Diagnostics.Event) void {
+    if (!self.diagnostics.enabled) return;
+    var arena: std.heap.ArenaAllocator = .init(self.browser.app.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var event = input;
+    var message = input.message;
+    var stack = input.stack;
+    var body = input.body;
+    // Cookie values can reappear in console output or exception messages.
+    for (self.cookie_jar.cookies.items) |cookie| {
+        if (cookie.value.len == 0) continue;
+        message = std.mem.replaceOwned(u8, a, message, cookie.value, "[redacted]") catch return;
+        if (stack) |s| stack = std.mem.replaceOwned(u8, a, s, cookie.value, "[redacted]") catch return;
+        if (body) |b| body = std.mem.replaceOwned(u8, a, b, cookie.value, "[redacted]") catch return;
+    }
+    event.message = message;
+    event.stack = stack;
+    event.body = body;
+    self.diagnostics.record(event);
+}
+
+fn onJavascriptError(ctx: *anyopaque, event: *const Diagnostics.Event) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordDiagnostic(event.*);
+}
+
+fn onNavigated(ctx: *anyopaque, event: *const Notification.FrameNavigated) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordDiagnostic(.{ .kind = .navigation, .level = .debug, .message = "Document committed", .url = event.url, .frameId = event.frame_id });
+}
+
+fn onNavigatedWithinDocument(ctx: *anyopaque, event: *const Notification.FrameNavigatedWithinDocument) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordDiagnostic(.{ .kind = .navigation, .level = .debug, .message = "Same-document navigation", .url = event.url, .frameId = event.frame_id });
+}
+
+fn onNavigationFailed(ctx: *anyopaque, event: *const Notification.FrameNavigateFailed) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordDiagnostic(.{ .kind = .navigation, .level = .@"error", .message = @errorName(event.err), .url = event.url, .frameId = event.frame_id });
+}
+
+fn onDiagnosticConsole(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    var buf: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    appendConsoleMessageInner(&writer, msg) catch {};
+    self.recordDiagnostic(.{
+        .kind = .console,
+        .level = switch (msg.type) {
+            .@"error", .fatal => .@"error",
+            .warning => .warning,
+            .debug, .trace => .debug,
+            else => .info,
+        },
+        .message = writer.buffered(),
+        .url = msg.url,
+        .frameId = msg.frame_id,
+        .stack = msg.stack,
+        .truncated = writer.end == buf.len,
+    });
+}
+
+fn onRequestStart(ctx: *anyopaque, msg: *const Notification.RequestStart) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    if (msg.transfer.diagnostic_started_ms == 0) {
+        msg.transfer.diagnostic_action_id = self.diagnostics.active_action;
+        if (self.diagnostics.active_actor) |actor| msg.transfer.diagnostic_actor = msg.transfer.arena.allocator().dupe(u8, actor) catch null;
+        msg.transfer.diagnostic_started_ms = lp.datetime.milliTimestamp(.boot);
+    }
+    msg.transfer.diagnostic_body.clearRetainingCapacity();
+}
+
+fn recordRequest(self: *Session, transfer: *lp.HttpClient.Transfer, err: ?anyerror) void {
+    const status = transfer.responseStatus();
+    const duration = lp.datetime.milliTimestamp(.boot) -| transfer.diagnostic_started_ms;
+    self.recordDiagnostic(.{
+        .kind = .network,
+        .level = if (err != null or (status orelse 0) >= 400) .@"error" else .debug,
+        .message = if (err) |e| @errorName(e) else "HTTP response",
+        .url = transfer.req.url,
+        .frameId = transfer.req.document_frame_id orelse transfer.req.frame_id,
+        .requestId = transfer.id,
+        .actionId = transfer.diagnostic_action_id,
+        .actor = transfer.diagnostic_actor,
+        .method = @tagName(transfer.req.method),
+        .status = status,
+        .durationMs = duration,
+        .body = if (transfer.diagnostic_body.items.len > 0) transfer.diagnostic_body.items else null,
+    });
+}
+
+fn onRequestDone(ctx: *anyopaque, msg: *const Notification.RequestDone) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordRequest(msg.transfer, null);
+}
+
+fn onRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.recordRequest(msg.transfer, msg.err);
+}
+
+fn onResponseData(_: *anyopaque, msg: *const Notification.ResponseData) !void {
+    const t = msg.transfer;
+    if ((t.responseStatus() orelse 0) < 400) return;
+    const remaining = 2048 -| t.diagnostic_body.items.len;
+    try t.diagnostic_body.appendSlice(t.arena.allocator(), msg.data[0..@min(remaining, msg.data.len)]);
+}
+
+/// Read native V8 frames rather than invoking a page-controlled Error.stack getter.
+pub fn reportJsError(self: *Session, value: lp.js.Value, kind: Diagnostics.Kind, frame_id: u32, url: []const u8) void {
+    if (!self.notification.hasListeners(.javascript_error)) return;
+    const js = lp.js;
+    var message_buf: [2048]u8 = undefined;
+    var message: std.Io.Writer = .fixed(&message_buf);
+    value.format(&message) catch {};
+    var stack_buf: [2048]u8 = undefined;
+    var stack: std.Io.Writer = .fixed(&stack_buf);
+    var line: ?u32 = null;
+    var column: ?u32 = null;
+    var source_url = url;
+    if (js.v8.v8__Exception__GetStackTrace(value.handle)) |trace| {
+        js.writeStackTrace(value.local.isolate.handle, trace, &stack) catch {};
+        if (js.v8.v8__StackTrace__GetFrameCount(trace) > 0) {
+            if (js.v8.v8__StackTrace__GetFrame(trace, value.local.isolate.handle, 0)) |f| {
+                if (js.v8.v8__StackFrame__GetScriptNameOrSourceURL(f)) |name| {
+                    const script_name: js.Value = .{ .local = value.local, .handle = @ptrCast(name) };
+                    source_url = script_name.toStringSlice() catch url;
+                }
+                const l = js.v8.v8__StackFrame__GetLineNumber(f);
+                const c = js.v8.v8__StackFrame__GetColumn(f);
+                if (l > 0) line = @intCast(l);
+                if (c > 0) column = @intCast(c);
+            }
+        }
+    }
+    self.notification.dispatch(.javascript_error, &.{
+        .kind = kind,
+        .level = .@"error",
+        .message = message.buffered(),
+        .stack = if (stack.end == 0) null else stack.buffered(),
+        .url = source_url,
+        .frameId = frame_id,
+        .line = line,
+        .column = column,
+    });
 }
 
 pub fn processDestroyQueues(self: *Session) void {
@@ -563,6 +756,7 @@ pub fn runner(self: *Session, opts: Runner.Opts) Runner {
 /// while the frontend waits on input they die on curl's wall-clock timeout.
 /// Returns how long the caller may block before pumping again.
 pub fn idleSlice(self: *Session) u31 {
+    if (self.idle_hook) |hook| hook.pump(hook.context);
     const quiet_ms = 250;
     self.processDestroyQueues();
 

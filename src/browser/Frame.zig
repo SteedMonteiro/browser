@@ -27,6 +27,7 @@ const Session = @import("Session.zig");
 const EventManager = @import("EventManager.zig");
 const ScriptManager = @import("ScriptManager.zig");
 const StyleManager = @import("StyleManager.zig");
+const screenshot = @import("screenshot.zig");
 
 const Parser = @import("parser/Parser.zig");
 const h5e = @import("parser/html5ever.zig");
@@ -143,7 +144,7 @@ _file_lists: std.ArrayList(*FileList) = .empty,
 // the parser freed.
 _script_created_parser_docs: std.ArrayList(*Document) = .empty,
 
-// Every matchMedia() result of this document, so a viewport change can fire
+// Every matchMedia() result of this document, so a media-feature change can fire
 // their `change`.
 _media_query_lists: std.ArrayList(*MediaQueryList) = .empty,
 
@@ -160,6 +161,7 @@ _focus_fixup_pending: bool = false,
 
 _style_manager: StyleManager,
 _script_manager: ScriptManager,
+_geometry: screenshot.GeometryCache = .{},
 
 _http_owner: HttpClient.Owner,
 
@@ -465,6 +467,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
 }
 
 pub fn deinit(self: *Frame) void {
+    self._geometry.deinit();
     for (self.child_frames.items) |frame| {
         frame.deinit();
     }
@@ -572,12 +575,18 @@ pub fn deinit(self: *Frame) void {
 pub fn viewportChanged(self: *Frame) void {
     var i: usize = 0;
     while (i < self._media_query_lists.items.len) : (i += 1) {
-        self._media_query_lists.items[i].viewportChanged();
+        self._media_query_lists.items[i].mediaFeaturesChanged();
     }
+    observers.scheduleIntersectionChecks(self);
     i = 0;
     while (i < self.child_frames.items.len) : (i += 1) {
         self.child_frames.items[i].viewportChanged();
     }
+}
+
+pub fn invalidateMediaStyles(self: *Frame) void {
+    self._style_manager.sheetModified();
+    for (self.child_frames.items) |child| child.invalidateMediaStyles();
 }
 
 pub fn trackWorker(self: *Frame, worker: *Worker) !void {
