@@ -82,10 +82,11 @@ pub fn browser(self: *Trace, session: *lp.Session, registry: *lp.NodeRegistry) v
     const capture = if (self.capture_final_only) self.captureFrame(a, frame) else null;
     self.write(.{ .type = "browser", .t = self.elapsed(), .diagnostics = diagnostics, .snapshot = if (result) |r| r.text else null, .capture = capture, .captureMode = if (self.capture_final_only) "final" else "tool-checkpoints", .captureLimit = 128, .captureCount = self.capture_count });
 }
+with_results: bool,
 
-pub fn create(allocator: std.mem.Allocator, path: []const u8) !Trace {
+pub fn create(allocator: std.mem.Allocator, path: []const u8, with_results: bool) !Trace {
     const file = try std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true });
-    return .{ .file = file, .line = .init(allocator), .started_ms = now() };
+    return .{ .file = file, .line = .init(allocator), .started_ms = now(), .with_results = with_results };
 }
 
 pub fn deinit(self: *Trace) void {
@@ -132,6 +133,7 @@ pub fn toolCall(self: *Trace, name: []const u8, arguments: ?std.json.Value, resu
         .args = safe_args,
         .ms = ms,
         .result_bytes = result.text.len,
+        .result = if (self.with_results) result.text else null,
         .@"error" = result.is_error,
         .errorMessage = if (result.is_error) lp.redact.text(a, @import("../string.zig").truncateUtf8(result.text, 2048)) catch "[unavailable]" else null,
         .navigated = result.navigated,
@@ -190,11 +192,14 @@ fn write(self: *Trace, record: anytype) void {
     self.offset += self.line.written().len;
 }
 
-test "Trace writes one JSON line per step and redacts input values" {
-    const path = "trace-test.jsonl";
-    defer std.Io.Dir.cwd().deleteFile(lp.io, path) catch {};
+const testing = @import("../testing.zig");
 
-    var trace: Trace = try .create(std.testing.allocator, path);
+test "Trace writes one JSON line per step and redacts input values" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "trace.jsonl");
+
+    var trace: Trace = try .create(std.testing.allocator, path, false);
     trace.run("openai", "gpt-test", "find courts");
 
     var response: zenai.provider.GenerateResult = .init(std.testing.allocator);
@@ -231,19 +236,19 @@ test "Trace writes one JSON line per step and redacts input values" {
     const tool = records[2].value.object;
     try std.testing.expectEqualStrings("[redacted]", tool.get("args").?.object.get("value").?.string);
     try std.testing.expectEqual(7, tool.get("result_bytes").?.integer);
+    try std.testing.expect(tool.get("result") == null);
     try std.testing.expect(tool.get("page") == null);
 
     try std.testing.expectEqual(1, records[3].value.object.get("model_calls").?.integer);
 }
 
 test "Trace final-only capture and semantic journal are bounded and release allocations" {
-    const testing = @import("../testing.zig");
-    const path = "trace-capture-test.jsonl";
-    const directory = "trace-capture-test-frames";
-    defer std.Io.Dir.cwd().deleteDir(lp.io, directory) catch {};
-    defer std.Io.Dir.cwd().deleteFile(lp.io, directory ++ "/000001.png") catch {};
-    defer std.Io.Dir.cwd().deleteFile(lp.io, path) catch {};
-    var trace: Trace = try .create(testing.allocator, path);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "trace.jsonl");
+    const directory = try testing.tmpPath(&tmp, "frames");
+    const png_path = try testing.tmpPath(&tmp, "frames/000001.png");
+    var trace: Trace = try .create(testing.allocator, path, false);
     defer trace.deinit();
     try trace.captureTo(directory, true);
 
@@ -261,7 +266,7 @@ test "Trace final-only capture and semantic journal are bounded and release allo
     trace.browser(ts.session, &ts.registry);
     try testing.expectEqual(1, trace.capture_count);
 
-    const png = try std.Io.Dir.cwd().readFileAlloc(lp.io, directory ++ "/000001.png", testing.allocator, .limited(32768));
+    const png = try std.Io.Dir.cwd().readFileAlloc(lp.io, png_path, testing.allocator, .limited(32768));
     defer testing.allocator.free(png);
     try testing.expectEqualSlices(u8, &.{ 137, 80, 78, 71, 13, 10, 26, 10 }, png[0..8]);
     const written = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, testing.allocator, .limited(65536));
@@ -272,4 +277,20 @@ test "Trace final-only capture and semantic journal are bounded and release allo
     defer arena.deinit();
     trace.capture_count = 128;
     try testing.expect(trace.captureFrame(arena.allocator(), frame).?.truncated);
+}
+
+test "Trace writes result text only when asked" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "trace.jsonl");
+
+    var trace: Trace = try .create(std.testing.allocator, path, true);
+    trace.toolCall("markdown", null, &.{ .text = "# Title" }, 3, null);
+    trace.deinit();
+
+    const written = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(written);
+    const record = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trimEnd(u8, written, "\n"), .{});
+    defer record.deinit();
+    try std.testing.expectEqualStrings("# Title", record.value.object.get("result").?.string);
 }

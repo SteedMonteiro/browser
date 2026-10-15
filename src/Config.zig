@@ -231,11 +231,14 @@ pub const HttpVersion = enum {
     @"1.1",
 };
 
-pub const LoadResources = packed struct(u4) {
+pub const LoadResources = packed struct(u5) {
     image: bool = false,
     iframe: bool = false,
     worker: bool = false,
     stylesheet: bool = false,
+    // Only marks the option as given, so `--load-resources none` turns off a
+    // mode's default.
+    none: bool = false,
 };
 
 pub const ExperimentalFeatures = packed struct(u2) {
@@ -270,12 +273,12 @@ const CommonOptions = .{
     .{ .name = "log_filter", .type = log.FilterRule, .multiple = true, .validator = logFilterValidator },
     .{ .name = "log_filter_scopes", .type = log.FilterRule, .multiple = true, .validator = logFilterValidator, .deprecated = "use --log-filter" },
     .{ .name = "user_agent_suffix", .type = ?[]const u8 },
-    .{ .name = "http_cache_dir", .type = ?[]const u8 },
+    .{ .name = "http_cache_dir", .type = ?[]const u8, .path = true },
     .{ .name = "http_cache_entry_limit", .type = ?u32, .default = 1000 },
     .{ .name = "http_debug", .type = bool },
     .{ .name = "http_curves", .type = ?[:0]const u8, .validator = httpCurvesValidator },
-    .{ .name = "render_font", .type = []const u8, .multiple = true },
-    .{ .name = "web_bot_auth_key_file", .type = ?[]const u8 },
+    .{ .name = "render_font", .type = []const u8, .multiple = true, .path = true },
+    .{ .name = "web_bot_auth_key_file", .type = ?[]const u8, .path = true },
     .{ .name = "web_bot_auth_keyid", .type = ?[]const u8 },
     .{ .name = "web_bot_auth_domain", .type = ?[]const u8 },
     .{ .name = "user_agent", .type = ?[]const u8, .validator = userAgentValidator },
@@ -284,9 +287,9 @@ const CommonOptions = .{
     .{ .name = "block_private_networks", .type = bool },
     .{ .name = "block_cidrs", .type = ?[]const u8, .validator = accumulateValidator },
     .{ .name = "block_urls", .type = ?[]const u8, .validator = accumulateValidator },
-    .{ .name = "adblock_lists", .type = ?[]const u8, .validator = accumulateValidator },
-    .{ .name = "cookie", .type = ?[]const u8 },
-    .{ .name = "cookie_jar", .type = ?[]const u8 },
+    .{ .name = "adblock_lists", .type = ?[]const u8, .validator = accumulateValidator, .path = true },
+    .{ .name = "cookie", .type = ?[]const u8, .path = true },
+    .{ .name = "cookie_jar", .type = ?[]const u8, .path = true },
     .{ .name = "disable_subframes", .type = bool, .deprecated = "subframes are now disabled by default, use \"--load-resources iframe\" to enable" },
     .{ .name = "disable_workers", .type = bool, .deprecated = "workers are now disabled by default, use \"--load-resources worker\" to enable" },
     .{ .name = "enable_external_stylesheets", .type = bool, .deprecated = "use \"--load-resources stylesheet\" to enable" },
@@ -305,6 +308,7 @@ const CommonOptions = .{
         },
         .default = Cert{},
         .validator = caCertValidator,
+        .path = true,
     },
     .{
         .name = "ca_path",
@@ -315,6 +319,7 @@ const CommonOptions = .{
         },
         .default = Cert{},
         .validator = caPathValidator,
+        .path = true,
     },
 };
 
@@ -396,7 +401,7 @@ fn injectScriptFileValidator(
 }
 
 /// Definition for all the commands and its arguments. See @cli.zig for further.
-const Commands = cli.Builder(.{
+pub const Commands = cli.Builder(.{
     .{
         .name = "serve",
         .options = .{
@@ -432,7 +437,7 @@ const Commands = cli.Builder(.{
                 .name = "wait_script",
                 .type = ?[:0]const u8,
                 .variants = .{
-                    .{ .name = "wait_script_file", .validator = waitScriptFileValidator },
+                    .{ .name = "wait_script_file", .validator = waitScriptFileValidator, .path = true },
                 },
             },
             .{ .name = "wait_selector", .type = ?[:0]const u8 },
@@ -441,7 +446,7 @@ const Commands = cli.Builder(.{
                 .type = []const u8,
                 .multiple = true,
                 .variants = .{
-                    .{ .name = "inject_script_file", .validator = injectScriptFileValidator },
+                    .{ .name = "inject_script_file", .validator = injectScriptFileValidator, .path = true },
                 },
             },
             .{ .name = "terminate_ms", .type = ?u32 },
@@ -457,26 +462,28 @@ const Commands = cli.Builder(.{
             .{ .name = "port", .type = ?u16 },
             .{ .name = "host", .type = []const u8, .default = "127.0.0.1" },
             .{ .name = "cdp_port", .type = ?u16 },
+            .{ .name = "http_session_timeout", .type = u32, .default = 0 },
         },
         .shared_options = CommonOptions,
     },
     .{
         .name = "agent",
-        .positional = .{ .name = "script_file", .type = ?[:0]const u8 },
+        .positional = .{ .name = "script_file", .type = ?[:0]const u8, .path = true },
         .options = .{
             .{ .name = "provider", .type = ?AiProvider },
             .{ .name = "model", .type = ?[:0]const u8 },
             .{ .name = "base_url", .type = ?[:0]const u8 },
             .{ .name = "system_prompt", .type = ?[:0]const u8 },
             .{ .name = "task", .type = ?[]const u8 },
-            .{ .name = "trace", .type = ?[]const u8 },
-            .{ .name = "capture_dir", .type = ?[]const u8 },
+            .{ .name = "trace", .type = ?[]const u8, .path = true },
+            .{ .name = "trace_results", .type = bool },
+            .{ .name = "capture_dir", .type = ?[]const u8, .path = true },
             .{ .name = "capture_final_only", .type = bool },
             .{ .name = "viewport_width", .type = ?u32 },
             .{ .name = "viewport_height", .type = ?u32 },
             .{ .name = "observe_port", .type = ?u16 },
-            .{ .name = "save", .type = ?[]const u8 },
-            .{ .name = "attach", .short = 'a', .type = []const u8, .multiple = true },
+            .{ .name = "save", .type = ?[]const u8, .path = true },
+            .{ .name = "attach", .short = 'a', .type = []const u8, .multiple = true, .path = true },
             .{ .name = "verbosity", .type = ?AgentVerbosity },
             .{ .name = "effort", .type = ?Effort },
             .{ .name = "search_engine", .type = ?SearchEngine },
@@ -489,13 +496,18 @@ const Commands = cli.Builder(.{
     .{
         // Normalized to `.agent` in `parseArgs`; intentionally no LLM options.
         .name = "run",
-        .positional = .{ .name = "script_file", .type = ?[:0]const u8 },
+        .positional = .{ .name = "script_file", .type = ?[:0]const u8, .path = true },
         .options = .{},
         .shared_options = CommonOptions,
     },
     .{ .name = "version", .options = .{
         .{ .name = "check", .type = bool },
     } },
+    .{
+        .name = "completion",
+        .positional = .{ .name = "shell", .type = ?Shell },
+        .options = .{},
+    },
 });
 
 const RunMode = Commands.Enum;
@@ -533,6 +545,15 @@ pub fn init(allocator: Allocator, exec_name: []const u8, mode: Mode) !Config {
             if (@hasField(@TypeOf(m.*), "enable_external_stylesheets")) {
                 if (m.enable_external_stylesheets) {
                     // map deprecated property onto updated one
+                    m.load_resources.stylesheet = true;
+                }
+            }
+            // The agent-facing modes read visibility, which is wrong without
+            // external stylesheets: a menu hidden by an author class looks
+            // open. An explicit --load-resources replaces this default.
+            if (@hasField(@TypeOf(m.*), "load_resources")) {
+                const given = m.load_resources != LoadResources{};
+                if (!given and (config.command == .mcp or config.command == .agent)) {
                     m.load_resources.stylesheet = true;
                 }
             }
@@ -707,8 +728,10 @@ pub fn httpTimeout(self: *const Config) u31 {
     };
 }
 
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+// "If request’s redirect count is 20, then return a network error."
 pub fn httpMaxRedirects(_: *const Config) u8 {
-    return 10;
+    return 20;
 }
 
 pub fn httpMaxResponseSize(self: *const Config) ?usize {
@@ -943,11 +966,10 @@ pub fn maxConnections(self: *const Config) u16 {
     };
 }
 
-// Null disables the reaper: sessions then only end on DELETE /session/{id}.
+// Null disables the reaper: sessions then only end on DELETE.
 pub fn httpSessionTimeout(self: *const Config) ?u64 {
     return switch (self.mode) {
-        .serve => |opts| if (opts.http_session_timeout == 0) null else @as(u64, opts.http_session_timeout) * 1000,
-        .mcp => 60_000, // 1 minute
+        inline .serve, .mcp => |opts| if (opts.http_session_timeout == 0) null else @as(u64, opts.http_session_timeout) * 1000,
         else => unreachable,
     };
 }
@@ -1011,6 +1033,8 @@ pub const DumpFormat = enum {
     semantic_tree,
     semantic_tree_text,
 };
+
+pub const Shell = enum { bash, fish, zsh };
 
 pub const WaitUntil = enum {
     load,
@@ -1184,8 +1208,8 @@ pub fn printUsageAndExit(self: *const Config, allocator: Allocator, help_for: Ru
             , .{ @field(Help, @tagName(tag)), Help.common_options });
             break :text try allocator.print(template, .{ exec_name, info_or_warn, pretty_or_logfmt });
         },
-        .version => text: {
-            const template = Help.version ++ "\n";
+        inline .version, .completion => |tag| text: {
+            const template = @field(Help, @tagName(tag)) ++ "\n";
             break :text try allocator.print(template, .{exec_name});
         },
     };
@@ -1406,6 +1430,24 @@ test "Config: parseArgs --http-session-timeout" {
     {
         // 0 disables the reaper
         const argv = [_][*:0]const u8{ "lightpanda", "serve", "--http-session-timeout", "0" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(null, config.httpSessionTimeout());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(null, config.httpSessionTimeout());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--http-session-timeout", "600" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(600_000, config.httpSessionTimeout());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--http-session-timeout", "0" };
         const proc_args: std.process.Args = .{ .vector = &argv };
         const config = try parseArgs(arena.allocator(), proc_args);
         try std.testing.expectEqual(null, config.httpSessionTimeout());
@@ -1776,4 +1818,28 @@ pub fn tagJsonArray(comptime E: type) []const u8 {
         s = s ++ (if (i == 0) "\"" else ",\"") ++ field_name ++ "\"";
     }
     return s ++ "]";
+}
+
+test "Config: parseArgs --load-resources defaults stylesheets on for mcp and agent" {
+    // Parsing agent mode lowers the global log level, which other tests in
+    // this process expect log lines from.
+    const saved_log_opts = log.opts;
+    defer log.opts = saved_log_opts;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const cases = [_]struct { argv: []const [*:0]const u8, stylesheet: bool, image: bool }{
+        .{ .argv = &.{ "lightpanda", "mcp" }, .stylesheet = true, .image = false },
+        .{ .argv = &.{ "lightpanda", "agent", "--no-llm" }, .stylesheet = true, .image = false },
+        .{ .argv = &.{ "lightpanda", "fetch", "https://example.com" }, .stylesheet = false, .image = false },
+        .{ .argv = &.{ "lightpanda", "mcp", "--load-resources", "none" }, .stylesheet = false, .image = false },
+        .{ .argv = &.{ "lightpanda", "mcp", "--load-resources", "image" }, .stylesheet = false, .image = true },
+    };
+    for (cases) |case| {
+        const config = try parseArgs(arena.allocator(), .{ .vector = case.argv });
+        const resources = config.loadResources();
+        try std.testing.expectEqual(case.stylesheet, resources.stylesheet);
+        try std.testing.expectEqual(case.image, resources.image);
+    }
 }

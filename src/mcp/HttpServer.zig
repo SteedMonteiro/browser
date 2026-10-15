@@ -19,13 +19,12 @@
 //! HTTP (MCP "Streamable HTTP") transport for the browser-tools MCP server.
 //!
 //! Lets many clients drive one process, each on its own browsing session.
-//! Threading rule: V8 isolates are thread-affine, so ALL browser work — every
-//! session's Browser/Session — lives on a single worker thread that owns the
-//! `Server`. Connection threads never touch a browser; they parse HTTP,
-//! marshal a `Job` to the worker over a queue, block on its completion, then
-//! write the response. Session routing follows the `Mcp-Session-Id` header:
-//! an `initialize` without one mints a fresh session (isolation by default);
-//! reusing an id joins that session (sharing on purpose).
+//! Threading rule: V8 isolates are thread-affine, so each session gets a
+//! worker thread that owns its `Server` and does all of its browser work;
+//! sessions run in parallel. Connection threads never touch a browser: they
+//! queue a `Job` on the session's worker and wait for it. Routing follows
+//! `Mcp-Session-Id`: an `initialize` without one mints a fresh session, an
+//! unknown id creates it, a known one joins it, a reaped one gets 404.
 
 const std = @import("std");
 const lp = @import("lightpanda");
@@ -49,40 +48,18 @@ const ns_per_ms = std.time.ns_per_ms;
 /// (e.g. a `save` script) can be large, but this bounds a hostile client.
 const max_request_bytes = 16 * 1024 * 1024;
 
-/// One unit of work handed from a connection thread to the browser worker.
+/// One unit of work handed from a connection thread to a session's worker.
 /// Allocated on the connection thread's stack — safe because that thread
-/// blocks on `done` for the whole time the worker reads `body`/`session_id`
-/// and writes `out`.
+/// blocks on `done` for the whole time the worker reads `body` and writes
+/// `out`.
 const Job = struct {
-    kind: Kind,
     body: []const u8,
-    session_id: ?[]const u8,
     /// Where the worker writes the response. The connection thread owns the
     /// backing buffer and reads it back once `done` fires.
     out: *std.Io.Writer,
-    since: ?u64 = null,
-    status: std.http.Status = .ok,
-
-    /// Session id the worker actually routed to; echoed back as
-    /// `Mcp-Session-Id`. Stored in a fixed buffer (not a worker arena) so it
-    /// outlives the worker moving on to the next job.
-    assigned_buf: [128]u8 = undefined,
-    assigned_len: usize = 0,
 
     done: std.Io.Event = .unset,
     next: ?*Job = null,
-
-    const Kind = enum { rpc, close, events };
-
-    fn assigned(self: *const Job) []const u8 {
-        return self.assigned_buf[0..self.assigned_len];
-    }
-
-    fn setAssigned(self: *Job, id: []const u8) void {
-        const n = @min(id.len, self.assigned_buf.len);
-        @memcpy(self.assigned_buf[0..n], id[0..n]);
-        self.assigned_len = n;
-    }
 };
 
 const Queue = struct {
@@ -90,49 +67,81 @@ const Queue = struct {
     cond: std.Io.Condition = .init,
     head: ?*Job = null,
     tail: ?*Job = null,
-    closed: std.atomic.Value(bool) = .init(false),
+    closed: bool = false,
 
+    /// Callers push only to a listed worker, whose queue is still open.
     fn push(self: *Queue, job: *Job) void {
         self.mutex.lockUncancelable(lp.io);
         defer self.mutex.unlock(lp.io);
+        std.debug.assert(!self.closed);
         job.next = null;
         if (self.tail) |t| t.next = job else self.head = job;
         self.tail = job;
         self.cond.signal(lp.io);
     }
 
-    /// Pop the next job, waiting at most `timeout_ms`. Returns null on timeout
-    /// (or spurious wakeup) so the worker can pump idle sessions and retry;
-    /// check `closed` to tell shutdown from timeout.
-    fn pop(self: *Queue, timeout_ms: u64) ?*Job {
+    const Pop = union(enum) { job: *Job, timeout, closed };
+
+    /// The next job, waiting at most `timeout_ms` (`.timeout` on timeout or
+    /// spurious wakeup, so the worker can pump its session and retry).
+    /// `.closed` only once the queue is closed AND drained, so no pushed job
+    /// is ever left behind.
+    fn pop(self: *Queue, timeout_ms: u64) Pop {
         self.mutex.lockUncancelable(lp.io);
         defer self.mutex.unlock(lp.io);
         if (self.head == null) {
-            if (timeout_ms == 0 or self.closed.load(.acquire)) return null;
+            if (self.closed) return .closed;
+            if (timeout_ms == 0) return .timeout;
             lp.timedWait(&self.cond, &self.mutex, timeout_ms * ns_per_ms) catch {};
         }
-        const job = self.head orelse return null;
+        const job = self.head orelse return if (self.closed) .closed else .timeout;
         self.head = job.next;
         if (self.head == null) self.tail = null;
-        return job;
+        return .{ .job = job };
+    }
+
+    fn isEmpty(self: *Queue) bool {
+        self.mutex.lockUncancelable(lp.io);
+        defer self.mutex.unlock(lp.io);
+        return self.head == null;
     }
 
     fn close(self: *Queue) void {
         self.mutex.lockUncancelable(lp.io);
         defer self.mutex.unlock(lp.io);
-        self.closed.store(true, .release);
+        self.closed = true;
         self.cond.signal(lp.io);
     }
+};
+
+/// One session: its thread, its queue and, on that thread, its `Server`.
+/// Listed in `workers` until closed; its thread then drains the queue, tears
+/// the session down and frees it.
+const Worker = struct {
+    http: *HttpServer,
+    id: []const u8,
+    queue: Queue = .{},
+    /// Guarded by `workers_mutex`, for `session_list`.
+    url: ?[]const u8 = null,
+};
+
+/// How the default session reports whether it came up.
+const Start = struct {
+    done: std.Io.Event = .unset,
+    ok: bool = false,
+};
+
+pub const SessionInfo = struct {
+    id: []const u8,
+    url: ?[]const u8,
 };
 
 allocator: std.mem.Allocator,
 app: *App,
 
-queue: Queue = .{},
-
 // Blocking listener owned by run(); -1 until bound. stop() unblocks the
 // accept from another thread.
-listener: posix.socket_t = -1,
+listener: std.atomic.Value(posix.socket_t) = .init(-1),
 shutting_down: std.atomic.Value(bool) = .init(false),
 
 // Registration happens in onAccept — the same (accept) thread deinit runs
@@ -142,71 +151,37 @@ active_conns: std.atomic.Value(u32) = .init(0),
 conn_mutex: std.Io.Mutex = .init,
 conns: std.ArrayList(posix.socket_t) = .empty,
 
-// The worker owns `server`; other threads must not touch it.
-worker_thread: std.Thread = undefined,
-worker_ready: std.Io.Event = .unset,
-worker_ok: bool = false,
-attached_server: ?*Server = null,
-attached_accept_thread: ?std.Thread = null,
-attached_out: std.Io.Writer.Allocating = undefined,
-attached_arena: std.heap.ArenaAllocator = undefined,
-pumping: bool = false,
-listener_ready: std.Io.Event = .unset,
-listener_error: ?anyerror = null,
+workers_mutex: std.Io.Mutex = .init,
+workers: std.StringHashMapUnmanaged(*Worker) = .empty,
+/// Answered with 404. Never pruned: an entry is just the id, against the
+/// isolate the reaper freed. Guarded by `workers_mutex`.
+reaped: std.StringHashMapUnmanaged(void) = .empty,
+session_timeout_ms: ?u64,
+/// Backs minted session ids (`s1`, `s2`, …).
+session_seq: u32 = 0,
+worker_wg: lp.WaitGroup = .{},
 
-/// The agent keeps ownership of its isolate. Only its idle pump dispatches jobs.
-pub fn initAttached(allocator: std.mem.Allocator, app: *App, entry: *lp.ToolSession, port: u16) !*HttpServer {
-    const self = try allocator.create(HttpServer);
-    errdefer allocator.destroy(self);
-    self.* = .{ .allocator = allocator, .app = app, .attached_out = .init(allocator), .attached_arena = .init(allocator) };
-    errdefer self.attached_out.deinit();
-    errdefer self.attached_arena.deinit();
-    self.attached_server = try Server.initBorrowed(allocator, app, &self.attached_out.writer, entry);
-    errdefer self.attached_server.?.deinit();
-    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-    self.attached_accept_thread = try std.Thread.spawn(.{}, attachedListener, .{ self, address });
-    self.listener_ready.waitUncancelable(lp.io);
-    if (self.listener_error) |err| {
-        self.attached_accept_thread.?.join();
-        return err;
-    }
-    return self;
-}
-
-fn attachedListener(self: *HttpServer, address: sys_net.IpAddress) void {
-    self.run(address) catch |err| {
-        self.listener_error = err;
-        self.listener_ready.set(lp.io);
-    };
-}
-
-pub fn pumpAttached(self: *HttpServer) void {
-    if (self.pumping) return;
-    const server = self.attached_server orelse return;
-    self.pumping = true;
-    defer self.pumping = false;
-    for (0..4) |_| {
-        const job = self.queue.pop(0) orelse break;
-        _ = self.attached_arena.reset(.retain_capacity);
-        process(server, self.attached_arena.allocator(), job);
-        job.done.set(lp.io);
-    }
-}
-
-/// Create the server and start its browser worker thread. Returns once the
-/// worker's default session is up (or errors if it failed to initialize).
+/// Create the server and start the default session. Returns once that
+/// session is up (or errors if it failed to initialize).
 pub fn init(allocator: std.mem.Allocator, app: *App) !*HttpServer {
     const self = try allocator.create(HttpServer);
     errdefer allocator.destroy(self);
     self.* = .{
         .allocator = allocator,
         .app = app,
+        .session_timeout_ms = app.config.httpSessionTimeout(),
     };
+    errdefer self.workers.deinit(allocator);
 
-    self.worker_thread = try std.Thread.spawn(.{}, worker, .{self});
-    self.worker_ready.waitUncancelable(lp.io);
-    if (!self.worker_ok) {
-        self.worker_thread.join();
+    var start: Start = .{};
+    {
+        self.workers_mutex.lockUncancelable(lp.io);
+        defer self.workers_mutex.unlock(lp.io);
+        _ = try self.spawnLocked(Server.default_session_id, &start);
+    }
+    start.done.waitUncancelable(lp.io);
+    if (!start.ok) {
+        self.worker_wg.wait();
         return error.WorkerInitFailed;
     }
     return self;
@@ -214,13 +189,9 @@ pub fn init(allocator: std.mem.Allocator, app: *App) !*HttpServer {
 
 /// Runs after the accept loop has stopped, so no new connection can arrive.
 /// Shutting the sockets down unblocks the connection threads' pending reads;
-/// the worker must outlive their drain because a connection thread may still
-/// be blocked on `job.done`.
+/// the workers must outlive their drain because a connection thread may
+/// still be blocked on `job.done`.
 pub fn deinit(self: *HttpServer) void {
-    if (self.attached_accept_thread) |thread| {
-        self.stop();
-        thread.join();
-    }
     {
         self.conn_mutex.lockUncancelable(lp.io);
         defer self.conn_mutex.unlock(lp.io);
@@ -229,19 +200,144 @@ pub fn deinit(self: *HttpServer) void {
         }
     }
     while (self.active_conns.load(.monotonic) > 0) {
-        if (self.attached_server != null) self.pumpAttached();
         lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
 
-    self.queue.close();
-    if (self.attached_server) |server| {
-        server.deinit();
-        self.attached_arena.deinit();
-        self.attached_out.deinit();
-    } else self.worker_thread.join();
+    {
+        self.workers_mutex.lockUncancelable(lp.io);
+        defer self.workers_mutex.unlock(lp.io);
+        var it = self.workers.valueIterator();
+        while (it.next()) |worker| worker.*.queue.close();
+        self.workers.clearRetainingCapacity();
+    }
+    self.worker_wg.wait();
 
+    self.workers.deinit(self.allocator);
+    var reaped = self.reaped.keyIterator();
+    while (reaped.next()) |id| self.allocator.free(id.*);
+    self.reaped.deinit(self.allocator);
     self.conns.deinit(self.allocator);
     self.allocator.destroy(self);
+}
+
+/// Queue `job` on session `id` (null mints a new one), starting the session
+/// on first use. Returns the id it went to, in `arena`.
+fn submit(self: *HttpServer, arena: std.mem.Allocator, id: ?[]const u8, job: *Job) ![]const u8 {
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    const worker = try self.findOrSpawnLocked(id);
+    worker.queue.push(job);
+    return arena.dupe(u8, worker.id);
+}
+
+/// For `session_new`: the session named `name` (null mints one), started if
+/// new, even if a session by that name was reaped. Returns its id, in `arena`.
+pub fn createSession(self: *HttpServer, arena: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    if (name) |n| _ = self.forgetReapedLocked(n);
+    const worker = try self.findOrSpawnLocked(name);
+    return arena.dupe(u8, worker.id);
+}
+
+pub fn listSessions(self: *HttpServer, arena: std.mem.Allocator) ![]SessionInfo {
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    const list = try arena.alloc(SessionInfo, self.workers.count());
+    var it = self.workers.valueIterator();
+    for (list) |*entry| {
+        const worker = it.next().?.*;
+        entry.* = .{
+            .id = try arena.dupe(u8, worker.id),
+            .url = if (worker.url) |url| try arena.dupe(u8, url) else null,
+        };
+    }
+    return list;
+}
+
+/// Close session `id`: calls already queued still run, then its thread tears
+/// it down. Closing a reaped id frees it for reuse. False if there is no such
+/// session. The default lives as long as the process.
+pub fn closeSession(self: *HttpServer, id: []const u8) bool {
+    if (Server.isDefault(id)) return false;
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    if (self.forgetReapedLocked(id)) return true;
+    const worker = self.workers.get(id) orelse return false;
+    self.removeLocked(worker);
+    return true;
+}
+
+fn findOrSpawnLocked(self: *HttpServer, id: ?[]const u8) !*Worker {
+    if (id) |name| {
+        if (self.workers.get(name)) |worker| return worker;
+        if (self.reaped.contains(name)) return error.SessionExpired;
+        return self.spawnLocked(name, null);
+    }
+    var buf: [16]u8 = undefined;
+    while (true) {
+        self.session_seq += 1;
+        const candidate = std.fmt.bufPrint(&buf, "s{d}", .{self.session_seq}) catch unreachable;
+        if (!self.workers.contains(candidate) and !self.reaped.contains(candidate)) {
+            return self.spawnLocked(candidate, null);
+        }
+    }
+}
+
+fn spawnLocked(self: *HttpServer, id: []const u8, start: ?*Start) !*Worker {
+    const worker = try self.allocator.create(Worker);
+    errdefer self.allocator.destroy(worker);
+    const owned_id = try self.allocator.dupe(u8, id);
+    errdefer self.allocator.free(owned_id);
+    worker.* = .{ .http = self, .id = owned_id };
+
+    try self.workers.put(self.allocator, owned_id, worker);
+    errdefer _ = self.workers.remove(owned_id);
+
+    self.worker_wg.start();
+    errdefer self.worker_wg.finish();
+    const thread = try std.Thread.spawn(.{}, runWorker, .{ worker, start });
+    thread.detach();
+    return worker;
+}
+
+fn removeLocked(self: *HttpServer, worker: *Worker) void {
+    // Not a newer session that took the same id after this one closed.
+    if (self.workers.get(worker.id) == worker) _ = self.workers.remove(worker.id);
+    worker.queue.close();
+}
+
+fn forgetReapedLocked(self: *HttpServer, id: []const u8) bool {
+    const kv = self.reaped.fetchRemove(id) orelse return false;
+    self.allocator.free(kv.key);
+    return true;
+}
+
+/// False if a call was queued meanwhile, or the id couldn't be remembered.
+fn reap(self: *HttpServer, worker: *Worker) bool {
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    // Pushes happen under workers_mutex, so none can land after this check.
+    if (!worker.queue.isEmpty()) return false;
+    if (self.workers.get(worker.id) != worker) return true;
+
+    const id = self.allocator.dupe(u8, worker.id) catch return false;
+    self.reaped.putNoClobber(self.allocator, id, {}) catch {
+        self.allocator.free(id);
+        return false;
+    };
+    log.info(.mcp, "mcp session reaped", .{ .session = worker.id });
+    self.removeLocked(worker);
+    return true;
+}
+
+fn publishUrl(self: *HttpServer, worker: *Worker, url: ?[]const u8) void {
+    self.workers_mutex.lockUncancelable(lp.io);
+    defer self.workers_mutex.unlock(lp.io);
+    const old = worker.url;
+    if (old != null and url != null and std.mem.eql(u8, old.?, url.?)) return;
+    worker.url = if (url) |u| self.allocator.dupe(u8, u) catch null else null;
+    if (old) |o| self.allocator.free(o);
 }
 
 /// Accept MCP-over-HTTP connections until stop() (e.g. from the signal
@@ -261,13 +357,9 @@ pub fn run(self: *HttpServer, address: sys_net.IpAddress) !void {
     try sys_net.listen(listener, self.app.config.maxPendingConnections());
 
     // --port 0 asks the OS for an ephemeral port; log the one we actually got.
-    var bound: posix.sockaddr.storage = undefined;
-    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-    try sys_net.getsockname(listener, @ptrCast(&bound), &bound_len);
-    log.note(.mcp, "mcp http server running", .{ .address = sys_net.addressFromSockaddr(@ptrCast(&bound)) });
+    log.note(.mcp, "mcp http server running", .{ .address = try sys_net.boundAddress(listener) });
 
-    self.listener = listener;
-    self.listener_ready.set(lp.io);
+    self.listener.store(listener, .release);
     // On non-Linux stop() closes the listener itself to unblock accept.
     defer if (builtin.target.os.tag == .linux) {
         _ = std.c.close(listener);
@@ -293,8 +385,8 @@ pub fn run(self: *HttpServer, address: sys_net.IpAddress) !void {
 pub fn stop(self: *HttpServer) void {
     self.shutting_down.store(true, .release);
     switch (builtin.target.os.tag) {
-        .linux => sys_net.shutdown(self.listener, .recv) catch {},
-        else => _ = std.c.close(self.listener),
+        .linux => sys_net.shutdown(self.listener.load(.acquire), .recv) catch {},
+        else => _ = std.c.close(self.listener.load(.acquire)),
     }
 }
 
@@ -330,114 +422,97 @@ fn unregister(self: *HttpServer, socket: posix.socket_t) void {
     }
 }
 
-fn worker(self: *HttpServer) void {
+fn runWorker(worker: *Worker, start: ?*Start) void {
+    const self = worker.http;
+    defer self.worker_wg.finish();
+    defer {
+        if (worker.url) |url| self.allocator.free(url);
+        self.allocator.free(worker.id);
+        self.allocator.destroy(worker);
+    }
+
     var placeholder: std.Io.Writer.Allocating = .init(self.allocator);
     defer placeholder.deinit();
-
-    const server = Server.init(self.allocator, self.app, &placeholder.writer) catch |err| {
-        log.err(.mcp, "mcp http server init", .{ .err = err });
-        self.worker_ready.set(lp.io);
-        return;
-    };
-    defer server.deinit();
-
-    server.multi_session = true;
-
-    self.worker_ok = true;
-    self.worker_ready.set(lp.io);
 
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     defer arena.deinit();
 
-    // Drain queued jobs before pumping idle work: idle() enters and ticks
-    // every live session (blocking up to 25ms each), so pumping between
-    // every two jobs would cap throughput at one job per full pass.
+    const server: ?*Server = Server.initSession(self.allocator, self.app, &placeholder.writer, worker.id) catch |err| blk: {
+        log.err(.mcp, "mcp session init", .{ .err = err, .session = worker.id });
+        // Calls already queued get an error reply; no new ones arrive.
+        self.workers_mutex.lockUncancelable(lp.io);
+        defer self.workers_mutex.unlock(lp.io);
+        self.removeLocked(worker);
+        break :blk null;
+    };
+    defer if (server) |s| s.deinit();
+    if (server) |s| s.directory = self;
+    if (start) |st| {
+        st.ok = server != null;
+        st.done.set(lp.io);
+    }
+
+    const timeout_ms: ?u64 = if (Server.isDefault(worker.id)) null else self.session_timeout_ms;
+    var idle_since = lp.datetime.milliTimestamp(.boot);
+
+    // Drain queued jobs before pumping idle work: idle() ticks the session
+    // (blocking up to 25ms), so pumping between every two jobs would cap
+    // throughput.
     var wait_ms: u64 = 0;
     while (true) {
-        const job = self.queue.pop(wait_ms) orelse {
-            if (self.queue.closed.load(.acquire)) break;
-            wait_ms = server.idle();
+        const job = switch (worker.queue.pop(wait_ms)) {
+            .job => |job| job,
+            .timeout => {
+                wait_ms = if (server) |s| s.idle() else 0;
+                const timeout = timeout_ms orelse continue;
+                const now = lp.datetime.milliTimestamp(.boot);
+                const idle_for = now -| idle_since;
+                if (idle_for < timeout) {
+                    wait_ms = @min(wait_ms, timeout - idle_for);
+                } else if (self.reap(worker)) {
+                    wait_ms = 0;
+                } else {
+                    idle_since = now;
+                }
+                continue;
+            },
+            .closed => break,
+        };
+        defer job.done.set(lp.io);
+        _ = arena.reset(.retain_capacity);
+        const s = server orelse {
+            reject(arena.allocator(), job, "session failed to start");
             continue;
         };
-        _ = arena.reset(.retain_capacity);
-        process(server, arena.allocator(), job);
-        job.done.set(lp.io);
+        s.transport.retarget(job.out);
+        router.handleMessage(s, arena.allocator(), job.body) catch |err| {
+            log.err(.mcp, "mcp handle", .{ .err = err });
+        };
+        self.publishUrl(worker, if (s.active_session.session.currentFrame()) |frame| frame.url else null);
+        idle_since = lp.datetime.milliTimestamp(.boot);
         wait_ms = 0;
     }
 }
 
-fn process(server: *Server, arena: std.mem.Allocator, job: *Job) void {
-    server.transport.retarget(job.out);
-
-    if (job.kind == .close) {
-        if (job.session_id) |sid| _ = server.closeSession(sid);
-        return;
-    }
-
-    if (job.session_id) |sid| {
-        if (!server.sessions.contains(sid) and !server.peers.contains(sid)) {
-            job.status = .not_found;
-            return;
-        }
-        if (server.peers.get(sid)) |p| if (p.target) |target| {
-            if (!server.sessions.contains(target)) {
-                job.status = .not_found;
-                return;
-            }
-        };
-    }
-
-    if (job.kind == .events) {
-        const sid = job.session_id orelse {
-            job.status = .bad_request;
-            return;
-        };
-        _ = server.useSession(sid) catch {
-            job.status = .not_found;
-            return;
-        };
-        job.setAssigned(sid);
-        job.out.writeAll("retry: 1000\n\n") catch return;
-        server.sendNotifications(arena, sid, job.since, true) catch {
-            job.status = .bad_request;
-            return;
-        };
-        const connection = server.peer(sid) catch return;
-        job.out.print("id: {d}\ndata:\n\n", .{connection.cursor}) catch return;
-        // A bounded stream can reconnect using Last-Event-ID without retaining frames.
-        job.out.writeAll(": reconnect for further incidents\n\n") catch {};
-        return;
-    }
-
-    const chosen = resolveSession(server, arena, job) catch |err| {
-        log.err(.mcp, "mcp session routing", .{ .err = err });
-        return;
-    };
-    job.setAssigned(chosen);
-
-    router.handleMessage(server, arena, job.body) catch |err| {
-        log.err(.mcp, "mcp handle", .{ .err = err });
-    };
+/// Answer a call the session can't run with a JSON-RPC error.
+fn reject(arena: std.mem.Allocator, job: *Job, message: []const u8) void {
+    const Peek = struct { id: ?std.json.Value = null };
+    const peek = std.json.parseFromSliceLeaky(Peek, arena, job.body, .{ .ignore_unknown_fields = true }) catch Peek{};
+    // A notification (no id) gets no reply.
+    const id = peek.id orelse return;
+    var transport: Transport = .init(arena, job.out);
+    defer transport.deinit();
+    transport.sendError(id, .InternalError, message) catch {};
 }
 
-/// Decide which session a request targets and make it active. An explicit
-/// `Mcp-Session-Id` wins; otherwise `initialize` mints a new session and
-/// everything else falls back to the default.
-fn resolveSession(server: *Server, arena: std.mem.Allocator, job: *Job) ![]const u8 {
-    if (job.session_id) |sid| {
-        if (sid.len > 0) {
-            _ = try server.useSession(sid);
-            return sid;
-        }
+/// The session a request targets: an explicit `Mcp-Session-Id` wins;
+/// otherwise `initialize` mints a new one (null) and everything else goes to
+/// the default.
+fn target(arena: std.mem.Allocator, session_id: ?[]const u8, body: []const u8) ?[]const u8 {
+    if (session_id) |sid| {
+        if (sid.len > 0) return sid;
     }
-
-    if (isInitialize(arena, job.body)) {
-        const sid = if (server.borrowed) try server.observeSession(arena, Server.default_session_id) else try server.nextSessionId(arena);
-        _ = try server.useSession(sid);
-        return sid;
-    }
-
-    _ = try server.useSession(null);
+    if (isInitialize(arena, body)) return null;
     return Server.default_session_id;
 }
 
@@ -486,8 +561,7 @@ fn handleConn(self: *HttpServer, socket: posix.socket_t) void {
 /// session named by `Mcp-Session-Id`. std.http.Server owns the framing.
 fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, request: *std.http.Server.Request) !void {
     const method = request.head.method;
-    if (!std.mem.eql(u8, request.head.target, "/mcp")) return request.respond("", .{ .status = .not_found, .keep_alive = false });
-    if (method != .POST and method != .DELETE and method != .GET) {
+    if (method != .POST and method != .DELETE) {
         return request.respond("", .{ .status = .method_not_allowed, .keep_alive = false });
     }
     if (request.head.expect != null) {
@@ -503,45 +577,40 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     const session_id = checkHeaders(arena, request) catch |err| switch (err) {
         error.ForbiddenOrigin => return request.respond("Origin not allowed\n", .{ .status = .forbidden, .keep_alive = false }),
         error.ForbiddenHost => return request.respond("Host not allowed, connect to the MCP endpoint by IP address or localhost\n", .{ .status = .forbidden, .keep_alive = false }),
-        error.InvalidSession => return request.respond("Invalid session id\n", .{ .status = .bad_request, .keep_alive = false }),
         else => return err,
     };
     const keep_alive = request.head.keep_alive;
-    var since: ?u64 = null;
-    var headers_it = request.iterateHeaders();
-    while (headers_it.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "last-event-id")) since = std.fmt.parseInt(u64, header.value, 10) catch return request.respond("Invalid event cursor\n", .{ .status = .bad_request, .keep_alive = false });
-    }
 
     var body_buf: [8 * 1024]u8 = undefined;
     const body = request.readerExpectNone(&body_buf).allocRemaining(arena, .limited(max_request_bytes)) catch {
         return request.respond("", .{ .status = .payload_too_large, .keep_alive = false });
     };
 
-    var job: Job = .{
-        .kind = if (method == .GET) .events else if (method == .DELETE) .close else .rpc,
-        .body = body,
-        .session_id = session_id,
-        .out = out,
-        .since = since,
+    if (method == .DELETE) {
+        if (session_id) |sid| _ = self.closeSession(sid);
+        return request.respond("", .{ .status = .accepted, .keep_alive = keep_alive });
+    }
+
+    var job: Job = .{ .body = body, .out = out };
+    const routed = self.submit(arena, target(arena, session_id, body), &job) catch |err| switch (err) {
+        error.SessionExpired => return request.respond("Session expired, start a new one\n", .{ .status = .not_found, .keep_alive = keep_alive }),
+        else => {
+            log.err(.mcp, "mcp session routing", .{ .err = err });
+            return request.respond("", .{ .status = .internal_server_error, .keep_alive = false });
+        },
     };
-    self.queue.push(&job);
     job.done.waitUncancelable(lp.io);
 
     const resp = out.buffered();
-    var headers: [2]std.http.Header = undefined;
-    var n: usize = 0;
-    headers[n] = .{ .name = "content-type", .value = if (method == .GET) "text/event-stream" else "application/json" };
-    n += 1;
-    if (job.assigned_len > 0) {
-        headers[n] = .{ .name = "mcp-session-id", .value = job.assigned() };
-        n += 1;
-    }
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = "application/json" },
+        .{ .name = "mcp-session-id", .value = routed },
+    };
     return request.respond(resp, .{
-        // An empty body means a notification (or a close): 202, no content.
-        .status = if (job.status != .ok) job.status else if (resp.len == 0) .accepted else .ok,
+        // An empty body means a notification: 202, no content.
+        .status = if (resp.len == 0) .accepted else .ok,
         .keep_alive = keep_alive,
-        .extra_headers = headers[0..n],
+        .extra_headers = &headers,
     });
 }
 
@@ -555,7 +624,6 @@ fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request) !?[
         const key = header.name;
         const value = header.value;
         if (std.ascii.eqlIgnoreCase(key, "mcp-session-id")) {
-            if (value.len == 0 or value.len > 128 or std.mem.findAny(u8, value, "\r\n") != null) return error.InvalidSession;
             session_id = try arena.dupe(u8, value);
         } else if (std.ascii.eqlIgnoreCase(key, "origin")) {
             log.warn(.mcp, "rejected request origin", .{
@@ -609,4 +677,189 @@ test "HttpServer - initialize is detected for session minting" {
     try std.testing.expect(isInitialize(aa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"));
     try std.testing.expect(!isInitialize(aa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}"));
     try std.testing.expect(!isInitialize(aa, "not json"));
+}
+
+const testing = @import("../testing.zig");
+
+/// POSTs `body` to `port`, as session `sid`, and returns the response body.
+fn testPost(allocator: std.mem.Allocator, port: u16, sid: []const u8, body: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    _ = try testStatus(allocator, port, .POST, sid, body, &out.writer);
+    return out.toOwnedSlice();
+}
+
+fn testStatus(allocator: std.mem.Allocator, port: u16, method: std.http.Method, sid: []const u8, body: ?[]const u8, out: ?*std.Io.Writer) !std.http.Status {
+    var client: std.http.Client = .{ .allocator = allocator, .io = lp.io };
+    defer client.deinit();
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/", .{port});
+    defer allocator.free(url);
+    const result = try client.fetch(.{
+        .location = .{ .url = url },
+        .method = method,
+        .payload = body,
+        .headers = .{ .content_type = .{ .override = "application/json" } },
+        .extra_headers = &.{.{ .name = "mcp-session-id", .value = sid }},
+        .response_writer = out,
+    });
+    return result.status;
+}
+
+const SlowCall = struct {
+    port: u16,
+    done: std.atomic.Value(bool) = .init(false),
+    response: ?[]u8 = null,
+
+    fn run(self: *SlowCall) void {
+        self.response = testPost(testing.allocator, self.port, "slow",
+            \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_actions.html?delay_ms=1500"}}}
+        ) catch null;
+        self.done.store(true, .release);
+    }
+};
+
+const TestServer = struct {
+    http: *HttpServer,
+    accept_thread: std.Thread,
+    port: u16,
+
+    /// `session_timeout_ms` overrides the config's before any session but
+    /// the default (which is never reaped) reads it.
+    fn start(session_timeout_ms: ?u64) !TestServer {
+        const http = try HttpServer.init(testing.allocator, testing.test_app);
+        errdefer http.deinit();
+        http.session_timeout_ms = session_timeout_ms;
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        const accept_thread = try std.Thread.spawn(.{}, run, .{ http, address });
+        var port: u16 = 0;
+        while (port == 0) {
+            lp.io.sleep(.fromMilliseconds(5), .awake) catch {};
+            const listener = http.listener.load(.acquire);
+            if (listener != -1) port = (sys_net.boundAddress(listener) catch continue).getPort();
+        }
+        return .{ .http = http, .accept_thread = accept_thread, .port = port };
+    }
+
+    fn stop(self: *TestServer) void {
+        self.http.stop();
+        self.accept_thread.join();
+        self.http.deinit();
+    }
+};
+
+test "HttpServer - sessions run on their own threads" {
+    var server: TestServer = try .start(null);
+    defer server.stop();
+    const port = server.port;
+
+    // A page that takes 1.5s to load in one session...
+    var slow: SlowCall = .{ .port = port };
+    const slow_thread = try std.Thread.spawn(.{}, SlowCall.run, .{&slow});
+    var slow_joined = false;
+    defer if (!slow_joined) slow_thread.join();
+    lp.io.sleep(.fromMilliseconds(100), .awake) catch {};
+
+    // ...doesn't hold up another session's load.
+    const fast = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_actions.html"}}}
+    );
+    defer testing.allocator.free(fast);
+    try testing.expect(std.mem.find(u8, fast, "Navigated") != null);
+    try testing.expect(!slow.done.load(.acquire));
+
+    slow_thread.join();
+    slow_joined = true;
+    defer if (slow.response) |r| testing.allocator.free(r);
+    try testing.expect(std.mem.find(u8, slow.response orelse "", "Navigated") != null);
+
+    // The session tools see across threads.
+    const list = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_list"}}
+    );
+    defer testing.allocator.free(list);
+    // JSON nested in the tool-result text, so its quotes are escaped.
+    try testing.expect(std.mem.find(u8, list, "\\\"default\\\"") != null);
+    try testing.expect(std.mem.find(u8, list, "\\\"slow\\\"") != null);
+    try testing.expect(std.mem.find(u8, list, "delay_ms=1500") != null);
+    // Neither load reached the default session.
+    try testing.expect(std.mem.find(u8, list, "{\\\"id\\\":\\\"default\\\"}") != null);
+
+    const close_default = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_close","arguments":{"id":"default"}}}
+    );
+    defer testing.allocator.free(close_default);
+    try testing.expect(std.mem.find(u8, close_default, "cannot be closed") != null);
+
+    const close_self = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"session_close","arguments":{"id":"fast"}}}
+    );
+    defer testing.allocator.free(close_self);
+    try testing.expect(std.mem.find(u8, close_self, "attached to") != null);
+
+    const closed = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session_close","arguments":{"id":"slow"}}}
+    );
+    defer testing.allocator.free(closed);
+    try testing.expect(std.mem.find(u8, closed, "closed session slow") != null);
+
+    const after = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session_list"}}
+    );
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.find(u8, after, "\\\"slow\\\"") == null);
+
+    // A call on a closed id starts a fresh session there, without the old page.
+    const reopened = try testPost(testing.allocator, port, "slow",
+        \\{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session_list"}}
+    );
+    defer testing.allocator.free(reopened);
+    try testing.expect(std.mem.find(u8, reopened, "{\\\"id\\\":\\\"slow\\\"}") != null);
+
+    try testing.expectEqual(.accepted, try testStatus(testing.allocator, port, .DELETE, "slow", null, null));
+    const deleted = try testPost(testing.allocator, port, "fast",
+        \\{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"session_list"}}
+    );
+    defer testing.allocator.free(deleted);
+    try testing.expect(std.mem.find(u8, deleted, "\\\"slow\\\"") == null);
+}
+
+test "HttpServer - idle sessions are reaped" {
+    var server: TestServer = try .start(500);
+    defer server.stop();
+    const port = server.port;
+
+    // Time spent in a call isn't idle time: this load outlives the timeout.
+    const busy = try testPost(testing.allocator, port, "busy",
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_actions.html?delay_ms=800"}}}
+    );
+    defer testing.allocator.free(busy);
+    try testing.expect(std.mem.find(u8, busy, "Navigated") != null);
+    const listed = try testPost(testing.allocator, port, "default",
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_list"}}
+    );
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.find(u8, listed, "\\\"busy\\\"") != null);
+
+    var reaped = false;
+    for (0..100) |_| {
+        lp.io.sleep(.fromMilliseconds(50), .awake) catch {};
+        server.http.workers_mutex.lockUncancelable(lp.io);
+        defer server.http.workers_mutex.unlock(lp.io);
+        reaped = server.http.reaped.contains("busy");
+        if (reaped) break;
+    }
+    try testing.expect(reaped);
+
+    const call =
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_list"}}
+    ;
+    try testing.expectEqual(.not_found, try testStatus(testing.allocator, port, .POST, "busy", call, null));
+    try testing.expectEqual(.ok, try testStatus(testing.allocator, port, .POST, "default", call, null));
+
+    const revived = try testPost(testing.allocator, port, "default",
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_new","arguments":{"name":"busy"}}}
+    );
+    defer testing.allocator.free(revived);
+    try testing.expect(std.mem.find(u8, revived, "session busy") != null);
+    try testing.expectEqual(.ok, try testStatus(testing.allocator, port, .POST, "busy", call, null));
 }

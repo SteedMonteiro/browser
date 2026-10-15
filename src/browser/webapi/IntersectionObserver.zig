@@ -53,8 +53,6 @@ _tracked: std.AutoHashMapUnmanaged(*Element, ?IntersectionState) = .{},
 
 const IntersectionState = struct { ratio: f64, intersecting: bool };
 
-// Shared zero rect (plain values) for non-intersecting elements. Materialized
-// into a DOMRect only if it ends up on a delivered entry.
 const zero_rect: DOMRect.Data = .{};
 
 const ObserverInit = struct {
@@ -283,7 +281,6 @@ fn calculateIntersection(self: *IntersectionObserver, target: *Element, frame: *
 }
 
 const IntersectionData = struct {
-    is_intersecting: bool,
     intersection_ratio: f64,
     intersection_rect: DOMRect.Data,
     bounding_client_rect: DOMRect.Data,
@@ -292,6 +289,8 @@ const IntersectionData = struct {
 
 fn checkIntersection(self: *IntersectionObserver, target: *Element, frame: *Frame) !void {
     const tracked = self._tracked.getEntry(target) orelse return;
+    // Frameless documents never render; adoption into a live document retries.
+    if (target.asNode().ownerFrame(frame) == null) return;
     const data = try self.calculateIntersection(target, frame);
     if (tracked.value_ptr.*) |previous| {
         var changed = previous.intersecting != data.is_intersecting;
@@ -342,14 +341,12 @@ pub fn deliverEntries(self: *IntersectionObserver, frame: *Frame) !void {
     // whether we safely deliver these to v8 or not, we're done with these
     defer releaseAll(entries, frame.page);
 
-    var caught: js.TryCatch.Caught = .{};
-
     var ls: js.Local.Scope = undefined;
     frame.js.localScope(&ls);
     defer ls.deinit();
 
-    ls.toLocal(self._callback).tryCall(void, .{ entries, self }, &caught) catch |err| {
-        log.debug(.frame, "IntsctObserver.deliverEntries", .{ .err = err, .caught = caught });
+    ls.toLocal(self._callback).callWithThisReport(self, .{ entries, self }) catch |err| {
+        log.debug(.frame, "IntsctObserver.deliverEntries", .{ .err = err });
         return err;
     };
 }
@@ -494,7 +491,8 @@ test "WebApi: IntersectionObserver rootMargin shorthand" {
 // observer stays registered on the frame for as long as it is alive. `deferred`
 // re-observes from a timer, one delivery per macrotask tick, the way a
 // fetch-driven pager behaves; otherwise the chain never leaves the microtask
-// checkpoint.
+// checkpoint. New sentinels go first: an appended one would measure every
+// earlier sibling, making the chain quadratic.
 fn observeSentinelChain(frame: *Frame, comptime deferred: bool) !void {
     var ls: js.Local.Scope = undefined;
     frame.js.localScope(&ls);

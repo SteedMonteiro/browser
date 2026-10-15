@@ -24,7 +24,6 @@ const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
 
 const Node = @import("../../Node.zig");
-const Event = @import("../../Event.zig");
 const Element = @import("../../Element.zig");
 
 const HtmlElement = @import("../Html.zig");
@@ -64,29 +63,7 @@ pub fn getType(self: *const Button) []const u8 {
 }
 
 pub fn getForm(self: *Button, frame: *Frame) ?*Form {
-    const element = self.asElement();
-
-    // If form attribute exists, ONLY use that (even if it references nothing)
-    if (element.getAttributeSafe(comptime .wrap("form"))) |form_id| {
-        // form= resolves in the control's own tree (shadow root or document),
-        // not the calling realm's. getElementByIdFromNode walks to that root.
-        if (frame.getElementByIdFromNode(element.asNode(), form_id)) |form_element| {
-            return form_element.is(Form);
-        }
-        // form attribute present but invalid - no form owner
-        return null;
-    }
-
-    // No form attribute - traverse ancestors looking for a <form>
-    var node = element.asNode()._parent;
-    while (node) |n| {
-        if (n.is(Element.Html.Form)) |form| {
-            return form;
-        }
-        node = n._parent;
-    }
-
-    return null;
+    return Form.ownerOf(self.asElement(), frame);
 }
 
 fn getLabels(self: *Button, frame: *Frame) !js.Array {
@@ -169,13 +146,8 @@ fn getValidationMessage(self: *const Button) []const u8 {
     return self._custom_validity orelse "";
 }
 
-pub fn checkValidity(self: *Button, frame: *Frame) !bool {
-    if (!self.getWillValidate()) return true;
-    if (self._custom_validity == null) return true;
-
-    const event = try Event.initTrusted(comptime .wrap("invalid"), .{ .cancelable = true }, frame.page);
-    try frame._event_manager.dispatch(self.asElement().asEventTarget(), event);
-    return false;
+fn checkValidity(self: *Button, frame: *Frame) !bool {
+    return ValidityState.checkValidity(self.asElement(), frame);
 }
 
 fn reportValidity(self: *Button, frame: *Frame) !bool {

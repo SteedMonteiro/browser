@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 const idna = @import("../../sys/idna.zig");
 const public_suffix_list = @import("../../data/public_suffix_list.zig");
 
+const EventTarget = @import("EventTarget.zig");
 const URL = @import("../URL.zig");
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
@@ -71,6 +72,12 @@ _ready_state: ReadyState = .loading,
 _load_aborted: bool = false,
 // HTML's "active parser was aborted" flag also makes open/write no-ops.
 _active_parser_aborted: bool = false,
+// Its frame navigated to another document: open/write are no-ops.
+_navigated_away: bool = false,
+// The iframe load event steps' flags: a document.open() while the element's
+// load event fires for this document mutes its later ones.
+_iframe_load_in_progress: bool = false,
+_mute_iframe_load: bool = false,
 _current_script: ?*Element.Html.Script = null,
 _elements_by_id: std.StringHashMapUnmanaged(*Element) = .empty,
 // Track IDs that were removed from the map - they might have duplicates in the tree
@@ -91,36 +98,6 @@ _open_popovers: std.ArrayList(*Element) = .empty,
 // Incremented during custom element reactions when parsing. When > 0,
 // document.open/close/write/writeln must throw InvalidStateError.
 _throw_on_dynamic_markup_insertion_counter: u32 = 0,
-
-_on_selectionchange: ?js.Function.Global = null,
-
-fn getOnSelectionChange(self: *Document) ?js.Function.Global {
-    return self._on_selectionchange;
-}
-
-fn setOnSelectionChange(self: *Document, listener: ?js.Function) !void {
-    if (listener) |listen| {
-        self._on_selectionchange = try listen.persistWithThis(self);
-    } else {
-        self._on_selectionchange = null;
-    }
-}
-
-// Stored in the frame's attribute-listener map (like element and ShadowRoot
-// property handlers), which the dispatch propagation path consults for any
-// event target.
-fn getOnClick(self: *Document, frame: *Frame) ?js.Function.Global {
-    return (self._frame orelse frame)._event_target_attr_listeners.get(.{ .target = self.asEventTarget(), .handler = .onclick });
-}
-
-fn setOnClick(self: *Document, setter: ?Window.FunctionSetter, frame: *Frame) !void {
-    const owner = self._frame orelse frame;
-    if (Window.getFunctionFromSetter(setter)) |cb| {
-        try owner._event_target_attr_listeners.put(owner.arena, .{ .target = self.asEventTarget(), .handler = .onclick }, cb);
-    } else {
-        _ = owner._event_target_attr_listeners.remove(.{ .target = self.asEventTarget(), .handler = .onclick });
-    }
-}
 
 pub const Type = union(enum) {
     generic,
@@ -153,7 +130,7 @@ pub fn asNode(self: *Document) *Node {
     return self._proto;
 }
 
-pub fn asEventTarget(self: *Document) *@import("EventTarget.zig") {
+pub fn asEventTarget(self: *Document) *EventTarget {
     return self._proto.asEventTarget();
 }
 
@@ -404,7 +381,7 @@ pub fn createElementNS(self: *Document, namespace: ?[]const u8, name: []const u8
     if (ns == .unknown) {
         if (namespace) |uri| {
             const duped = try frame.dupeString(uri);
-            try self._page.element_namespace_uris.put(self._page.frame_arena, node.as(Element), duped);
+            try self._page.element_namespace_uris.put(self._page.arena, node.as(Element), duped);
         }
     }
     return node.as(Element);
@@ -455,7 +432,7 @@ pub fn getElementById(self: *Document, id: []const u8, frame: *Frame) ?*Element 
                 // if it really failed, then we're out of memory and nothing's
                 // going to work like it should anyways.
                 const owned_id = frame.dupeString(id) catch return null;
-                self._elements_by_id.put(frame.arena, owned_id, el) catch return null;
+                self._elements_by_id.put(frame.page_arena, owned_id, el) catch return null;
                 return el;
             }
         }
@@ -477,7 +454,7 @@ pub fn getElementsByClassName(self: *Document, class_name: []const u8, frame: *F
 }
 
 fn getElementsByName(self: *Document, name: []const u8, frame: *Frame) !collections.NodeLive(.name) {
-    const arena = frame.arena;
+    const arena = frame.page_arena;
     const filter = try arena.dupe(u8, name);
     return collections.NodeLive(.name).init(self.asNode(), filter, frame);
 }
@@ -838,7 +815,7 @@ fn importNode(self: *const Document, node: *Node, deep_: ?bool, frame: *Frame) !
 }
 
 pub fn append(self: *Document, nodes: []const Node.NodeOrText, frame: *Frame) !void {
-    try validateDocumentNodes(self, nodes, false);
+    try validateDocumentNodes(self, nodes);
 
     const parent = self.asNode();
     frame.domChanged();
@@ -862,7 +839,7 @@ pub fn append(self: *Document, nodes: []const Node.NodeOrText, frame: *Frame) !v
 }
 
 pub fn prepend(self: *Document, nodes: []const Node.NodeOrText, frame: *Frame) !void {
-    try validateDocumentNodes(self, nodes, false);
+    try validateDocumentNodes(self, nodes);
 
     const parent = self.asNode();
     frame.domChanged();
@@ -905,7 +882,6 @@ pub fn prepend(self: *Document, nodes: []const Node.NodeOrText, frame: *Frame) !
 }
 
 pub fn replaceChildren(self: *Document, nodes: []const Node.NodeOrText, frame: *Frame) !void {
-    try validateDocumentNodes(self, nodes, false);
     return self.asNode().replaceChildren(nodes, frame);
 }
 
@@ -932,9 +908,13 @@ fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, _: *Fra
 fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {
     // Get topmost element
     var current: ?*Element = (try self.elementFromPoint(x, y, frame)) orelse return &.{};
+    const style_manager = &(self.asNode().ownerFrame(frame) orelse return &.{})._style_manager;
     var result: std.ArrayList(*Element) = .empty;
     while (current) |el| {
-        try result.append(frame.local_arena, el);
+        // Chrome always ends the list with the root element.
+        if (el.parentElement() == null or style_manager.isHitTestable(el)) {
+            try result.append(frame.local_arena, el);
+        }
         current = el.parentElement();
     }
     return result.items;
@@ -991,7 +971,7 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
         return error.InvalidStateError;
     }
 
-    if (self._active_parser_aborted) return;
+    if (self._active_parser_aborted or self._navigated_away) return;
 
     const html = blk: {
         var joined: std.ArrayList(u8) = .empty;
@@ -1119,7 +1099,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
         return error.InvalidStateError;
     }
 
-    if (self._active_parser_aborted or frame._load_state == .parsing) {
+    if (self._active_parser_aborted or self._navigated_away or frame._load_state == .parsing) {
         return self;
     }
 
@@ -1127,8 +1107,20 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
         return self;
     }
 
+    if (self._iframe_load_in_progress) {
+        self._mute_iframe_load = true;
+    }
+
     // If we aren't parsing, then open clears the document.
     const doc_node = self.asNode();
+
+    {
+        // Erase all event listeners and handlers of the document
+        try frame._event_manager.removeShadowIncludingDescendants(call_frame.local_arena, doc_node);
+        if (frame.document == self) {
+            frame.page.event_listeners.removeTarget(frame.window.asEventTarget());
+        }
+    }
 
     {
         // Remove all children from document
@@ -1139,7 +1131,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     }
 
     // reset the document
-    self._elements_by_id.clearAndFree(frame.arena);
+    self._elements_by_id.clearAndFree(frame.page_arena);
     self.setActiveElement(null, frame);
     self._open_popovers = .empty;
     self._style_sheets = null;
@@ -1152,9 +1144,9 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     if (std.mem.findScalar(*Document, frame._script_created_parser_docs.items, self) == null) {
         // have the page track this document (if it isn't already)
         // so that, on shutdown, it can close the parser if needed.
-        try frame._script_created_parser_docs.append(frame.arena, self);
+        try frame._script_created_parser_docs.append(frame.page_arena, self);
     }
-    self._script_created_parser = Parser.Streaming.init(frame.arena, doc_node, frame, .{ .allow_declarative_shadow = true });
+    self._script_created_parser = Parser.Streaming.init(frame.page_arena, doc_node, frame, .{ .allow_declarative_shadow = true });
     // on start() failure the internal `handle` isn't yet create. So we can't
     // call done() and we don't want any subsequent cleanup to call done().
     errdefer self._script_created_parser = null;
@@ -1196,8 +1188,12 @@ fn finishScriptCreatedParser(self: *Document, frame: *Frame) !void {
     // Even if flushPendingText errors, the handle is already finished and we
     // must not retain the Streaming — defer so the error path also drops it.
     // (Streaming.done nulls its own handle, so dropping the struct is safe.)
-    defer self._script_created_parser = null;
-    try self._script_created_parser.?.done();
+    // Dropped before the load steps below: a load handler can write() again,
+    // which must open a fresh parser rather than feed this finished one.
+    {
+        defer self._script_created_parser = null;
+        try self._script_created_parser.?.done();
+    }
 
     // The write'd markup is fully parsed; run any deferred scripts it produced
     // (e.g. inline modules) before firing the load event. This frame's initial
@@ -1205,7 +1201,7 @@ fn finishScriptCreatedParser(self: *Document, frame: *Frame) !void {
     // iframe written into via document.write), so we can't rely on it.
     frame._script_manager.base.scriptCreatedParseDone();
 
-    frame.documentIsComplete();
+    try frame.scriptCreatedParserDone();
 }
 
 fn getFirstElementChild(self: *Document) ?*Element {
@@ -1273,22 +1269,17 @@ fn setAdoptedStyleSheets(self: *Document, sheets: js.Object) !void {
 // - At most one DocumentType child
 // - No Document, Attribute, or Text nodes
 // - Only Element, DocumentType, Comment, and ProcessingInstruction are allowed
-// When replacing=true, existing children are not counted (for replaceChildren)
-fn validateDocumentNodes(self: *Document, nodes: []const Node.NodeOrText, comptime replacing: bool) !void {
+fn validateDocumentNodes(self: *Document, nodes: []const Node.NodeOrText) !void {
     const parent = self.asNode();
 
-    // Check existing elements and doctypes (unless we're replacing all children)
     var has_element = false;
     var has_doctype = false;
-
-    if (!replacing) {
-        var it = parent.childrenIterator();
-        while (it.next()) |child| {
-            if (child._type == .element) {
-                has_element = true;
-            } else if (child._type == .document_type) {
-                has_doctype = true;
-            }
+    var it = parent.childrenIterator();
+    while (it.next()) |child| {
+        if (child._type == .element) {
+            has_element = true;
+        } else if (child._type == .document_type) {
+            has_doctype = true;
         }
     }
 
@@ -1535,12 +1526,106 @@ pub const JsApi = struct {
         return Sanitizer.parseHTML(html, options, false, frame);
     }
 
-    pub const onselectionchange = bridge.accessor(Document.getOnSelectionChange, Document.setOnSelectionChange, .{});
-    pub const onclick = bridge.accessor(Document.getOnClick, Document.setOnClick, .{});
-    pub const ontouchstart = bridge.accessor(handlerAccessor(.ontouchstart).get, handlerAccessor(.ontouchstart).set, .{});
-    pub const ontouchend = bridge.accessor(handlerAccessor(.ontouchend).get, handlerAccessor(.ontouchend).set, .{});
-    pub const ontouchmove = bridge.accessor(handlerAccessor(.ontouchmove).get, handlerAccessor(.ontouchmove).set, .{});
-    pub const ontouchcancel = bridge.accessor(handlerAccessor(.ontouchcancel).get, handlerAccessor(.ontouchcancel).set, .{});
+    // GlobalEventHandlers and DocumentAndElementEventHandlers: the same on*
+    // set as HTMLElement.
+    pub const onabort = EventTarget.handlerAccessor(Document, "abort");
+    pub const onanimationcancel = EventTarget.handlerAccessor(Document, "animationcancel");
+    pub const onanimationend = EventTarget.handlerAccessor(Document, "animationend");
+    pub const onanimationiteration = EventTarget.handlerAccessor(Document, "animationiteration");
+    pub const onanimationstart = EventTarget.handlerAccessor(Document, "animationstart");
+    pub const onauxclick = EventTarget.handlerAccessor(Document, "auxclick");
+    pub const onbeforeinput = EventTarget.handlerAccessor(Document, "beforeinput");
+    pub const onbeforematch = EventTarget.handlerAccessor(Document, "beforematch");
+    pub const onbeforetoggle = EventTarget.handlerAccessor(Document, "beforetoggle");
+    pub const onblur = EventTarget.handlerAccessor(Document, "blur");
+    pub const oncancel = EventTarget.handlerAccessor(Document, "cancel");
+    pub const oncanplay = EventTarget.handlerAccessor(Document, "canplay");
+    pub const oncanplaythrough = EventTarget.handlerAccessor(Document, "canplaythrough");
+    pub const onchange = EventTarget.handlerAccessor(Document, "change");
+    pub const onclick = EventTarget.handlerAccessor(Document, "click");
+    pub const onclose = EventTarget.handlerAccessor(Document, "close");
+    pub const oncommand = EventTarget.handlerAccessor(Document, "command");
+    pub const oncontentvisibilityautostatechange = EventTarget.handlerAccessor(Document, "contentvisibilityautostatechange");
+    pub const oncontextlost = EventTarget.handlerAccessor(Document, "contextlost");
+    pub const oncontextmenu = EventTarget.handlerAccessor(Document, "contextmenu");
+    pub const oncontextrestored = EventTarget.handlerAccessor(Document, "contextrestored");
+    pub const oncopy = EventTarget.handlerAccessor(Document, "copy");
+    pub const oncuechange = EventTarget.handlerAccessor(Document, "cuechange");
+    pub const oncut = EventTarget.handlerAccessor(Document, "cut");
+    pub const ondblclick = EventTarget.handlerAccessor(Document, "dblclick");
+    pub const ondrag = EventTarget.handlerAccessor(Document, "drag");
+    pub const ondragend = EventTarget.handlerAccessor(Document, "dragend");
+    pub const ondragenter = EventTarget.handlerAccessor(Document, "dragenter");
+    pub const ondragleave = EventTarget.handlerAccessor(Document, "dragleave");
+    pub const ondragover = EventTarget.handlerAccessor(Document, "dragover");
+    pub const ondragstart = EventTarget.handlerAccessor(Document, "dragstart");
+    pub const ondrop = EventTarget.handlerAccessor(Document, "drop");
+    pub const ondurationchange = EventTarget.handlerAccessor(Document, "durationchange");
+    pub const onemptied = EventTarget.handlerAccessor(Document, "emptied");
+    pub const onended = EventTarget.handlerAccessor(Document, "ended");
+    pub const onerror = EventTarget.handlerAccessor(Document, "error");
+    pub const onfocus = EventTarget.handlerAccessor(Document, "focus");
+    pub const onformdata = EventTarget.handlerAccessor(Document, "formdata");
+    pub const onfullscreenchange = EventTarget.handlerAccessor(Document, "fullscreenchange");
+    pub const onfullscreenerror = EventTarget.handlerAccessor(Document, "fullscreenerror");
+    pub const ongotpointercapture = EventTarget.handlerAccessor(Document, "gotpointercapture");
+    pub const oninput = EventTarget.handlerAccessor(Document, "input");
+    pub const oninvalid = EventTarget.handlerAccessor(Document, "invalid");
+    pub const onkeydown = EventTarget.handlerAccessor(Document, "keydown");
+    pub const onkeypress = EventTarget.handlerAccessor(Document, "keypress");
+    pub const onkeyup = EventTarget.handlerAccessor(Document, "keyup");
+    pub const onload = EventTarget.handlerAccessor(Document, "load");
+    pub const onloadeddata = EventTarget.handlerAccessor(Document, "loadeddata");
+    pub const onloadedmetadata = EventTarget.handlerAccessor(Document, "loadedmetadata");
+    pub const onloadstart = EventTarget.handlerAccessor(Document, "loadstart");
+    pub const onlostpointercapture = EventTarget.handlerAccessor(Document, "lostpointercapture");
+    pub const onmousedown = EventTarget.handlerAccessor(Document, "mousedown");
+    pub const onmousemove = EventTarget.handlerAccessor(Document, "mousemove");
+    pub const onmouseout = EventTarget.handlerAccessor(Document, "mouseout");
+    pub const onmouseover = EventTarget.handlerAccessor(Document, "mouseover");
+    pub const onmouseup = EventTarget.handlerAccessor(Document, "mouseup");
+    pub const onpaste = EventTarget.handlerAccessor(Document, "paste");
+    pub const onpause = EventTarget.handlerAccessor(Document, "pause");
+    pub const onplay = EventTarget.handlerAccessor(Document, "play");
+    pub const onplaying = EventTarget.handlerAccessor(Document, "playing");
+    pub const onpointercancel = EventTarget.handlerAccessor(Document, "pointercancel");
+    pub const onpointerdown = EventTarget.handlerAccessor(Document, "pointerdown");
+    pub const onpointerenter = EventTarget.handlerAccessor(Document, "pointerenter");
+    pub const onpointerleave = EventTarget.handlerAccessor(Document, "pointerleave");
+    pub const onpointermove = EventTarget.handlerAccessor(Document, "pointermove");
+    pub const onpointerout = EventTarget.handlerAccessor(Document, "pointerout");
+    pub const onpointerover = EventTarget.handlerAccessor(Document, "pointerover");
+    pub const onpointerrawupdate = EventTarget.handlerAccessor(Document, "pointerrawupdate");
+    pub const onpointerup = EventTarget.handlerAccessor(Document, "pointerup");
+    pub const onprogress = EventTarget.handlerAccessor(Document, "progress");
+    pub const onratechange = EventTarget.handlerAccessor(Document, "ratechange");
+    pub const onreset = EventTarget.handlerAccessor(Document, "reset");
+    pub const onresize = EventTarget.handlerAccessor(Document, "resize");
+    pub const onscroll = EventTarget.handlerAccessor(Document, "scroll");
+    pub const onscrollend = EventTarget.handlerAccessor(Document, "scrollend");
+    pub const onsecuritypolicyviolation = EventTarget.handlerAccessor(Document, "securitypolicyviolation");
+    pub const onseeked = EventTarget.handlerAccessor(Document, "seeked");
+    pub const onseeking = EventTarget.handlerAccessor(Document, "seeking");
+    pub const onselect = EventTarget.handlerAccessor(Document, "select");
+    pub const onselectionchange = EventTarget.handlerAccessor(Document, "selectionchange");
+    pub const onselectstart = EventTarget.handlerAccessor(Document, "selectstart");
+    pub const onslotchange = EventTarget.handlerAccessor(Document, "slotchange");
+    pub const onstalled = EventTarget.handlerAccessor(Document, "stalled");
+    pub const onsubmit = EventTarget.handlerAccessor(Document, "submit");
+    pub const onsuspend = EventTarget.handlerAccessor(Document, "suspend");
+    pub const ontimeupdate = EventTarget.handlerAccessor(Document, "timeupdate");
+    pub const ontoggle = EventTarget.handlerAccessor(Document, "toggle");
+    pub const ontouchcancel = EventTarget.handlerAccessor(Document, "touchcancel");
+    pub const ontouchend = EventTarget.handlerAccessor(Document, "touchend");
+    pub const ontouchmove = EventTarget.handlerAccessor(Document, "touchmove");
+    pub const ontouchstart = EventTarget.handlerAccessor(Document, "touchstart");
+    pub const ontransitioncancel = EventTarget.handlerAccessor(Document, "transitioncancel");
+    pub const ontransitionend = EventTarget.handlerAccessor(Document, "transitionend");
+    pub const ontransitionrun = EventTarget.handlerAccessor(Document, "transitionrun");
+    pub const ontransitionstart = EventTarget.handlerAccessor(Document, "transitionstart");
+    pub const onvolumechange = EventTarget.handlerAccessor(Document, "volumechange");
+    pub const onwaiting = EventTarget.handlerAccessor(Document, "waiting");
+    pub const onwheel = EventTarget.handlerAccessor(Document, "wheel");
     pub const URL = bridge.accessor(Document.getURL, null, .{});
     pub const location = bridge.accessor(Document.getLocation, Document.setLocation, .{});
     pub const documentURI = bridge.accessor(Document.getURL, null, .{});
@@ -1611,6 +1696,9 @@ pub const JsApi = struct {
     pub const defaultView = bridge.accessor(struct {
         fn defaultView(self: *const Document) ?*@import("Window.zig") {
             const frame = self._frame orelse return null;
+            if (frame.window._closed) {
+                return null;
+            }
             return frame.window;
         }
     }.defaultView, null, .{});
@@ -1627,26 +1715,6 @@ pub const JsApi = struct {
     pub const compatMode = bridge.accessor(Document.getCompatMode, null, .{});
     pub const lastModified = bridge.accessor(Document.getLastModified, null, .{});
     pub const referrer = bridge.accessor(Document.getReferrer, null, .{});
-
-    // Generates a getter/setter pair backed by the frame's attribute-listener
-    // map, like onclick above, for other document event handler properties.
-    fn handlerAccessor(comptime handler: @import("global_event_handlers.zig").Handler) type {
-        return struct {
-            pub fn get(self: *Document, frame: *Frame) ?js.Function.Global {
-                const owner = self._frame orelse frame;
-                return owner._event_target_attr_listeners.get(.{ .target = self.asEventTarget(), .handler = handler });
-            }
-
-            pub fn set(self: *Document, setter: ?Window.FunctionSetter, frame: *Frame) !void {
-                const owner = self._frame orelse frame;
-                if (Window.getFunctionFromSetter(setter)) |cb| {
-                    try owner._event_target_attr_listeners.put(owner.arena, .{ .target = self.asEventTarget(), .handler = handler }, cb);
-                } else {
-                    _ = owner._event_target_attr_listeners.remove(.{ .target = self.asEventTarget(), .handler = handler });
-                }
-            }
-        };
-    }
 };
 
 const testing = @import("../../testing.zig");

@@ -5,6 +5,7 @@
     \\
     \\The commands are:
     \\  agent       starts an interactive AI agent that can browse the web
+    \\  completion  prints a shell completion script (bash, fish, zsh)
     \\  fetch       fetches the specified URL
     \\  help        displays this message
     \\  mcp         starts an MCP (Model Context Protocol) server (stdio or HTTP)
@@ -198,6 +199,11 @@
     \\  --host <HOST>
     \\          Host to bind when --port is set (e.g. 0.0.0.0 for all interfaces).
     \\          Defaults to "127.0.0.1".
+    \\  --http-session-timeout <INT>
+    \\          Seconds before an idle HTTP session (--port) is closed. A later
+    \\          request with its Mcp-Session-Id gets 404, so the client starts
+    \\          a new session. The default session is never closed.
+    \\          Defaults to 0, which disables it (sessions live until closed).
     \\  --port <INT>
     \\          Serve MCP over HTTP on this port instead of stdio. Clients POST
     \\          JSON-RPC to /mcp; route requests to a session with the
@@ -316,8 +322,12 @@
     \\          Write one JSON line per step to PATH: each model call (latency,
     \\          input, cached and output tokens) and each tool call (arguments,
     \\          latency, result size, page URL and HTTP status), then a summary.
-    \\          Arguments keep their $LP_* placeholders; results are not written.
-    \\          Overwrites PATH if it exists.
+    \\          Arguments keep their $LP_* placeholders; results are not written
+    \\          unless --trace-results is set. Overwrites PATH if it exists.
+    \\  --trace-results
+    \\          Also write each tool result's text to the --trace file, as the
+    \\          model received it. Pages can be large and may hold personal
+    \\          data, so this is off by default. Requires --trace.
     \\  --url <URL>
     \\          Open this page before the first turn. With --task it saves the
     \\          model a turn spent navigating; with --save the opening
@@ -370,6 +380,18 @@
     \\          Checks whether a newer release of {0s} is available. When one is
     \\          found, prints the running version, the latest release, and how to
     \\          update.
+    ,
+    .completion =
+    \\usage: {0s} completion <bash | fish | zsh>
+    \\
+    \\Prints a shell completion script for {0s} to stdout.
+    \\
+    \\Examples:
+    \\  {0s} completion fish | source
+    \\  {0s} completion fish > ~/.config/fish/completions/{0s}.fish
+    \\  {0s} completion bash > ~/.local/share/bash-completion/completions/{0s}
+    \\  {0s} completion zsh > ~/.zfunc/_{0s}
+    \\          then add `fpath=(~/.zfunc $fpath)` before `compinit` in ~/.zshrc
     ,
     .help =
     \\usage: {0s} help
@@ -429,7 +451,8 @@
     \\          Defaults to none enabled.
     \\  --load-resources <RESOURCE>
     \\          Sub-resource to actually request. Can be passed multiple times.
-    \\          Defaults to requesting none of them.
+    \\          Defaults to stylesheet for mcp and agent, and to none of them
+    \\          otherwise. Passing it replaces the default.
     \\          Allowed values:
     \\             iframe      When enabled, <iframe> elements are fully loaded.
     \\
@@ -447,6 +470,8 @@
     \\                         disabled, the Worker constructor still returns a
     \\                         Worker, but no script fetch is initiated and the
     \\                         Worker never runs.
+    \\
+    \\             none        Request none of them, overriding the default.
     \\  --http-cache-dir <PATH>
     \\          Directory used as a filesystem cache for network resources. Omitting
     \\          this disables caching.
@@ -460,7 +485,7 @@
     \\          Time in ms to establish an HTTP connection before timing out. 0 means
     \\          never.
     \\          Defaults to 8000.
-    \\  --http-curves
+    \\  --http-curves <CURVES>
     \\          Colon-separated key exchange groups offered in the TLS handshake,
     \\          in preference order, e.g. "X25519:P-256:P-384". Passed to
     \\          libcurl's CURLOPT_SSL_EC_CURVES.

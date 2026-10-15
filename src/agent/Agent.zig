@@ -251,6 +251,12 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
             return error.InvalidFilename;
         }
     }
+    if (opts.trace_results and opts.trace == null) {
+        log.fatal(.app, "conflicting flags", .{
+            .hint = "--trace-results adds result text to the --trace file; pass --trace too",
+        });
+        return error.ConflictingFlags;
+    }
     if (opts.no_llm and opts.provider != null) {
         log.warn(.app, "ignoring --provider", .{ .reason = "--no-llm takes precedence" });
     }
@@ -393,7 +399,7 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
     errdefer if (self.ai_client) |c| c.deinit(allocator);
 
     if (opts.trace) |path| {
-        self.trace = Trace.create(allocator, path) catch |err| {
+        self.trace = Trace.create(allocator, path, opts.trace_results) catch |err| {
             log.fatal(.app, "cannot write trace", .{ .path = path, .err = err });
             return err;
         };
@@ -638,7 +644,7 @@ fn gotoStart(self: *Agent, url: [:0]const u8) bool {
     var object: std.json.ObjectMap = .empty;
     object.put(a, "url", .{ .string = url }) catch return false;
     const args: std.json.Value = .{ .object = object };
-    const result = browser_tools.call(a, self.ts.session, &self.ts.registry, "goto", args, .{}) catch |err| {
+    const result = browser_tools.call(a, self.ts.session, &self.ts.registry, "goto", args, .{ .source = .user }) catch |err| {
         self.terminal.printError("could not open {s}: {s}", .{ url, browser_tools.errorMessage(err) });
         return false;
     };
@@ -1291,10 +1297,11 @@ fn abortSave(self: *Agent, baseline: usize, reason: []const u8) void {
     self.failSave(reason);
 }
 
-/// Save synthesis warrants more reasoning than a normal turn. `.none` stays off
-/// so users can opt out on models that reject `reasoning_effort` (e.g. Mistral).
+/// Save synthesis warrants more reasoning than a normal turn. `.null` and
+/// `.none` are kept as chosen.
 fn bumpedEffort(effort: Config.Effort) Config.Effort {
     return switch (effort) {
+        .null => .null,
         .none => .none,
         .minimal => .low,
         .low => .medium,
@@ -1597,7 +1604,7 @@ fn printSlashHelp(self: *Agent, arena: std.mem.Allocator, target: []const u8) vo
 
 fn runCommand(self: *Agent, arena: std.mem.Allocator, tc: Command.ToolCall) browser_tools.ToolResult {
     // The terminal can't show an image, but the conversation can.
-    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true, .actor = "native-agent" }) catch |err| .{
+    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true, .source = .user, .actor = "native-agent" }) catch |err| .{
         .text = switch (err) {
             error.OutOfMemory => "out of memory",
             error.FrameNotLoaded => "no page loaded — run /goto <url> first",
@@ -1946,8 +1953,11 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
                 .max_tokens = 4096,
                 .tool_choice = .none,
                 // .low caps thinking so reasoning models still emit an answer;
-                // `.none` stays off to opt out on models that reject it.
-                .effort = if (self.effort == .none) .none else .low,
+                // `.null` and `.none` are kept as chosen.
+                .effort = switch (self.effort) {
+                    .null, .none => self.effort,
+                    else => .low,
+                },
                 .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
                 .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
                 .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
@@ -2086,6 +2096,7 @@ fn toolOutcome(self: *Agent, allocator: std.mem.Allocator, tool_name: []const u8
         .inline_image = true,
         .record = self.capturing_for_save,
         .nav_note = true,
+        .source = .llm,
         .actor = "native-agent",
     });
     saved.* = .{ .selector = result.selector, .navigated = result.navigated };

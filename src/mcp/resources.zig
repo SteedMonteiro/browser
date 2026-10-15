@@ -6,7 +6,7 @@ const log = lp.log;
 const protocol = @import("protocol.zig");
 const Server = @import("Server.zig");
 
-const resource_list = [_]protocol.Resource{
+pub const resource_list = [_]protocol.Resource{
     .{ .uri = "mcp://page/diagnostics", .name = "Application diagnostics", .description = "Bounded incident journal; supports subscriptions. Read with the diagnostics tool for independent cursors and filters.", .mimeType = "application/json" },
     .{ .uri = "mcp://page/capabilities", .name = "Effective browser capabilities", .mimeType = "application/json" },
     .{

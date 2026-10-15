@@ -18,12 +18,18 @@
 
 const std = @import("std");
 
+comptime {
+    // Strong __clear_cache overriding compiler_rt's broken aarch64 one
+    _ = @import("clear_cache.zig");
+}
+
 pub const log = @import("log.zig");
 pub const mcp = @import("mcp.zig");
 pub const App = @import("App.zig");
 pub const Arena = @import("Arena.zig");
 pub const Regex = @import("Regex.zig");
 pub const Config = @import("Config.zig");
+pub const completion = @import("completion.zig");
 pub const cookies = @import("cookies.zig");
 pub const datetime = @import("datetime.zig");
 pub const core_dump = @import("core_dump.zig");
@@ -68,6 +74,7 @@ const Selector = @import("browser/webapi/selector/Selector.zig");
 
 pub const Agent = @import("agent/Agent.zig");
 pub const skill = @import("script/skill.zig");
+pub const docs = @import("docs.zig");
 pub const Recorder = @import("script/Recorder.zig");
 pub const Runtime = @import("script/Runtime.zig");
 pub const Schema = @import("script/Schema.zig");

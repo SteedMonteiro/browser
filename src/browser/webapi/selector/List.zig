@@ -23,6 +23,7 @@ const Page = @import("../../Page.zig");
 const Frame = @import("../../Frame.zig");
 
 const Node = @import("../Node.zig");
+const ValidityState = @import("../element/html/ValidityState.zig");
 const Part = @import("Selector.zig").Part;
 const Selector = @import("Selector.zig");
 const TreeWalker = @import("../TreeWalker.zig").Full;
@@ -422,6 +423,7 @@ fn matchesPart(el: *Node.Element, part: Part, scope: *Node, nth: ?*NthCache, fra
         .universal => return true,
         .pseudo_class => |pseudo| return matchesPseudoClass(el, pseudo, scope, nth, frame),
         .attribute => |attr| return matchesAttribute(el, attr),
+        .pseudo_element => return false,
     }
 }
 
@@ -443,28 +445,34 @@ fn matchesAttribute(el: *Node.Element, attr: Selector.Attribute) bool {
         return false;
     };
 
+    const case_insensitive = switch (attr.value_case) {
+        .sensitive => false,
+        .insensitive => true,
+        .html_legacy => el._namespace == .html,
+    };
+
     switch (attr.matcher) {
         .presence => return true,
         .exact => |expected| {
-            return if (attr.case_insensitive)
+            return if (case_insensitive)
                 std.ascii.eqlIgnoreCase(value, expected)
             else
                 std.mem.eql(u8, value, expected);
         },
         .substring => |expected| {
-            return if (attr.case_insensitive)
+            return if (case_insensitive)
                 std.ascii.findIgnoreCase(value, expected) != null
             else
                 std.mem.find(u8, value, expected) != null;
         },
         .starts_with => |expected| {
-            return if (attr.case_insensitive)
+            return if (case_insensitive)
                 std.ascii.startsWithIgnoreCase(value, expected)
             else
                 std.mem.startsWith(u8, value, expected);
         },
         .ends_with => |expected| {
-            return if (attr.case_insensitive)
+            return if (case_insensitive)
                 std.ascii.endsWithIgnoreCase(value, expected)
             else
                 std.mem.endsWith(u8, value, expected);
@@ -473,7 +481,7 @@ fn matchesAttribute(el: *Node.Element, attr: Selector.Attribute) bool {
             // Space-separated word match (like class names)
             var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
             while (it.next()) |word| {
-                const same = if (attr.case_insensitive)
+                const same = if (case_insensitive)
                     std.ascii.eqlIgnoreCase(word, expected)
                 else
                     std.mem.eql(u8, word, expected);
@@ -484,7 +492,7 @@ fn matchesAttribute(el: *Node.Element, attr: Selector.Attribute) bool {
         },
         .prefix_dash => |expected| {
             // Matches value or value- prefix (for language codes like en, en-US)
-            if (attr.case_insensitive) {
+            if (case_insensitive) {
                 if (std.ascii.eqlIgnoreCase(value, expected)) return true;
                 if (value.len > expected.len and value[expected.len] == '-') {
                     return std.ascii.eqlIgnoreCase(value[0..expected.len], expected);
@@ -561,34 +569,16 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, scope: *N
 
         // Form validation
         .valid => {
-            if (el.is(Node.Element.Html.Input)) |input| {
-                return switch (input._input_type) {
-                    .hidden, .submit, .reset, .button => false,
-                    else => !input.getRequired() or input.getValue().len > 0,
-                };
-            }
-            if (el.is(Node.Element.Html.Select)) |select| {
-                return !select.getRequired() or select.getValue(frame).len > 0;
-            }
             if (el.is(Node.Element.Html.Form) != null or el.is(Node.Element.Html.FieldSet) != null) {
                 return !hasInvalidDescendant(node, frame);
             }
-            return false;
+            return ValidityState.isValid(el, frame) orelse false;
         },
         .invalid => {
-            if (el.is(Node.Element.Html.Input)) |input| {
-                return switch (input._input_type) {
-                    .hidden, .submit, .reset, .button => false,
-                    else => input.getRequired() and input.getValue().len == 0,
-                };
-            }
-            if (el.is(Node.Element.Html.Select)) |select| {
-                return select.getRequired() and select.getValue(frame).len == 0;
-            }
             if (el.is(Node.Element.Html.Form) != null or el.is(Node.Element.Html.FieldSet) != null) {
                 return hasInvalidDescendant(node, frame);
             }
-            return false;
+            return ValidityState.isValid(el, frame) == false;
         },
         .required => {
             return el.hasAttributeInterned("required");
@@ -623,7 +613,7 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, scope: *N
         // and :visited matches nothing.
         .link, .any_link => {
             const tag = el.getTag();
-            if (tag != .anchor and tag != .area) return false;
+            if (tag != .a and tag != .area) return false;
             return el.hasAttributeInterned("href");
         },
         .visited => return false,
@@ -763,15 +753,7 @@ fn hasInvalidDescendant(parent: *Node, frame: *Frame) bool {
     var child = parent.firstChild();
     while (child) |c| {
         if (c.is(Node.Element)) |child_el| {
-            if (child_el.is(Node.Element.Html.Input)) |input| {
-                const invalid = switch (input._input_type) {
-                    .hidden, .submit, .reset, .button => false,
-                    else => input.getRequired() and input.getValue().len == 0,
-                };
-                if (invalid) return true;
-            } else if (child_el.is(Node.Element.Html.Select)) |select| {
-                if (select.getRequired() and select.getValue(frame).len == 0) return true;
-            }
+            if (ValidityState.isValid(child_el, frame) == false) return true;
         }
         if (hasInvalidDescendant(c, frame)) return true;
         child = c.nextSibling();

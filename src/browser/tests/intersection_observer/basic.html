@@ -71,4 +71,45 @@
       observer.disconnect();
     });
   }
+
+  {
+    // Observed in a detached subtree, then attached before delivery.
+    const seen = [];
+    const div1 = document.createElement("div");
+    const div2 = document.createElement("div");
+    div2.appendChild(div1);
+    new IntersectionObserver(entries => {
+      for (const entry of entries) seen.push(entry.isIntersecting);
+    }).observe(div1);
+    document.body.appendChild(div2);
+    testing.onload(() => {
+      testing.expectEqual([true], seen);
+    });
+  }
+</script>
+
+<script id=detached_document type=module>
+  // connected to a document that never renders, reported once adopted into
+  // this one (WPT intersection-observer/target-in-detached-document.html)
+  const state = await testing.async();
+  // WPT's waitForNotification: two frames, then a task
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve))));
+
+  const seen = [];
+  const doc = document.implementation.createHTMLDocument('');
+  const div = doc.body.appendChild(doc.createElement('div'));
+  new IntersectionObserver((entries) => {
+    for (const entry of entries) seen.push(entry.isIntersecting);
+  }).observe(div);
+
+  await nextFrame();
+  const before = seen.slice();
+  document.body.appendChild(div);
+  await nextFrame();
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual([], before);
+    testing.expectEqual([true], seen);
+  });
 </script>
