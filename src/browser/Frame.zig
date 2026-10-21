@@ -87,8 +87,6 @@ const String = lp.String;
 const IFrame = Element.Html.IFrame;
 const Allocator = std.mem.Allocator;
 
-pub const BUF_SIZE = 1024;
-
 const Frame = @This();
 
 // This is the "id" of the frame. It can be re-used from frame-to-frame, e.g.
@@ -267,10 +265,6 @@ inherited_base_url: ?[:0]const u8 = null,
 // Document charset (canonical name from encoding_rs, static lifetime)
 charset: []const u8 = "UTF-8",
 
-// Arbitrary buffer. Need to temporarily lowercase a value? Use this. No lifetime
-// guarantee - it's valid until someone else uses it.
-buf: [BUF_SIZE]u8 = undefined,
-
 // access to the JavaScript engine
 js: *JS.Context,
 
@@ -313,6 +307,11 @@ _parent_notified: bool = false,
 // this is meaningless. For an iframe, it's false when loading=lazy. We'll still
 // load the iframe, but we won't delay the parent
 _delays_parent_load: bool = true,
+
+// Set while window.load is being dispatched. A load handler that open()s,
+// write()s and close()s again gets readystatechange and DOMContentLoaded, but
+// not a nested load (as in Chrome).
+_load_event_in_progress: bool = false,
 
 _type: enum { root, frame }, // only used for logs right now
 _req_id: u32 = 0,
@@ -412,6 +411,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         ._document = self.document,
         ._navigator = navigator,
         ._location = undefined,
+        ._history = .{ ._frame = self },
         ._performance = try .init(factory, page_arena),
         ._screen = screen,
         ._visual_viewport = visual_viewport,
@@ -843,7 +843,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
 
         if (is_blob) {
             // strip out blob:
-            self.origin = try URL.getOrigin(self.page_arena, request_url[5.. :0]);
+            self.origin = try URL.getOrigin(self.page_arena, self.url[5.. :0]);
         } else if (self.parent) |parent| {
             self.origin = parent.origin;
             if (is_about_blank or is_srcdoc) {
@@ -942,8 +942,9 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         });
 
         if (self.parent == null) {
-            session.navigation._current_navigation_kind = opts.kind;
-            try session.navigation.commitNavigation(self);
+            const navigation = session.navigationFor(self);
+            navigation._current_navigation_kind = opts.kind;
+            try navigation.commitNavigation(self);
         }
 
         self.documentIsComplete();
@@ -956,6 +957,10 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
     self._parse_state = .pre;
     self._first_contentful_paint = null;
     self._paint_checked_version = null;
+    if (is_root) {
+        // Status counts are per top-level navigation.
+        page.status = .{};
+    }
     self._http_status = null;
     self._bot_challenge = null;
     self._http_headers = .empty;
@@ -1047,7 +1052,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
     // Record telemetry for navigation
     self.recordNavigateTelemetry(std.ascii.startsWithIgnoreCase(self.url, "https://"));
 
-    session.navigation._current_navigation_kind = opts.kind;
+    session.navigationFor(self)._current_navigation_kind = opts.kind;
 
     transfer.submit() catch |err| {
         log.debug(.frame, "navigate request", .{ .url = self.url, .err = err, .type = self._type });
@@ -1187,7 +1192,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
         });
 
         if (target.parent == null) {
-            try session.navigation.updateEntries(target.url, opts.kind, target, true);
+            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
         }
 
         // `:target` matches off the fragment, which just changed.
@@ -1574,29 +1579,16 @@ pub fn pendingLoadCompleted(self: *Frame) void {
 
 // A document.open() has been closed. If it was opened after it loaded, it
 // will re-trigger DOMContentLoaded and load.
-pub fn scriptCreatedParserDone(self: *Frame) !void {
+pub fn scriptCreatedParserDone(self: *Frame) void {
     switch (self._load_state) {
         .parsing, .load => {},
         .waiting => self._load_state = .parsing,
         .complete => {
-            // Queued, as in Chrome: firing from within document.close() lets
-            // a load handler that writes + closes again recurse into itself.
-            return self.js.scheduler.add(self, struct {
-                fn run(ctx: *anyopaque) !?u32 {
-                    const f: *Frame = @ptrCast(@alignCast(ctx));
-                    // re-opened since: its own close() queues the events
-                    if (f.document._script_created_parser != null) {
-                        return null;
-                    }
-                    f._load_state = .parsing;
-                    f._parent_notified = false;
-                    // the parent was already released the first time, we don't
-                    // want documentIsComplete to re-trigger it.
-                    f._delays_parent_load = false;
-                    f.documentIsComplete();
-                    return null;
-                }
-            }.run, 0, .{ .name = "frame.scriptCreatedParserDone" });
+            self._load_state = .parsing;
+            self._parent_notified = false;
+            // the parent was already released the first time, we don't
+            // want documentIsComplete to re-trigger it.
+            self._delays_parent_load = false;
         },
     }
     self.documentIsComplete();
@@ -1646,6 +1638,10 @@ fn _documentIsComplete(self: *Frame) !void {
     try self.dispatchQueuedEvents();
     if (self.loadEventsAborted()) return;
 
+    // A close() from within our own load handler: the outer dispatch
+    // finishes the load steps.
+    if (self._load_event_in_progress) return;
+
     // Dispatch window.load event.
     const window_target = self.window.asEventTarget();
     if (self._event_manager.hasDirectListeners(window_target, "load")) {
@@ -1653,6 +1649,8 @@ fn _documentIsComplete(self: *Frame) !void {
         // This event is weird, it's dispatched directly on the window, but
         // with the document as the target.
         event._target = self.document.asEventTarget();
+        self._load_event_in_progress = true;
+        defer self._load_event_in_progress = false;
         try self._event_manager.dispatchDirect(window_target, event, .{ .inject_target = false, .context = "page load" });
     }
 
@@ -2043,9 +2041,24 @@ fn frameDataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
                     .arena = try self.getArena(.large, "Frame.navigate"),
                 } };
             },
+            .text_xml, .other_xml => {
+                // XML ignores <meta charset>. Priority is BOM, header and XML declaration
+                // declaration (a BOM overrides both when decoding).
+                const label = if (mime.is_default_charset) Mime.xmlDeclarationEncoding(data) else mime.charsetString();
+                if (h5e.EncodingInfo.forLabel(label)) |info| {
+                    self.charset = info.name();
+                }
+                self._parse_state = .{ .html = .{
+                    .buffer = .empty,
+                    .arena = try self.getArena(.large, "Frame.navigate"),
+                    .xml = true,
+                } };
+            },
             .application_json, .text_javascript, .text_css, .text_plain, .text_markdown => {
                 var arr: std.ArrayList(u8) = .empty;
-                try arr.appendSlice(self.page_arena, "<html><head><meta charset=\"utf-8\"></head><body><pre>");
+                // The parser drops a newline right after <pre>; this one
+                // keeps a body that starts with a newline intact.
+                try arr.appendSlice(self.page_arena, "<html><head><meta charset=\"utf-8\"></head><body><pre>\n");
                 self._parse_state = .{ .text = arr };
             },
             .image_jpeg, .image_gif, .image_png, .image_webp => {
@@ -2103,7 +2116,7 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
     }
 
     //We need to handle different navigation types differently.
-    try self._session.navigation.commitNavigation(self);
+    try self._session.navigationFor(self).commitNavigation(self);
 
     if (self._pending_content_type) |content_type| {
         self.document._content_type = content_type;
@@ -2135,7 +2148,17 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
 
                 preload.prescan(self, raw_html);
 
-                if (std.mem.eql(u8, self.charset, "UTF-8")) {
+                if (html.xml) {
+                    const encoding = h5e.EncodingInfo.forLabel(self.charset) orelse h5e.EncodingInfo.utf8();
+                    const xml = try h5e.validUtf8(html.arena.allocator(), encoding, raw_html);
+                    if (Parser.isWellFormedXML(xml)) {
+                        parser.parseXML(xml);
+                    } else {
+                        log.info(.frame, "malformed xml parsed as html", .{ .url = self.url });
+                        // try to pass it through the HTML parser
+                        parser.parse(xml);
+                    }
+                } else if (std.mem.eql(u8, self.charset, "UTF-8")) {
                     parser.parse(raw_html);
                 } else {
                     parser.parseWithEncoding(raw_html, self.charset);
@@ -2360,7 +2383,7 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
         return;
     }
     if (self._session.load_resources.iframe == false) {
-        log.warnDisabledIFrame();
+        self.page.status.noteSkipped(.iframe);
         iframe._executed = true;
         return;
     }
@@ -2550,6 +2573,10 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
     const frame_id = session.nextFrameId();
     try Frame.init(popup, frame_id, page, .{});
     errdefer popup.deinit();
+
+    // A popup is a top-level browsing context: it has its own session history.
+    try session.createNavigation(popup);
+    errdefer session.removeNavigation(frame_id);
 
     popup.window._opener = opts.opener;
 
@@ -2840,6 +2867,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     const session = self._session;
 
     if (session.load_resources.stylesheet == false) {
+        self.page.status.noteSkipped(.stylesheet);
         return self.queueLoad(Factory.protoOf(link));
     }
 
@@ -2898,7 +2926,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     sm.is_evaluating = true;
     defer sm.endEvaluationWindow(was_evaluating);
 
-    var response = transfer.submitSync(.{ .copy_headers = true }) catch |err| {
+    var response = transfer.submitSync(.{}) catch |err| {
         log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
         return self.fireElementEvent(element, comptime .wrap("error"));
     };
@@ -2942,7 +2970,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     // scratch-list pattern in `CSSStyleSheet.replaceSync`. Keeping
     // `_href` consistent with what the sheet actually contains is the
     // minimum.
-    const content_type: ?Mime = if (HttpClient.findHeader(response.headers, "content-type")) |value|
+    const content_type: ?Mime = if (response.content_type) |value|
         Mime.parse(value) catch null
     else
         null;
@@ -3071,7 +3099,7 @@ pub fn appendNew(self: *Frame, parent: *Node, child: *Node, parent_root: ?*Node)
 // called from the parser when the node and all its children have been added
 pub fn nodeComplete(self: *Frame, node: *Node) !void {
     Node.Build.call(node, "complete", .{ node, self }) catch |err| {
-        log.err(.bug, "build.complete", .{ .tag = node.getNodeName(&self.buf), .err = err, .type = self._type, .url = self.url });
+        log.err(.bug, "build.complete", .{ .tag = node.getNodeName(self.local_arena), .err = err, .type = self._type, .url = self.url });
         return err;
     };
     return self.nodeIsReady(true, node);
@@ -3232,10 +3260,17 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
     // The child was connected and now it no longer is. We need to "disconnect"
     // it and all of its descendants. For now "disconnect" just means updating
     // the ID map and invoking disconnectedCallback for custom elements
+    var shadow_roots: std.ArrayList(*ShadowRoot) = .empty;
+
     var tw = TreeWalker.Full.Elements.init(child, .{});
     while (tw.next()) |el| {
         if (el.getId()) |id| {
             self.removeElementIdWithMaps(old_id_maps.?, id);
+        }
+        if (el.hostedShadowRoot(self)) |shadow| {
+            shadow_roots.append(self.call_arena, shadow) catch |err| {
+                log.err(.bug, "shadow.disconnect", .{ .err = err, .type = self._type, .url = self.url });
+            };
         }
 
         Element.Html.Custom.enqueueDisconnectedCallbackOnElement(el, self);
@@ -3280,12 +3315,44 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
             }
         }
     }
+    self.disconnectShadowIFrames(&shadow_roots);
 }
 
 fn removeStyleSheet(owner: ?*Frame, sheet: *CSSStyleSheet) void {
     const frame = owner orelse return;
     const sheets = frame.document._style_sheets orelse return;
     sheets.remove(sheet);
+}
+
+fn disconnectShadowIFrames(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot)) void {
+    var iframes: std.ArrayList(*Node) = .empty;
+    self.collectShadowIFrames(shadow_roots, &iframes) catch |err| {
+        log.err(.bug, "shadow.disconnect", .{ .err = err, .type = self._type, .url = self.url });
+    };
+    for (iframes.items) |node| {
+        const el = node.as(Element);
+        IFrame.Build.disconnected(el, self) catch |err| {
+            log.err(.bug, "build.disconnected", .{ .tag = el.getTag(), .err = err, .type = self._type, .url = self.url });
+        };
+    }
+}
+
+// TreeWalker doesn't enter a shadow trees. So when we connect/disconnect a
+// subtree, this function lets us reach through it. `shadow_roots` is a list
+// to visit (and we might discover new ones while visiting those).
+fn collectShadowIFrames(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot), out: *std.ArrayList(*Node)) !void {
+    var i: usize = 0;
+    while (i < shadow_roots.items.len) : (i += 1) {
+        var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow_roots.items[i].asNode(), .{});
+        while (tw.next()) |el| {
+            if (el.is(IFrame) != null) {
+                try out.append(self.call_arena, el.asNode());
+            }
+            if (el.hostedShadowRoot(self)) |shadow| {
+                try shadow_roots.append(self.call_arena, shadow);
+            }
+        }
+    }
 }
 
 // The TreeWalker isn't shadow DOM aware, so this is correctly scoped to direct
@@ -3435,8 +3502,10 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
     if (child.is(Element.Html.Image)) |img| {
         // noop if it didn't actually change
         try img.sourceChanged(self);
-    } else {
-        try Element.Html.Picture.childInserted(parent, child, self);
+    } else if (child.is(Element.Html.Source)) |source| {
+        try Element.Html.Picture.sourceInserted(parent, source, self);
+    } else if (child.is(Element.Html.Track)) |track| {
+        try track.insertedInto(parent, self);
     }
 
     // Update live ranges for insertion (DOM spec insert step 6).
@@ -3735,17 +3804,25 @@ fn updateRangesForNodeRemoval(self: *Frame, parent: *Node, child: *Node, child_i
 // children, for its descendants in tree order: appending a subtree
 // containing scripts must execute them all, after the whole insertion.
 fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
-    if (node._type != .element or node.firstChild() == null) {
+    if (node._type != .element) {
+        return self.nodeIsReady(false, node);
+    }
+    if (node.firstChild() == null and node.as(Element).hostedShadowRoot(self) == null) {
         return self.nodeIsReady(false, node);
     }
 
     // Scripts can mutate the tree. Safe to do this since nodeIsReady re-checks
     // connectivity.
     var elements: std.ArrayList(*Node) = .empty;
+    var shadow_roots: std.ArrayList(*ShadowRoot) = .empty;
     var tw = TreeWalker.Full.Elements.init(node, .{});
     while (tw.next()) |el| {
         try elements.append(self.call_arena, el.asNode());
+        if (el.hostedShadowRoot(self)) |shadow| {
+            try shadow_roots.append(self.call_arena, shadow);
+        }
     }
+    try self.collectShadowIFrames(&shadow_roots, &elements);
     for (elements.items) |el| {
         try self.nodeIsReady(false, el);
     }
@@ -3842,6 +3919,7 @@ const ParseState = union(enum) {
     err: anyerror,
     html: struct {
         arena: *lp.Arena,
+        xml: bool = false,
         buffer: std.ArrayList(u8),
     },
     text: std.ArrayList(u8),
@@ -4538,6 +4616,7 @@ test "Frame: a failed navigation commits an error document over the superseded o
 }
 
 test "Frame: readystatechange during an aborted load may renavigate or throw" {
+    testing.expectLog(&.{.page_error});
     const page = try testing.pageTest("hi.html", .{});
     defer page.close();
     const frame = page.frame().?;

@@ -109,8 +109,10 @@ docker run -d --name lightpanda -p 127.0.0.1:9222:9222 lightpanda/browser:latest
 ```
 
 You can use `--dump markdown` to convert directly into markdown, or
-`--dump png > page.png` for a native CSS rendering, or
-`--dump pdf > page.pdf` for a lightweight text rendering of the page.
+`--dump png > page.png` for native CSS rendering, or
+`--dump pdf > page.pdf` for a lightweight text rendering. `--dump structured_data`
+prints the page's JSON-LD, OpenGraph, Twitter card, meta and link tags as JSON,
+like the MCP `structuredData` tool.
 `--wait-until`, `--wait-ms`, `--wait-selector` and `--wait-script` are
 available to adjust waiting time before dump.
 
@@ -335,6 +337,13 @@ FFmpeg/FFprobe.
 ```console
 ./lightpanda serve --obey-robots --log-format pretty  --log-level info --host 127.0.0.1 --port 9222
 ```
+
+To listen on a Unix-domain socket (owner-only, mode 0600) instead of TCP:
+
+```console
+./lightpanda serve --unix-socket /run/user/1000/lightpanda.sock
+```
+
 Once the CDP server started, you can run a Puppeteer script by configuring the
 `browserWSEndpoint`.
 

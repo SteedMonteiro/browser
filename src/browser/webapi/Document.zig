@@ -37,6 +37,7 @@ const Location = @import("Location.zig");
 const collections = @import("collections.zig");
 const Selector = @import("selector/Selector.zig");
 const DOMTreeWalker = @import("DOMTreeWalker.zig");
+const TreeWalker = @import("TreeWalker.zig");
 const DOMNodeIterator = @import("DOMNodeIterator.zig");
 const DOMImplementation = @import("DOMImplementation.zig");
 const StyleSheetList = @import("css/StyleSheetList.zig");
@@ -95,8 +96,17 @@ _close_requested: bool = false,
 _adopted_style_sheets: ?js.Object.Global = null,
 _selection: Selection = .{ ._rc = .init(1) },
 _selection_change_pending: bool = false,
+_extent: ?struct {
+    version: usize,
+    viewport_width: u32,
+    viewport_height: u32,
+    extent: Extent,
+} = null,
 // Ordered stack of currently-showing popovers
 _open_popovers: std.ArrayList(*Element) = .empty,
+// Ordered stack of dialogs opened with showModal(), topmost last. Stands in
+// for the top layer and the close watchers those dialogs establish.
+_modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
 // Incremented during custom element reactions when parsing. When > 0,
@@ -365,7 +375,11 @@ pub fn createElement(self: *Document, name: []const u8, options_: ?CreateElement
     try validateElementName(name);
     const ns: Element.Namespace, const normalized_name = blk: {
         if (self._type == .html) {
-            break :blk .{ .html, std.ascii.lowerString(&frame.buf, name) };
+            const lower = if (Element.Attribute.needsLowerCasing(name))
+                try std.ascii.allocLowerString(frame.local_arena, name)
+            else
+                name;
+            break :blk .{ .html, lower };
         }
         // Generic and XML documents create elements with null namespace
         break :blk .{ .null, name };
@@ -437,7 +451,7 @@ pub fn getElementById(self: *Document, id: []const u8, frame: *Frame) ?*Element 
 
     //ID was removed but might have duplicates
     if (self._removed_ids.remove(id)) {
-        var tw = @import("TreeWalker.zig").Full.Elements.init(self.asNode(), .{});
+        var tw = TreeWalker.Full.Elements.init(self.asNode(), .{});
         while (tw.next()) |el| {
             const element_id = el.getId() orelse continue;
             if (std.mem.eql(u8, element_id, id)) {
@@ -492,8 +506,64 @@ pub const Extent = struct { width: f64, height: f64 };
 /// CSS scrollable extent from the same layout used for painting and hit-testing.
 pub fn extent(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
-    const geometry = screenshot.geometryFor(frame) catch return .{ .width = 0, .height = 0 };
-    return .{ .width = @ceil(geometry.extent_width), .height = @ceil(geometry.extent_height) };
+    if (frame._style_manager.paint_enabled) {
+        const geometry = screenshot.geometryFor(frame) catch return .{ .width = 0, .height = 0 };
+        return .{ .width = @ceil(geometry.extent_width), .height = @ceil(geometry.extent_height) };
+    }
+    const version = frame.page.style_version;
+    const viewport = frame.page.getViewport();
+    if (self._extent) |cached| {
+        if (cached.version == version and cached.viewport_width == viewport.width and cached.viewport_height == viewport.height) {
+            return cached.extent;
+        }
+    }
+
+    const style_manager = &frame._style_manager;
+    var size: Extent = .{ .width = 0, .height = 0 };
+
+    // A nested spacer (virtualized lists) must extend the document even when
+    // its auto-height ancestors count as 5px each. Body's own children are
+    // stacked below instead. Only inline heights: virtualizers set theirs
+    // inline, and the cascade per element is too slow on every mutation.
+    // Walks the flat tree, the order Element positions are numbered in.
+    var index: f64 = 0;
+    var tw: TreeWalker.Flat = .init(self.asNode(), .{ .frame = frame });
+    while (tw.next()) |node| : (index += 1) {
+        const el = node.is(Element) orelse continue;
+        const parent = el.asNode().flatTreeParentElement(frame) orelse continue;
+        if (parent.isRootContainer()) {
+            continue;
+        }
+        if (style_manager.inlineSize(el, .height)) |height| {
+            size.height = @max(size.height, index * 5.0 + height);
+        }
+    }
+    size.height = @max(size.height, index * 5.0);
+
+    if (self.is(HTMLDocument)) |html_doc| {
+        if (html_doc.getBody()) |html_body| {
+            const body = html_body.asElement();
+            size.height = @max(size.height, body.contentAxis(frame, .height), style_manager.inlineSize(body, .height) orelse 0);
+            size.width = style_manager.inlineSize(body, .width) orelse 0;
+            var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
+            while (children.next()) |node| {
+                const el = node.is(Element) orelse continue;
+                if (!style_manager.hasDisplayNone(el)) {
+                    size.width = @max(size.width, el.getElementAxis(frame, .width).value);
+                }
+            }
+        }
+    }
+
+    // Whole pixels, like scroll offsets
+    size = .{ .width = @ceil(size.width), .height = @ceil(size.height) };
+    self._extent = .{
+        .version = version,
+        .viewport_width = viewport.width,
+        .viewport_height = viewport.height,
+        .extent = size,
+    };
+    return size;
 }
 
 /// What the viewport scrolls over: the document, at least viewport-sized.
@@ -585,7 +655,7 @@ fn createEvent(_: *const Document, event_type: []const u8, frame: *Frame) !*@imp
     if (event_type.len > 100) {
         return error.NotSupported;
     }
-    const normalized = std.ascii.lowerString(&frame.buf, event_type);
+    const normalized = try std.ascii.allocLowerString(frame.local_arena, event_type);
 
     const event: *Event = blk: {
         if (std.mem.eql(u8, normalized, "event") or std.mem.eql(u8, normalized, "events") or std.mem.eql(u8, normalized, "htmlevents") or std.mem.eql(u8, normalized, "svgevents")) {
@@ -908,20 +978,112 @@ pub fn moveBefore(self: *Document, node: js.Value, child: js.Value, frame: *Fram
     return self.asNode().moveBefore(node, child, frame);
 }
 
-pub fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
-    return self.elementFromPointImpl(x, y, false, frame);
-}
-
-// WebDriver wheel actions can request the vertical band alone.
-pub fn elementFromVerticalPoint(self: *Document, y: f64, frame: *Frame) !?*Element {
-    return self.elementFromPointImpl(0, y, true, frame);
-}
-
-fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, _: *Frame) !?*Element {
+/// The deepest element at the point, shadow trees included
+pub fn hitTest(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
     const owner = self._frame orelse return null;
-    const viewport = owner.getViewport();
-    if (y < 0 or y >= @as(f64, @floatFromInt(viewport.height)) or (!ignore_x and (x < 0 or x >= @as(f64, @floatFromInt(viewport.width))))) return null;
-    return (try screenshot.geometryFor(owner)).hitTest(x, y, ignore_x, owner);
+    if (owner._style_manager.paint_enabled) {
+        return (try screenshot.geometryFor(owner)).hitTest(x, y, false, owner);
+    }
+    return self.hitTestImpl(x, y, false, frame);
+}
+
+// document.elementFromPoint only sees the document's tree: a hit inside a
+// shadow tree reports its outermost host, as in Chrome.
+fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
+    const hit = (try self.hitTest(x, y, frame)) orelse return null;
+    return retargetToDocumentTree(hit);
+}
+
+fn retargetToDocumentTree(element: *Element) *Element {
+    var current = element;
+    while (current.asNode().containingShadowRoot()) |shadow| {
+        current = shadow._host;
+    }
+    return current;
+}
+
+// The faux layout gives most elements no useful horizontal extent, so
+// viewport-relative hit-testing (WebDriver scroll actions) matches on the
+// vertical axis only.
+pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
+    const owner = self._frame orelse return null;
+    if (owner._style_manager.paint_enabled) {
+        return (try screenshot.geometryFor(owner)).hitTest(0, y, true, owner);
+    }
+    return self.hitTestImpl(0, y, true, frame);
+}
+
+fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
+    // DFS in flat-tree order (shadow content inside its host, slotted nodes
+    // inside their slot, as Element.calculateDocumentPosition lays them out);
+    // topmost = last visited element whose rect contains (x, y).
+    //
+    // Faux-layout shortcut: rect.top is calculateDocumentPosition × 5, which is
+    // monotonically increasing in document order. So we maintain a running
+    // preorder counter instead of calling calculateDocumentPosition per node
+    // (which itself is O(N)). Once the counter's y passes the query y, no
+    // later element can contain the point, and we can return.
+    //
+    // Hidden subtrees still count towards the index so positions agree with
+    // getBoundingClientRect; the hidden verdict just rides down the stack.
+    var topmost: ?*Element = null;
+
+    const root = self.asNode();
+    const owner = root.ownerFrame(frame) orelse return null;
+    const style_manager = &owner._style_manager;
+
+    // (x, y) is viewport-relative; the faux layout is in document coordinates.
+    const x = viewport_x + @as(f64, @floatFromInt(owner.window.getScrollX()));
+    const y = viewport_y + @as(f64, @floatFromInt(owner.window.getScrollY()));
+
+    const Entry = struct { node: *Node, hidden: bool };
+    var stack: std.ArrayList(Entry) = .empty;
+    try stack.append(frame.local_arena, .{ .node = root, .hidden = false });
+
+    var preorder_index: f64 = 0;
+
+    while (stack.items.len > 0) {
+        const entry = stack.pop() orelse break;
+        const node = entry.node;
+        var hidden = entry.hidden;
+        const pos = preorder_index * 5.0;
+
+        if (pos > y) {
+            // Monotonic: no later element has top <= y, so none can contain (x, y).
+            return topmost;
+        }
+
+        preorder_index += 1;
+        if (node.is(Element)) |element| {
+            hidden = hidden or style_manager.hasDisplayNone(element);
+            // Unlike display:none, a child can opt back in, so the subtree is
+            // still walked.
+            if (!hidden and style_manager.isHitTestable(element)) {
+                if (y >= pos and y <= pos + element.boxAxis(frame, .height)) {
+                    if (ignore_x) {
+                        topmost = element;
+                    } else {
+                        // only bother calculating the horiziontal position for
+                        // elements contained by the vertical band
+                        const left = element.horizontalPosition(frame);
+                        if (x >= left and x <= left + element.boxAxis(frame, .width)) {
+                            topmost = element;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Push the children, then reverse them so they pop in flat-tree order
+        const first = stack.items.len;
+        var children: TreeWalker.FlatChildren = .init(node, .{ .frame = frame });
+        while (children.next()) |c| {
+            try stack.append(frame.local_arena, .{ .node = c, .hidden = hidden });
+        }
+        std.mem.reverse(Entry, stack.items[first..]);
+    }
+
+    return topmost;
 }
 
 fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {
@@ -940,7 +1102,7 @@ fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *E
 }
 
 fn getDocType(self: *Document) ?*Node {
-    var tw = @import("TreeWalker.zig").Full.init(self.asNode(), .{});
+    var tw = TreeWalker.Full.init(self.asNode(), .{});
     while (tw.next()) |node| {
         if (node._type == .document_type) {
             return node;
@@ -1153,6 +1315,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     self._elements_by_id.clearAndFree(frame.page_arena);
     self.setActiveElement(null, frame);
     self._open_popovers = .empty;
+    self._modal_dialogs = .empty;
     self._style_sheets = null;
     self._implementation = null;
     self._ready_state = .loading;
@@ -1220,7 +1383,7 @@ fn finishScriptCreatedParser(self: *Document, frame: *Frame) !void {
     // iframe written into via document.write), so we can't rely on it.
     frame._script_manager.base.scriptCreatedParseDone();
 
-    try frame.scriptCreatedParserDone();
+    frame.scriptCreatedParserDone();
 }
 
 fn getFirstElementChild(self: *Document) ?*Element {
@@ -1274,9 +1437,22 @@ fn exitFullscreen(_: *Document, frame: *Frame) js.Promise {
     return frame.js.local.?.rejectPromise(.{ .type_error = "Document not in fullscreen" });
 }
 
-pub fn hasFocus(_: *Document) bool {
-    log.debug(.not_implemented, "Document.hasFocus", .{});
-    return true;
+pub fn hasFocus(self: *Document) bool {
+    var top = self._frame orelse return false;
+    while (top.parent) |parent| {
+        top = parent;
+    }
+
+    var candidate = top;
+    while (true) {
+        if (candidate.document == self) {
+            return true;
+        }
+        const active = candidate.document._active_element orelse return false;
+        const iframe = active.is(Element.Html.IFrame) orelse return false;
+        const window = iframe._window orelse return false;
+        candidate = window._frame;
+    }
 }
 
 fn setAdoptedStyleSheets(self: *Document, sheets: js.Object) !void {
@@ -1526,7 +1702,6 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "Document";
-        pub const prototype_chain = bridge.prototypeChain();
         pub var class_id: bridge.ClassId = undefined;
     };
 
@@ -1645,6 +1820,8 @@ pub const JsApi = struct {
     pub const onvolumechange = EventTarget.handlerAccessor(Document, "volumechange");
     pub const onwaiting = EventTarget.handlerAccessor(Document, "waiting");
     pub const onwheel = EventTarget.handlerAccessor(Document, "wheel");
+    pub const onreadystatechange = EventTarget.handlerAccessor(Document, "readystatechange");
+    pub const onvisibilitychange = EventTarget.handlerAccessor(Document, "visibilitychange");
     pub const URL = bridge.accessor(Document.getURL, null, .{});
     pub const location = bridge.accessor(Document.getLocation, Document.setLocation, .{});
     pub const documentURI = bridge.accessor(Document.getURL, null, .{});

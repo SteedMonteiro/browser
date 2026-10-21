@@ -34,6 +34,7 @@ const FileReader = @import("FileReader.zig");
 const AbortSignal = @import("AbortSignal.zig");
 const MessagePort = @import("MessagePort.zig");
 const Performance = @import("Performance.zig");
+const Permissions = @import("Permissions.zig");
 const Notification = @import("Notification.zig");
 const SharedWorker = @import("SharedWorker.zig");
 const ServiceWorker = @import("ServiceWorker.zig");
@@ -53,9 +54,19 @@ const IDBTransaction = @import("storage/idb/IDBTransaction.zig");
 const FontFaceSet = @import("css/FontFaceSet.zig");
 const MediaQueryList = @import("css/MediaQueryList.zig");
 
+const TextTrack = @import("media/TextTrack.zig");
 const TextTrackCue = @import("media/TextTrackCue.zig");
+const TextTrackList = @import("media/TextTrackList.zig");
 
 const Animation = @import("animation/Animation.zig");
+
+const AudioNode = @import("webaudio/AudioNode.zig");
+const BaseAudioContext = @import("webaudio/BaseAudioContext.zig");
+
+const AudioDecoder = @import("webcodecs/AudioDecoder.zig");
+const AudioEncoder = @import("webcodecs/AudioEncoder.zig");
+const VideoDecoder = @import("webcodecs/VideoDecoder.zig");
+const VideoEncoder = @import("webcodecs/VideoEncoder.zig");
 
 const Navigation = @import("navigation/Navigation.zig");
 const NavigationHistoryEntry = @import("navigation/NavigationHistoryEntry.zig");
@@ -72,6 +83,10 @@ _type: Type,
 pub const Type = enum(u8) {
     abort_signal,
     animation,
+    audio_decoder,
+    audio_encoder,
+    audio_node,
+    base_audio_context,
     broadcast_channel,
     cookie_store,
     event_source,
@@ -88,13 +103,18 @@ pub const Type = enum(u8) {
     node,
     notification,
     performance,
+    permission_status,
     screen,
     screen_orientation,
     service_worker,
     service_worker_container,
     service_worker_registration,
     shared_worker,
+    text_track,
     text_track_cue,
+    text_track_list,
+    video_decoder,
+    video_encoder,
     visual_viewport,
     websocket,
     window,
@@ -102,7 +122,6 @@ pub const Type = enum(u8) {
     worker_global_scope,
     xhr,
     audio_context,
-    audio_node,
     media_devices,
     media_recorder,
     media_stream,
@@ -115,6 +134,10 @@ pub fn Subtype(comptime tag: Type) type {
     return switch (tag) {
         .abort_signal => AbortSignal,
         .animation => Animation,
+        .audio_decoder => AudioDecoder,
+        .audio_encoder => AudioEncoder,
+        .audio_node => AudioNode,
+        .base_audio_context => BaseAudioContext,
         .broadcast_channel => BroadcastChannel,
         .cookie_store => CookieStore,
         .event_source => EventSource,
@@ -131,13 +154,18 @@ pub fn Subtype(comptime tag: Type) type {
         .node => Node,
         .notification => Notification,
         .performance => Performance,
+        .permission_status => Permissions.PermissionStatus,
         .screen => Screen,
         .screen_orientation => Screen.Orientation,
         .service_worker => ServiceWorker,
         .service_worker_container => ServiceWorkerContainer,
         .service_worker_registration => ServiceWorkerRegistration,
         .shared_worker => SharedWorker,
+        .text_track => TextTrack,
         .text_track_cue => TextTrackCue,
+        .text_track_list => TextTrackList,
+        .video_decoder => VideoDecoder,
+        .video_encoder => VideoEncoder,
         .visual_viewport => VisualViewport,
         .websocket => WebSocket,
         .window => Window,
@@ -378,10 +406,18 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .xhr => writer.writeAll("<XMLHttpRequestEventTarget>"),
         .abort_signal => writer.writeAll("<AbortSignal>"),
         .animation => writer.writeAll("<Animation>"),
+        .audio_decoder => writer.writeAll("<AudioDecoder>"),
+        .audio_encoder => writer.writeAll("<AudioEncoder>"),
+        .audio_node => self.subtype(AudioNode).format(writer),
+        .base_audio_context => writer.writeAll("<BaseAudioContext>"),
+        .video_decoder => writer.writeAll("<VideoDecoder>"),
+        .video_encoder => writer.writeAll("<VideoEncoder>"),
         .media_query_list => writer.writeAll("<MediaQueryList>"),
         .message_port => writer.writeAll("<MessagePort>"),
         .broadcast_channel => writer.writeAll("<BroadcastChannel>"),
+        .text_track => writer.writeAll("<TextTrack>"),
         .text_track_cue => writer.writeAll("<TextTrackCue>"),
+        .text_track_list => writer.writeAll("<TextTrackList>"),
         .navigation => writer.writeAll("<Navigation>"),
         .screen => writer.writeAll("<Screen>"),
         .screen_orientation => writer.writeAll("<ScreenOrientation>"),
@@ -395,6 +431,7 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .idb_database => writer.writeAll("<IDBDatabase>"),
         .idb_transaction => writer.writeAll("<IDBTransaction>"),
         .notification => writer.writeAll("<Notification>"),
+        .permission_status => writer.writeAll("<PermissionStatus>"),
         .navigation_history_entry => writer.writeAll("<NavigationHistoryEntry>"),
     };
 }
@@ -404,7 +441,10 @@ pub fn toString(self: *EventTarget) []const u8 {
         .abort_signal => return "[object AbortSignal]",
         .animation => return "[object Animation]",
         .audio_context => return "[object AudioContext]",
-        .audio_node => return "[object AudioNode]",
+        .audio_decoder => return "[object AudioDecoder]",
+        .audio_encoder => return "[object AudioEncoder]",
+        .audio_node => return self.subtype(AudioNode).toString(),
+        .base_audio_context => return "[object BaseAudioContext]",
         .broadcast_channel => return "[object BroadcastChannel]",
         .cookie_store => return "[object CookieStore]",
         .event_source => return "[object EventSource]",
@@ -425,13 +465,18 @@ pub fn toString(self: *EventTarget) []const u8 {
         .node => return "[object Node]",
         .notification => return "[object Notification]",
         .performance => return "[object Performance]",
+        .permission_status => return "[object PermissionStatus]",
         .screen => return "[object Screen]",
         .screen_orientation => return "[object ScreenOrientation]",
         .service_worker => return "[object ServiceWorker]",
         .service_worker_container => return "[object ServiceWorkerContainer]",
         .service_worker_registration => return "[object ServiceWorkerRegistration]",
         .shared_worker => return "[object SharedWorker]",
+        .text_track => return "[object TextTrack]",
         .text_track_cue => return "[object TextTrackCue]",
+        .text_track_list => return "[object TextTrackList]",
+        .video_decoder => return "[object VideoDecoder]",
+        .video_encoder => return "[object VideoEncoder]",
         .visual_viewport => return "[object VisualViewport]",
         .websocket => return "[object WebSocket]",
         .window => return "[object Window]",
@@ -447,7 +492,6 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "EventTarget";
 
-        pub const prototype_chain = bridge.prototypeChain();
         pub var class_id: bridge.ClassId = undefined;
     };
 

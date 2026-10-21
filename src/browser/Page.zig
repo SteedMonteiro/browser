@@ -26,6 +26,7 @@ const Session = @import("Session.zig");
 const Factory = @import("Factory.zig");
 const Viewport = @import("Viewport.zig");
 const EventManagerBase = @import("EventManagerBase.zig");
+const PageStatus = @import("PageStatus.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const Node = @import("webapi/Node.zig");
@@ -80,9 +81,8 @@ style_version: usize = 0,
 // when it was called
 broadcast_sequence: u64 = 0,
 
-// Uncaught JS errors attributed to this Page (all of its frames and workers):
-// Not exhaustive: some swallowed-callback paths aren't routed here.
-js_error_count: usize = 0,
+// Health signals for this Page
+status: PageStatus = .{},
 
 // Entered (logScope) around any work done on this Page's behalf.
 log_context: log.PageContext,
@@ -303,20 +303,33 @@ pub fn deinit(self: *Page) void {
     log.log(.frame, self.log_context.max_level, "navigation done", .{ .url = self.frame.url });
 
     for (self.popups.items) |popup| {
+        self.session.removeNavigation(popup._frame_id);
         popup.deinit();
     }
     self.popups = .empty;
 
     for (self.closed_frames.items) |frame| {
+        if (frame.parent == null) {
+            // A closed popup: its window stayed reachable until now, and so
+            // did its session history.
+            self.session.removeNavigation(frame._frame_id);
+        }
         frame.deinit();
     }
     self.closed_frames = .empty;
 
+    const frame_id = self.frame._frame_id;
     self.frame.deinit();
 
     var image_data = self.image_data.valueIterator();
     while (image_data.next()) |data| self.session.browser.allocator.free(data.*);
     self.image_data.deinit(self.arena);
+    // The JS of a closed page can run until now, so its session history must
+    // stay until now too. A root navigation's replacement page reuses the
+    // frame id and keeps the history.
+    if (self.session.livePage(frame_id) == null) {
+        self.session.removeNavigation(frame_id);
+    }
 
     {
         var svg_point_lists = self._svg_point_lists.valueIterator();
@@ -395,7 +408,7 @@ pub fn deinit(self: *Page) void {
 }
 
 pub fn recordJsError(self: *Page, err: anyerror) void {
-    self.js_error_count += 1;
+    self.status.js_errors += 1;
     lp.metrics.js_errors.incr(if (err == error.JsException) .js_exception else .other);
 }
 
@@ -578,12 +591,12 @@ fn appendFrameExecutions(frame: *Frame, origin: []const u8, arena: Allocator, li
 
 const testing = @import("../testing.zig");
 
-test "Page: js_error_count" {
-
+test "Page: status counts uncaught JS errors" {
     // One uncaught top-level script exception, one uncaught timer-callback
     // exception.
+    testing.expectLog(&.{ .page_error, .page_error });
     const page = try testing.pageTest("page_js_error.html", .{});
     defer page.close();
 
-    try testing.expectEqual(2, page.frame().?.page.js_error_count);
+    try testing.expectEqual(2, page.frame().?.page.status.js_errors);
 }
