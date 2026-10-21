@@ -544,51 +544,98 @@
 
 <script id=selectionChangeEvent>
   {
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    let eventCount = 0;
-    let lastEvent = null;
+    const pending = testing.async();
+    const loaded = new Promise((resolve) => window.addEventListener('load', resolve, {once: true}));
+    (async () => {
+      const state = await pending;
+      await loaded;
+      const sel = window.getSelection();
+      const p1 = document.getElementById("p1");
+      const textNode = p1.firstChild;
+      const originalText = textNode.textContent;
+      const nested = document.getElementById("nested");
+      let eventCount = 0;
+      let lastEvent = null;
+      let syncCount = null;
+      let microtaskCount = null;
+      let error = null;
+      let drain = null;
+      let listener = null;
+      try {
+        // All neighboring scripts are finished. Drain their pending document
+        // notification before installing the listener for these 14 mutations.
+        await new Promise((resolve) => {
+          drain = resolve;
+          document.addEventListener('selectionchange', drain, {once: true});
+          sel.removeAllRanges();
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const delivered = new Promise((resolve) => {
+          listener = (e) => {
+            eventCount++;
+            lastEvent = {
+              type: e.type,
+              target: e.target,
+              currentTarget: e.currentTarget,
+              bubbles: e.bubbles,
+              cancelable: e.cancelable,
+              composed: e.composed,
+              isTrusted: e.isTrusted,
+            };
+            resolve();
+          };
+          document.addEventListener('selectionchange', listener);
+        });
 
-    const listener = (e) => {
-      eventCount++;
-      lastEvent = e;
-    };
-    document.addEventListener('selectionchange', listener);
+        sel.collapse(textNode, 5);
+        sel.extend(textNode, 10);
+        sel.collapseToStart();
+        sel.collapseToEnd();
+        sel.removeAllRanges();
+        const range = document.createRange();
+        range.setStart(textNode, 4);
+        range.setEnd(textNode, 15);
+        sel.addRange(range);
+        sel.removeRange(range);
+        const newRange = document.createRange();
+        newRange.selectNodeContents(p1);
+        sel.addRange(newRange);
+        sel.removeAllRanges();
+        sel.selectAllChildren(nested);
+        sel.setBaseAndExtent(textNode, 4, textNode, 15);
+        sel.collapse(textNode, 5);
+        sel.extend(textNode, 10);
+        sel.deleteFromDocument();
 
-    const p1 = document.getElementById("p1");
-    const textNode = p1.firstChild;
-    const nested = document.getElementById("nested");
+        syncCount = eventCount;
+        await Promise.resolve();
+        microtaskCount = eventCount;
+        await delivered;
+        // Keep listening through a following task to detect duplicate delivery.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } catch (e) {
+        error = String(e);
+      } finally {
+        document.removeEventListener('selectionchange', drain);
+        document.removeEventListener('selectionchange', listener);
+        textNode.textContent = originalText;
+      }
 
-    sel.collapse(textNode, 5);
-    sel.extend(textNode, 10);
-    sel.collapseToStart();
-    sel.collapseToEnd();
-    sel.removeAllRanges();
-    const range = document.createRange();
-    range.setStart(textNode, 4);
-    range.setEnd(textNode, 15);
-    sel.addRange(range);
-    sel.removeRange(range);
-    const newRange = document.createRange();
-    newRange.selectNodeContents(p1);
-    sel.addRange(newRange);
-    sel.removeAllRanges();
-    sel.selectAllChildren(nested);
-    sel.setBaseAndExtent(textNode, 4, textNode, 15);
-    sel.collapse(textNode, 5);
-    sel.extend(textNode, 10);
-    sel.deleteFromDocument();
-
-    document.removeEventListener('selectionchange', listener);
-    textNode.textContent = "The quick brown fox";
-
-    testing.onload(() => {
-      testing.expectEqual(14, eventCount);
-      testing.expectEqual('selectionchange', lastEvent.type);
-      testing.expectEqual(document, lastEvent.target);
-      testing.expectEqual(false, lastEvent.bubbles);
-      testing.expectEqual(false, lastEvent.cancelable);
-    });
+      state.resolve();
+      await state.done(() => {
+        testing.expectEqual(null, error);
+        testing.expectEqual(0, syncCount);
+        testing.expectEqual(0, microtaskCount);
+        testing.expectEqual(1, eventCount);
+        testing.expectEqual('selectionchange', lastEvent.type);
+        testing.expectEqual(document, lastEvent.target);
+        testing.expectEqual(document, lastEvent.currentTarget);
+        testing.expectEqual(false, lastEvent.bubbles);
+        testing.expectEqual(false, lastEvent.cancelable);
+        testing.expectEqual(false, lastEvent.composed);
+        testing.expectEqual(true, lastEvent.isTrusted);
+      });
+    })();
   }
 </script>
 

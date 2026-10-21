@@ -302,6 +302,8 @@ fn failedScript(self: *ScriptManagerBase, url: [:0]const u8, extra: Script.Extra
 }
 
 pub fn waitForImport(self: *ScriptManagerBase, url: [:0]const u8) !ModuleSource {
+    const trace = log.CaptureSpan.start("wait-import", self.owner.frameId(), self.owner.getJs().id);
+    defer log.CaptureSpan.end(trace);
     const was_evaluating = self.is_evaluating;
     self.is_evaluating = true;
     defer self.endEvaluationWindow(was_evaluating);
@@ -906,6 +908,10 @@ pub const Script = struct {
     pub fn eval(self: *Script) void {
         const fe = self.extra.frame;
         const frame = fe.frame;
+        const trace = log.CaptureSpan.start("script-eval", frame._frame_id, frame.js.id);
+        defer log.CaptureSpan.end(trace);
+
+        if (frame._session.script_execution_disabled) return;
 
         if (frame.isGoingAway()) {
             // don't evaluate scripts for a dying frame.

@@ -338,7 +338,7 @@ fn cloneRange(self: *const Range, frame: *Frame) !*Range {
     return clone;
 }
 
-fn insertNode(self: *Range, node: *Node, frame: *Frame) !void {
+pub fn insertNode(self: *Range, node: *Node, frame: *Frame) !void {
     // Insert node at the start of the range
     const container = self._proto._start_container;
     const offset = self._proto._start_offset;

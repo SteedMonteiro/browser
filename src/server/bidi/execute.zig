@@ -331,6 +331,7 @@ pub const Pending = struct {
 };
 
 const CloneError = error{
+    ScriptExecutionDisabled,
     CyclicReference,
     TooDeep,
     OutOfMemory,

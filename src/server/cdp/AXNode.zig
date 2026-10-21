@@ -1311,6 +1311,7 @@ const Hidden = enum { visible, invisible, pruned };
 
 /// Text takes its flat-tree parent's state.
 fn hiddenState(node: *DOMNode, frame: *Frame) Hidden {
+    if (DOMNode.Element.Html.Details.isHiddenChild(node)) return .pruned;
     const elt = node.is(DOMNode.Element) orelse node.flatTreeParentElement(frame) orelse return .visible;
     if (hidesSubtree(elt.asNode())) {
         return .pruned;
@@ -1326,6 +1327,7 @@ fn hiddenState(node: *DOMNode, frame: *Frame) Hidden {
 /// Not [hidden]: an author display rule can override it, so the StyleManager
 /// owns it.
 fn hidesSubtree(node: *DOMNode) bool {
+    if (DOMNode.Element.Html.Details.isHiddenChild(node)) return true;
     const elt = node.is(DOMNode.Element) orelse return false;
     const aria_hidden = elt.getAttributeInterned("aria-hidden") orelse "";
     return std.ascii.eqlIgnoreCase(aria_hidden, "true") or elt.hasAttributeSafe(comptime .wrap("inert"));

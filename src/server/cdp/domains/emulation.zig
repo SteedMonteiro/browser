@@ -23,6 +23,7 @@ const CDP = @import("../CDP.zig");
 const Config = @import("../../../Config.zig");
 const Mime = @import("../../../browser/Mime.zig");
 const MediaQuery = @import("../../../browser/css/MediaQuery.zig");
+const Viewport = @import("../../../browser/Viewport.zig");
 const js = @import("../../../browser/js/js.zig");
 
 const log = lp.log;
@@ -40,6 +41,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         setLocaleOverride,
         setTimezoneOverride,
         setScriptExecutionDisabled,
+        setCPUThrottlingRate,
         setDefaultBackgroundColorOverride,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
@@ -55,6 +57,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .setLocaleOverride => return setLocaleOverride(cmd),
         .setTimezoneOverride => return setTimezoneOverride(cmd),
         .setScriptExecutionDisabled => return setScriptExecutionDisabled(cmd),
+        .setCPUThrottlingRate => return setCPUThrottlingRate(cmd),
         // Nothing is painted with a background.
         .setDefaultBackgroundColorOverride => return cmd.sendResult(null, .{}),
     }
@@ -75,6 +78,8 @@ fn setEmulatedMedia(cmd: *CDP.Command) !void {
         for (features) |feature| {
             if (std.mem.eql(u8, feature.name, "prefers-reduced-motion")) {
                 preferences.reduced_motion = std.ascii.eqlIgnoreCase(feature.value, "reduce");
+            } else if (std.mem.eql(u8, feature.name, "prefers-color-scheme")) {
+                preferences.color_scheme = if (std.ascii.eqlIgnoreCase(feature.value, "dark")) .dark else .light;
             } else {
                 log.debug(.not_implemented, "Emulation.setEmulatedMedia", .{ .feature = feature.name, .value = feature.value });
             }
@@ -131,14 +136,14 @@ fn setDeviceMetricsOverride(cmd: *CDP.Command) !void {
     const browser = &cmd.cdp.browser;
 
     // CDP convention: a 0 width/height means "don't override that dimension",
-    // so keep the current value for any dimension passed as 0.
+    // so use the native headless dimension for any axis passed as 0.
     const current = browser.getViewport();
     // Same convention for deviceScaleFactor: 0 means "don't override".
-    const dsf: f32 = if (params.deviceScaleFactor) |v| @floatCast(v) else 0;
+    const dsf: f32 = if (params.deviceScaleFactor) |v| @floatCast(v) else current.scale;
     browser.setViewportOverride(.{
-        .width = if (params.width > 0) params.width else current.width,
-        .height = if (params.height > 0) params.height else current.height,
-        .scale = if (dsf > 0) dsf else current.scale,
+        .width = if (params.width > 0) params.width else Viewport.default.width,
+        .height = if (params.height > 0) params.height else Viewport.default.height,
+        .scale = if (dsf > 0) dsf else Viewport.default.scale,
         .screen_width = if (params.screenWidth orelse 0 > 0) params.screenWidth else current.screen_width,
         .screen_height = if (params.screenHeight orelse 0 > 0) params.screenHeight else current.screen_height,
     });
@@ -250,23 +255,33 @@ fn setTimezoneOverride(cmd: *CDP.Command) !void {
     return cmd.sendResult(null, .{});
 }
 
+fn setCPUThrottlingRate(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct { rate: f64 })) orelse return error.InvalidParams;
+    const raw = (try cmd.params(std.json.Value)) orelse return error.InvalidParams;
+    const rate = raw.object.get("rate") orelse return error.InvalidParams;
+    if (rate != .integer and rate != .float) return cmd.sendError(-32602, "rate must be a JSON number", .{});
+    if (params.rate != 1) return cmd.sendError(-32602, "CPU throttling is unsupported; only rate 1 is available", .{});
+    return cmd.sendResult(null, .{});
+}
+
 fn setScriptExecutionDisabled(cmd: *CDP.Command) !void {
     const params = (try cmd.params(struct {
         value: bool,
     })) orelse return error.InvalidParams;
-    if (params.value) {
-        return cmd.sendError(-32000, "Disabling script execution is not supported", .{});
-    }
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    // Finish the enabled turn before blocking future native page reactions.
+    if (params.value and !bc.session.script_execution_disabled) bc.session.browser.env.runMicrotasks();
+    bc.session.script_execution_disabled = params.value;
     return cmd.sendResult(null, .{});
 }
 
 const testing = @import("../testing.zig");
 
-test "cdp.Emulation: locale, timezone and script execution stubs" {
+test "cdp.Emulation: locale and timezone setup preserve script execution state" {
     testing.silenceLog(&.{.not_implemented});
     var ctx = try testing.context();
     defer ctx.deinit();
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-EMU" });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-EMU" });
 
     try ctx.processMessage(.{ .id = 1, .method = "Emulation.setLocaleOverride", .params = .{ .locale = "fr-FR" } });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -278,10 +293,18 @@ test "cdp.Emulation: locale, timezone and script execution stubs" {
     try ctx.expectSentResult(null, .{ .id = 3 });
 
     try ctx.processMessage(.{ .id = 4, .method = "Emulation.setScriptExecutionDisabled", .params = .{ .value = true } });
-    try ctx.expectSentError(-32000, "Disabling script execution is not supported", .{ .id = 4 });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try std.testing.expect(bc.session.script_execution_disabled);
+    // Re-enabling must clear actual state on this same context.
+    try ctx.processMessage(.{ .id = 6, .method = "Emulation.setScriptExecutionDisabled", .params = .{ .value = false } });
+    try ctx.expectSentResult(null, .{ .id = 6 });
+    try std.testing.expect(!bc.session.script_execution_disabled);
 
     try ctx.processMessage(.{ .id = 5, .method = "Emulation.setDefaultBackgroundColorOverride", .params = .{ .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
     try ctx.expectSentResult(null, .{ .id = 5 });
+    try ctx.processMessage(.{ .id = 7, .method = "Emulation.setScriptExecutionDisabled", .params = struct {}{} });
+    try ctx.expectSentError(-31998, "MissingField", .{ .id = 7 });
+    try std.testing.expect(!bc.session.script_execution_disabled);
 }
 
 test "cdp.Emulation: viewport override fires matchMedia change events" {

@@ -20,6 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const CDP = @import("../CDP.zig");
+const dom = @import("dom.zig");
 
 const Robots = @import("../../../network/Robots.zig");
 const DOMNode = @import("../../../browser/webapi/Node.zig");
@@ -43,9 +44,11 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         detectForms,
         clickNode,
         fillNode,
+        selectOption,
         scrollNode,
         waitForSelector,
         handleJavaScriptDialog,
+        fastForwardTimers,
         configureCDP,
         configureLoading,
         version,
@@ -62,9 +65,11 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .detectForms => return detectForms(cmd),
         .clickNode => return clickNode(cmd),
         .fillNode => return fillNode(cmd),
+        .selectOption => return selectOption(cmd),
         .scrollNode => return scrollNode(cmd),
         .waitForSelector => return waitForSelector(cmd),
         .handleJavaScriptDialog => return handleJavaScriptDialog(cmd),
+        .fastForwardTimers => return fastForwardTimers(cmd),
         .configureCDP => return configureCDP(cmd),
         .configureLoading => return configureLoading(cmd),
         .version => return version(cmd),
@@ -75,6 +80,20 @@ fn version(cmd: *CDP.Command) !void {
     return cmd.sendResult(.{
         .version = lp.build_config.version,
     }, .{});
+}
+
+fn fastForwardTimers(cmd: *CDP.Command) !void {
+    const raw = (try cmd.params(std.json.Value)) orelse return error.InvalidParams;
+    if (raw != .object) return error.InvalidParams;
+    const milliseconds = raw.object.get("milliseconds") orelse return error.InvalidParams;
+    if (milliseconds != .integer) return cmd.sendError(-32602, "milliseconds must be a JSON integer", .{});
+    const params = (try cmd.params(struct { frameId: []const u8, milliseconds: u32 })) orelse return error.InvalidParams;
+    if (params.milliseconds > 24 * 60 * 60 * 1000) return error.InvalidParams;
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const frame_id = try @import("../id.zig").parseFrameId(params.frameId);
+    const frame = bc.session.findFrameByFrameId(frame_id) orelse return error.FrameNotFound;
+    try frame.js.scheduler.fastForwardTimers(params.milliseconds);
+    return cmd.sendResult(null, .{});
 }
 
 fn configureCDP(cmd: *CDP.Command) !void {
@@ -371,6 +390,26 @@ fn fillNode(cmd: anytype) !void {
     };
 
     return cmd.sendResult(.{}, .{});
+}
+
+fn selectOption(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        nodeId: ?NodeRegistry.Id = null,
+        backendNodeId: ?NodeRegistry.Id = null,
+        objectId: ?[]const u8 = null,
+        value: []const u8,
+    })) orelse return error.InvalidParams;
+    const target_count = @as(u8, @intFromBool(params.nodeId != null)) +
+        @as(u8, @intFromBool(params.backendNodeId != null)) +
+        @as(u8, @intFromBool(params.objectId != null));
+    if (target_count != 1) return error.InvalidParams;
+
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const node = try dom.getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const select = node.dom.is(DOMNode.Element.Html.Select) orelse return error.NativeSelectNotInteractable;
+    try select.pickValue(params.value, frame);
+    return cmd.sendResult(null, .{});
 }
 
 fn scrollNode(cmd: anytype) !void {

@@ -50,6 +50,10 @@ const ArenaPool = App.ArenaPool;
 
 const Session = @This();
 
+// Target policy survives document replacement, but not the owning session.
+script_execution_disabled: bool = false,
+track_contentful_paint: bool = false,
+
 browser: *Browser,
 arena: *lp.Arena,
 navigation: *Navigation,
@@ -81,6 +85,7 @@ shared_workers: std.StringHashMapUnmanaged(*SharedWorkerGlobalScope) = .empty,
 service_workers: std.StringHashMapUnmanaged(*ServiceWorkerGlobalScope) = .empty,
 
 _page_destruction_queue: std.ArrayList(*Page) = .empty,
+_commit_depth: usize = 0,
 
 // Round-robin cursor for fair page iteration (processQueuedNavigation)
 _nav_cursor: usize = 0,
@@ -196,6 +201,7 @@ pub fn deinit(self: *Session) void {
     }
 
     self.closeAllPages();
+    self.browser.http_client.abortDetachedKeepalives(self.notification);
 
     // CorsGate/RobotsGate fetches are ownerless, so page/frame teardown above
     // never reaches them.
@@ -464,6 +470,7 @@ pub fn reportJsError(self: *Session, value: lp.js.Value, kind: Diagnostics.Kind,
 }
 
 pub fn processDestroyQueues(self: *Session) void {
+    if (self._commit_depth != 0) return;
     {
         const queue = self._page_destruction_queue.items;
         if (queue.len > 0) {
@@ -588,6 +595,7 @@ pub fn createPage(self: *Session) !PageHandle {
     const frame = try self.installNewActivePage(frame_id);
 
     frame.document._ready_state = .complete;
+    frame._parse_state = .complete;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html --
     // Creating a new browsing context always produces an initial about:blank
@@ -998,6 +1006,7 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
     // in the very unlikely case that the iframe was switch from non-lazy to lazy.
     frame._delays_parent_load = was_delaying or starts_delaying;
     iframe._window = frame.window;
+    _ = frame.getViewport();
 
     frame.navigate(qn.url, qn.opts) catch |err| {
         log.debug(.browser, "queued frame navigation error", .{ .err = err });
@@ -1173,10 +1182,31 @@ pub fn initiateRootNavigation(self: *Session, frame_id: u32, url: [:0]const u8, 
 //      step 2 so the in-commit signal (replaces != null) survives the dispatch
 //      — this is why no separate "committing" flag is needed.
 //   4. Tear down OLD last.
-pub fn commitPendingPage(self: *Session, replacement: *Page) !void {
+pub fn commitPendingPage(self: *Session, replacement: *Page) !bool {
     const old = replacement.replaces orelse {
         lp.assert(false, "Session.commitPendingPage - page has no replaces", .{});
     };
+
+    self._commit_depth += 1;
+    defer self._commit_depth -= 1;
+    if (old.frame.document._page_showing) {
+        old.frame.document._page_showing = false;
+        old.frame.dispatchPageHide() catch |err| {
+            log.warn(.frame, "pagehide", .{ .err = err });
+        };
+        if (!self.canCommitPage(old, replacement)) return false;
+        old.frame.hideDocument() catch |err| {
+            log.warn(.frame, "visibilitychange", .{ .err = err });
+        };
+        if (!self.canCommitPage(old, replacement)) return false;
+    }
+
+    // A location change from an exit handler belongs to the surviving context.
+    if (old.frame._queued_navigation) |qn| {
+        try replacement.scheduleNavigation(&replacement.frame);
+        replacement.frame._queued_navigation = qn;
+        old.frame._queued_navigation = null;
+    }
 
     if (comptime lp.IS_DEBUG) {
         log.debug(.browser, "commit pending page", .{});
@@ -1209,6 +1239,13 @@ pub fn commitPendingPage(self: *Session, replacement: *Page) !void {
     // half-torn-down session.
     old.frame.abortTransfers();
     self.queuePageDestruction(old);
+    return true;
+}
+
+fn canCommitPage(self: *Session, old: *Page, replacement: *Page) bool {
+    return !old.destroying and !replacement.destroying and !old.frame.window._closed and
+        old.replacement == replacement and replacement.replaces == old and
+        self.livePage(old.frame._frame_id) == old;
 }
 
 // Discard a pending Page without committing. Used for failure paths

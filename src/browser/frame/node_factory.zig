@@ -348,7 +348,7 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                             const inject_scripts = realm._session.inject_scripts;
                             const should_inject_scripts = from_parser and realm._parse_mode == .document and inject_scripts.len > 0;
 
-                            if (should_inject_scripts) {
+                            if (should_inject_scripts and !realm._session.script_execution_disabled) {
                                 var ls: JS.Local.Scope = undefined;
                                 realm.js.localScope(&ls);
                                 defer ls.deinit();
@@ -493,6 +493,13 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         namespace,
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("aside"), ._tag = .aside },
+                    ),
+                    asUint("small") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("small"), ._tag = .small },
                     ),
                     asUint("label") => return createHtmlElementT(
                         document,

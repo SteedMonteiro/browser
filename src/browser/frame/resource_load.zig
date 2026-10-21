@@ -84,7 +84,6 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         .request_mode = .no_cors,
         .credentials_mode = .include,
         .resource_type = .image,
-        .partial = 16 * 1024,
         .header_callback = ImageLoad.headerCallback,
         .data_callback = ImageLoad.dataCallback,
         .done_callback = ImageLoad.doneCallback,
@@ -128,6 +127,14 @@ const ImageLoad = struct {
     fn dataCallback(transfer: *HttpClient.Transfer, prefix: []const u8) !void {
         const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
         self.dimensions = image_dimensions.parse(prefix);
+        if (self.generation == self.image._generation and self.status >= 200 and self.status < 300) {
+            const allocator = self.frame._session.browser.allocator;
+            const data = try allocator.dupe(u8, prefix);
+            errdefer allocator.free(data);
+            const entry = try self.frame.page.image_data.getOrPut(self.frame.page.arena, self.image);
+            if (entry.found_existing) allocator.free(entry.value_ptr.*);
+            entry.value_ptr.* = data;
+        }
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
@@ -176,11 +183,15 @@ const ImageLoad = struct {
         const current = self.generation == img._generation;
         if (current) {
             img._complete = true;
+            if (kind != .load) {
+                if (frame.page.image_data.fetchRemove(img)) |old| frame._session.browser.allocator.free(old.value);
+            }
             if (kind == .load) {
                 if (self.dimensions) |dimensions| {
                     img._natural_width = dimensions.width;
                     img._natural_height = dimensions.height;
                 }
+                frame.styleChanged();
             }
         }
 

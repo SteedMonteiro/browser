@@ -25,6 +25,7 @@ const Page = @import("../../Page.zig");
 const Event = @import("../Event.zig");
 const UIEvent = @import("UIEvent.zig");
 const DataTransfer = @import("../DataTransfer.zig");
+const StaticRange = @import("../StaticRange.zig");
 
 const String = lp.String;
 
@@ -37,12 +38,14 @@ _data: ?[]const u8,
 _data_transfer: ?*DataTransfer = null,
 _input_type: []const u8,
 _is_composing: bool,
+_target_ranges: []const *StaticRange,
 
 const InputEventOptions = struct {
     data: ?[]const u8 = null,
     dataTransfer: ?*DataTransfer = null,
     inputType: ?[]const u8 = null,
     isComposing: bool = false,
+    targetRanges: []const *StaticRange = &.{},
 };
 
 const Options = Event.inheritOptions(
@@ -75,6 +78,7 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
             ._data_transfer = opts.dataTransfer,
             ._input_type = if (opts.inputType) |it| try arena.dupe(u8, it) else "",
             ._is_composing = opts.isComposing,
+            ._target_ranges = try arena.dupe(*StaticRange, opts.targetRanges),
         },
     );
 
@@ -93,6 +97,11 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
         rootevt._composed = true;
     }
 
+    // The event owns its sequence; returned JS arrays retain each range separately.
+    for (event._target_ranges) |range| {
+        range.asAbstractRange().acquireRef();
+    }
+
     // Hold a ref on the DataTransfer (when present) for this event's lifetime;
     // released in deinit. Almost always null for input events, but keeps the
     // refcount protocol intact when it isn't.
@@ -104,6 +113,9 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
 }
 
 pub fn deinit(self: *InputEvent, page: *Page) void {
+    for (self._target_ranges) |range| {
+        range.asAbstractRange().releaseRef(page);
+    }
     if (self._data_transfer) |dt| {
         dt.releaseRef(page);
     }
@@ -138,6 +150,10 @@ fn getIsComposing(self: *const InputEvent) bool {
     return self._is_composing;
 }
 
+fn getTargetRanges(self: *const InputEvent) []const *StaticRange {
+    return self._target_ranges;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(InputEvent);
 
@@ -152,6 +168,7 @@ pub const JsApi = struct {
     pub const dataTransfer = bridge.accessor(InputEvent.getDataTransfer, null, .{});
     pub const inputType = bridge.accessor(InputEvent.getInputType, null, .{});
     pub const isComposing = bridge.accessor(InputEvent.getIsComposing, null, .{});
+    pub const getTargetRanges = bridge.function(InputEvent.getTargetRanges, .{});
 };
 
 const testing = @import("../../../testing.zig");

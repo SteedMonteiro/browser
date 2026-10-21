@@ -37,6 +37,7 @@ const SharedWorkerGlobalScope = @import("../webapi/SharedWorkerGlobalScope.zig")
 const ServiceWorkerGlobalScope = @import("../webapi/ServiceWorkerGlobalScope.zig");
 const DedicatedWorkerGlobalScope = @import("../webapi/DedicatedWorkerGlobalScope.zig");
 
+const Session = @import("../Session.zig");
 const v8 = js.v8;
 const log = lp.log;
 
@@ -92,6 +93,7 @@ templates: []*const v8.FunctionTemplate,
 
 // Inspector associated with the Isolate. Exists when CDP is being used.
 inspector: ?*Inspector,
+inspector_control_session: ?*Session = null,
 
 // We can store data in a v8::Object's Private data bag. The keys are v8::Private
 // which an be created once per isolate.
@@ -526,6 +528,12 @@ pub fn runMicrotasks(self: *Env) void {
         var i: usize = 0;
         while (i < self.contexts.items.len) : (i += 1) {
             const ctx = self.contexts.items[i];
+            if (ctx.global.isClosedWorker()) continue;
+            if (self.inspector_control_session) |session| {
+                if (ctx.global.session() != session) continue;
+            }
+            if (ctx.global.session().script_execution_disabled and self.inspector_control_session != ctx.global.session()) continue;
+            if (!ctx.global.session().script_execution_disabled) ctx.settleDeferredPromises();
             const page_scope = ctx.page.logScope();
             v8.v8__MicrotaskQueue__PerformCheckpoint(ctx.microtask_queue, v8_isolate);
             page_scope.exit();
@@ -552,6 +560,10 @@ pub fn runMacrotasks(self: *Env) !void {
     var i: usize = 0;
     while (i < self.contexts.items.len) : (i += 1) {
         const ctx = self.contexts.items[i];
+        if (ctx.global.isClosedWorker()) {
+            if (ctx.scheduler.msToNext() != null) ctx.global.worker.discardTasks();
+            continue;
+        }
         if (comptime lp.IS_TEST == false) {
             // I hate this comptime check as much as you do. But we have tests
             // which rely on short execution before shutdown. In real world, it's
@@ -566,11 +578,13 @@ pub fn runMacrotasks(self: *Env) !void {
         const entered = ctx.enter(&hs);
         defer entered.exit();
         try ctx.scheduler.run();
+        if (ctx.global.isClosedWorker()) ctx.global.worker.discardTasks();
     }
 }
 
 pub fn hasMacrotasks(self: *Env) bool {
     for (self.contexts.items) |ctx| {
+        if (ctx.global.isClosedWorker()) continue;
         if (ctx.scheduler.blocksCompletion()) {
             return true;
         }
@@ -581,6 +595,7 @@ pub fn hasMacrotasks(self: *Env) bool {
 pub fn msToNextTask(self: *Env) ?u64 {
     var next_task: u64 = std.math.maxInt(u64);
     for (self.contexts.items) |ctx| {
+        if (ctx.global.isClosedWorker()) continue;
         const candidate = ctx.scheduler.msToNext() orelse continue;
         next_task = @min(candidate, next_task);
     }

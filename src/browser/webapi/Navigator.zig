@@ -50,6 +50,7 @@ _storage: StorageManager = .{},
 _ua_data: NavigatorUAData = .{},
 _service_worker: ?*ServiceWorkerContainer = null,
 _locks: ?*LockManager = null,
+_media_devices: ?*@import("audio.zig").MediaDevices = null,
 
 pub const init: Navigator = .{};
 
@@ -187,6 +188,17 @@ fn getLocks(self: *Navigator, exec: *Execution) !*LockManager {
     return l;
 }
 
+fn getMediaDevices(self: *Navigator, exec: *Execution) !js.Value {
+    const local = exec.js.local.?;
+    if (!exec.isSecureContext()) return local.zigValueToJs(js.Undefined{}, .{});
+    const devices = self._media_devices orelse blk: {
+        const devices = try @import("audio.zig").MediaDevices.init(exec);
+        self._media_devices = devices;
+        break :blk devices;
+    };
+    return local.zigValueToJs(devices, .{});
+}
+
 fn getUserAgentData(self: *Navigator) *NavigatorUAData {
     return &self._ua_data;
 }
@@ -293,6 +305,8 @@ pub const JsApi = struct {
     pub const javaEnabled = bridge.function(Navigator.javaEnabled, .{});
     pub const sendBeacon = bridge.function(Navigator.sendBeacon, .{});
     pub const permissions = bridge.accessor(Navigator.getPermissions, null, .{});
+    // [SameObject] keeps this wrapper and its JS state reachable from Navigator.
+    pub const mediaDevices = bridge.accessor(Navigator.getMediaDevices, null, .{ .cache = .{ .internal = 1 } });
     pub const storage = bridge.accessor(Navigator.getStorage, null, .{});
     pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{});
     pub const locks = bridge.accessor(Navigator.getLocks, null, .{});

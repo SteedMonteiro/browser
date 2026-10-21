@@ -252,9 +252,9 @@ fn ancestorViewportDimension(element: *Element, direction: Direction, frame: *Fr
 
 fn ancestorViewportDimensionAt(element: *Element, direction: Direction, frame: *Frame, depth: u8) f64 {
     if (depth >= MAX_ANCESTOR_DEPTH) {
-        return pageViewportDimension(direction, frame);
+        return pageViewportDimension(direction, element.ownerFrame(frame) orelse frame);
     }
-    const viewport_element = nearestSvgViewport(element) orelse return pageViewportDimension(direction, frame);
+    const viewport_element = nearestSvgViewport(element) orelse return pageViewportDimension(direction, element.ownerFrame(frame) orelse frame);
     const attr_name: String = switch (direction) {
         .horizontal => comptime .wrap("width"),
         .vertical => comptime .wrap("height"),
@@ -280,7 +280,7 @@ fn nearestSvgViewport(element: *Element) ?*Element {
 }
 
 fn pageViewportDimension(direction: Direction, frame: *Frame) f64 {
-    const viewport = frame.page.getViewport();
+    const viewport = frame.getViewport();
     return switch (direction) {
         .horizontal => @floatFromInt(viewport.width),
         .vertical => @floatFromInt(viewport.height),

@@ -57,7 +57,7 @@ fn captureFrame(self: *Trace, a: std.mem.Allocator, frame: ?*lp.Frame) ?Capture 
     defer f._session.browser.env.isolate.exit();
     const path = a.print("{s}/{d:0>6}.png", .{ directory, self.capture_count + 1 }) catch return .{ .err = "OutOfMemory" };
     const state = lp.RenderTree.resolve(a, f.document.asNode(), .{}, f) catch |err| return .{ .err = @errorName(err) };
-    var prepared = lp.screenshot.preparePng(a, state, .fromViewport(f.page.getViewport(), false), f) catch |err| return .{ .err = @errorName(err) };
+    var prepared = lp.screenshot.preparePng(a, state, .fromViewport(f.getViewport(), false), f) catch |err| return .{ .err = @errorName(err) };
     _ = lp.tools.writePng(&prepared, path) catch |err| return .{ .err = @errorName(err) };
     self.capture_count += 1;
     return .{ .path = path, .frameId = f._frame_id };

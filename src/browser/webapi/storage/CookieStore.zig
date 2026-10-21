@@ -82,9 +82,11 @@ fn onCookieChanged(ctx: *anyopaque, data: *const Notification.CookieChanged) !vo
         .secure = data.secure,
         .http_only = data.http_only,
         .same_site = data.same_site,
+        .partition_key = data.partition_key,
+        .partitioned = data.partition_key != null,
     };
     const same_site = Cookie.areSameSite(exec.siteForCookies(), target.host);
-    if (!probe.appliesTo(&target, .{ .same_site = same_site, .is_http = false })) {
+    if (!probe.appliesTo(&target, .{ .same_site = same_site, .is_http = false, .partition_key = try exec.httpOwner().partitionKey(exec.local_arena) })) {
         return;
     }
 
@@ -107,6 +109,7 @@ fn onCookieChanged(ctx: *anyopaque, data: *const Notification.CookieChanged) !vo
         .exec = exec,
         .arena = arena,
         .kind = data.kind,
+        .partition_key = if (data.partition_key) |key| try key.copy(arena.allocator()) else null,
         .name = try arena.dupe(u8, data.name),
         .value = try arena.dupe(u8, data.value),
         .domain = try arena.dupe(u8, data.domain),
@@ -135,6 +138,7 @@ const ChangeCallback = struct {
     path: []const u8,
     secure: bool,
     same_site: Cookie.SameSite,
+    partition_key: ?Cookie.PartitionKey,
 
     fn cancelled(ctx: *anyopaque) void {
         const self: *ChangeCallback = @ptrCast(@alignCast(ctx));
@@ -154,6 +158,7 @@ const ChangeCallback = struct {
         // the store has been detached. In this case, we don't dispatch the
         // event.
         const exec = cs._exec orelse return null;
+        if (self.partition_key != null and !Cookie.partitionsEqual(self.partition_key, try exec.httpOwner().partitionKey(exec.local_arena))) return null;
         const target = cs.asEventTarget();
 
         // Skip event construction when nobody is listening.
@@ -170,6 +175,7 @@ const ChangeCallback = struct {
             .secure = self.secure,
             .http_only = false,
             .same_site = self.same_site,
+            .partition_key = self.partition_key,
         }, exec);
 
         try exec.dispatch(target, event.asEvent(), .{
@@ -358,7 +364,7 @@ fn matchCookies(
     for (session.cookie_jar.cookies.items) |*cookie| {
         // CookieStore exposes only cookies that script would see for the
         // current document. HttpOnly cookies stay hidden.
-        if (cookie.appliesTo(&target, .{ .same_site = same_site, .is_http = false }) == false) {
+        if (cookie.appliesTo(&target, .{ .same_site = same_site, .is_http = false, .partition_key = try exec.httpOwner().partitionKey(exec.local_arena) }) == false) {
             continue;
         }
         if (normalized_name) |n| {
@@ -382,7 +388,7 @@ fn matchCookies(
                 .lax => "lax",
                 .none => "none",
             },
-            .partitioned = false,
+            .partitioned = cookie.partition_key != null,
         });
         if (first_only) {
             break;
@@ -487,7 +493,7 @@ fn storeCookie(exec: *const Execution, init_: CookieInit, is_delete: bool) !void
 
     // The errdefer only protects construction failures. Once we `break :blk`
     // with the Cookie value, `Jar.add` owns its lifetime.
-    const cookie: Cookie = blk: {
+    var cookie: Cookie = blk: {
         var arena = std.heap.ArenaAllocator.init(session.cookie_jar.allocator);
         errdefer arena.deinit();
         const aa = arena.allocator();
@@ -519,6 +525,15 @@ fn storeCookie(exec: *const Execution, init_: CookieInit, is_delete: bool) !void
         };
     };
 
+    cookie.partitioned = init.partitioned;
+    const partition = exec.httpOwner().partitionKey(exec.local_arena) catch |err| {
+        cookie.deinit();
+        return err;
+    };
+    cookie.bindPartition(partition) catch |err| {
+        cookie.deinit();
+        return err;
+    };
     // CookieStore is a script API, so is_http = false.
     try session.cookie_jar.add(cookie, lp.datetime.timestamp(.real), false);
 }

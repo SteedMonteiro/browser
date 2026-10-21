@@ -251,6 +251,25 @@ fn opensocketCallback(
     return fd;
 }
 
+pub fn isMetadataHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "metadata-flavor") or std.ascii.eqlIgnoreCase(name, "x-google-metadata-request");
+}
+
+pub fn isSourceCredential(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "authorization") or std.ascii.eqlIgnoreCase(name, "cookie") or std.ascii.eqlIgnoreCase(name, "proxy-authorization");
+}
+
+fn approvedSocketCallback(clientp: ?*anyopaque, purpose: c_uint, addr: [*c]libcurl.CurlSockAddr) callconv(.c) libcurl.CurlSocket {
+    const conn: *const Connection = @ptrCast(@alignCast(clientp orelse return libcurl.CURL_SOCKET_BAD));
+    const addresses = conn._approved_addresses orelse return libcurl.CURL_SOCKET_BAD;
+    for (addresses) |address| {
+        if (IpFilter.sockaddrMatches(@ptrCast(addr), address)) {
+            return opensocketCallback(@ptrCast(@constCast(conn._ip_filter orelse return libcurl.CURL_SOCKET_BAD)), purpose, addr);
+        }
+    }
+    return libcurl.CURL_SOCKET_BAD;
+}
+
 pub const Connection = struct {
     _easy: *libcurl.Curl,
     transport: Transport,
@@ -260,6 +279,9 @@ pub const Connection = struct {
     // curl by commitHeaders. Owned here because curl reads it during
     // perform; freed on reset/deinit or by the next clearHeaders.
     _header_list: ?*libcurl.CurlSList = null,
+    _resolve_list: ?*libcurl.CurlSList = null,
+    _approved_addresses: ?[]const []const u8 = null,
+    _ip_filter: ?*const IpFilter = null,
 
     pub const Transport = union(enum) {
         none, // used for cases that manage their own connection, e.g. telemetry
@@ -282,12 +304,47 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
-        self.clearHeaders();
         libcurl.curl_easy_cleanup(self._easy);
+        self.clearHeaders();
+        if (self._resolve_list) |list| libcurl.curl_slist_free_all(list);
     }
 
     pub fn setURL(self: *const Connection, url: [:0]const u8) !void {
         try libcurl.curl_easy_setopt(self._easy, .url, url.ptr);
+    }
+
+    /// Bind the validated DNS answer to this fresh direct connection (including literal IPs).
+    pub fn approveNetwork(self: *Connection, arena: std.mem.Allocator, url: [:0]const u8, addresses: []const []const u8) !void {
+        try IpFilter.validatePublicAddresses(addresses);
+        const URL = @import("../browser/URL.zig");
+        const host = URL.getHostname(url);
+        const port = URL.getPort(url);
+        const scheme = URL.getProtocol(url);
+        const service = if (port.len > 0) port else if (std.mem.eql(u8, scheme, "https:") or std.mem.eql(u8, scheme, "wss:")) "443" else "80";
+        // Literal IP URLs do not use DNS; the socket allow-set still verifies them.
+        if (!IpFilter.isPublicAddress(std.mem.trim(u8, host, "[]"))) {
+            var joined: std.Io.Writer.Allocating = .init(arena);
+            try joined.writer.print("{s}:{s}:", .{ host, service });
+            for (addresses, 0..) |address, index| {
+                if (index > 0) try joined.writer.writeByte(',');
+                if (std.mem.findScalar(u8, address, ':') != null) try joined.writer.print("[{s}]", .{address}) else try joined.writer.writeAll(address);
+            }
+            try joined.writer.writeByte(0);
+            const bytes = joined.written();
+            const entry = libcurl.curl_slist_append(null, bytes[0 .. bytes.len - 1 :0].ptr) orelse return error.OutOfMemory;
+            errdefer libcurl.curl_slist_free_all(entry);
+            try libcurl.curl_easy_setopt(self._easy, .resolve, entry);
+            if (self._resolve_list) |previous| libcurl.curl_slist_free_all(previous);
+            self._resolve_list = entry;
+        }
+        self._approved_addresses = addresses;
+        // Empty explicitly disables proxy environment variables; fresh direct sockets
+        // cannot reuse a connection opened under a different DNS decision.
+        try libcurl.curl_easy_setopt(self._easy, .proxy, @as(?[*]const u8, ""));
+        try libcurl.curl_easy_setopt(self._easy, .fresh_connect, true);
+        try self.setForbidReuse();
+        try libcurl.curl_easy_setopt(self._easy, .opensocket_function, approvedSocketCallback);
+        try libcurl.curl_easy_setopt(self._easy, .opensocket_data, self);
     }
 
     pub fn setTimeout(self: *const Connection, timeout_ms: u32) !void {
@@ -447,6 +504,10 @@ pub const Connection = struct {
         ip_filter: ?*const IpFilter,
     ) !void {
         libcurl.curl_easy_reset(self._easy);
+        if (self._resolve_list) |list| libcurl.curl_slist_free_all(list);
+        self._resolve_list = null;
+        self._approved_addresses = null;
+        self._ip_filter = ip_filter;
         self.transport = .none;
         self.clearHeaders();
 
@@ -473,6 +534,9 @@ pub const Connection = struct {
         } else {
             try libcurl.curl_easy_setopt(self._easy, .proxy, null);
         }
+
+        // Reapplied on every easy reset; HTTP redirects use separate native hops.
+        try libcurl.curl_easy_setopt(self._easy, .pinned_public_key, if (config.tlsSpkiPins()) |pins| pins.ptr else null);
 
         // TLS.
         if (config.tlsVerifyHost()) {
@@ -535,6 +599,11 @@ pub const Connection = struct {
 
     pub fn setProxy(self: *const Connection, proxy: ?[:0]const u8) !void {
         try libcurl.curl_easy_setopt(self._easy, .proxy, if (proxy) |p| p.ptr else null);
+    }
+
+    /// Keep proxy CONNECT headers out of a protocol-specific response callback.
+    pub fn suppressConnectHeaders(self: *const Connection) !void {
+        try libcurl.curl_easy_setopt(self._easy, .suppress_connect_headers, true);
     }
 
     pub fn setHttpVersion(self: *const Connection, version: Config.HttpVersion) !void {

@@ -75,7 +75,7 @@ pub fn init(app: *App) !Network {
     errdefer certificates.deinit();
 
     // IP filter for blocking requests to private/internal networks.
-    const block_private = config.blockPrivateNetworks();
+    const block_private = config.blockPrivateNetworks() or config.requireNetworkInterception();
     const cidrs: ?IpFilter.Cidrs = blk: {
         const s = config.blockCidrs() orelse break :blk null;
         break :blk try IpFilter.parseCidrList(allocator, s);

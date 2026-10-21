@@ -235,7 +235,7 @@ fn calculateIntersection(self: *IntersectionObserver, target: *Element, frame: *
         const index = cache.indices.get(root) orelse break :blk root.boundingClientRectValues(owner);
         break :blk if (cache.rects[index].flags & 12 != 0) cache.paddingRect(index, owner) else cache.clientRect(index, owner);
     } else blk: {
-        const viewport = owner.page.getViewport();
+        const viewport = owner.getViewport();
         break :blk DOMRect.Data{ .width = @floatFromInt(viewport.width), .height = @floatFromInt(viewport.height) };
     };
     const margins = try rootMargins(self._root_margin, root_rect.width);

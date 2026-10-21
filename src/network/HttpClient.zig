@@ -334,16 +334,17 @@ pub fn clearAcceptLanguageOverride(self: *Client) void {
 
 // Enable TLS verification on all connections.
 pub fn setTlsVerify(self: *Client, verify: bool) !void {
+    const effective_verify = verify or self.network.config.tlsSpkiPins() != null;
     // Remove inflight connections check on enable TLS b/c chromiumoxide calls
     // the command during navigate and Curl seems to accept it...
 
     var it = self.in_use.first;
     while (it) |node| : (it = node.next) {
         const conn: *http.Connection = @fieldParentPtr("node", node);
-        try conn.setTlsVerify(verify, self.use_proxy);
+        try conn.setTlsVerify(effective_verify, self.use_proxy);
     }
 
-    self.tls_verify = verify;
+    self.tls_verify = effective_verify;
 }
 
 pub fn obeyRobots(self: *Client, enable: bool) !void {
@@ -444,6 +445,7 @@ fn isUrlBlocked(self: *const Client, transfer: *const Transfer) bool {
 }
 
 fn adblockSourceUrl(transfer: *const Transfer) ?[]const u8 {
+    if (transfer._adblock_source_url) |url| return url;
     var owner: *const Owner = transfer.owner orelse return null;
     if (transfer.req.resource_type == .document) {
         owner = owner.parent orelse return null;
@@ -532,13 +534,19 @@ fn processGraveyard(self: *Client) void {
     }
 }
 
-// Kill every transfer + websocket owned by `owner`. Used when the owner
+// Detach keepalive transports and kill other transfers + websockets. Used when the owner
 // (Frame / WorkerGlobalScope) is being torn down. After this returns,
 // every WebSocket is fully gone; a transfer whose callbacks are being
 // delivered right now may still be on `owner.transfers` (Transfer.kill
 // defers its deinit), but it's been unlinked from the owner list via
 // kill()'s deferred branch so the owner is free to die.
 pub fn abortOwner(self: *Client, owner: *Owner) void {
+    var transfer_node = owner.transfers.first;
+    while (transfer_node) |node| {
+        transfer_node = node.next;
+        const transfer: *Transfer = @fieldParentPtr("owner_node", node);
+        if (transfer.req.keepalive and !transfer._outcome_delivered) transfer.detachKeepalive();
+    }
     self.abortRequests(owner);
     var n = owner.websockets.first;
     while (n) |node| {
@@ -551,7 +559,7 @@ pub fn abortOwner(self: *Client, owner: *Owner) void {
     }
 }
 
-// HTTP-only variant. WebSockets survive (they're cross-document by
+// HTTP-only variant. Keepalive transfers and WebSockets survive (they're cross-document by
 // design). Used by the navigation path that aborts in-flight resource
 // loads for a frame but lets its WebSockets keep running.
 pub fn abortRequests(_: *Client, owner: *Owner) void {
@@ -559,6 +567,7 @@ pub fn abortRequests(_: *Client, owner: *Owner) void {
     while (n) |node| {
         n = node.next;
         const t: *Transfer = @fieldParentPtr("owner_node", node);
+        if (t.req.keepalive and !t._outcome_delivered) continue;
         t.kill();
     }
     // owner.transfers may still have entries: Transfer.kill defers
@@ -566,6 +575,17 @@ pub fn abortRequests(_: *Client, owner: *Owner) void {
     // deliver() and only fully deinits when its loop exits. The deferred
     // branch unlinks the node and clears Transfer.owner, so by the time
     // the owner itself is freed, no orphan transfer points at it.
+}
+
+pub fn abortDetachedKeepalives(self: *Client, notification: *Notification) void {
+    var snapshot = std.ArrayList(*Transfer).initCapacity(self.allocator, self.transfers.count()) catch @panic("OOM");
+    defer snapshot.deinit(self.allocator);
+    var it = self.transfers.valueIterator();
+    while (it.next()) |transfer| {
+        const t = transfer.*;
+        if (t.req.keepalive and t.owner == null and t.req.notification == notification) snapshot.appendAssumeCapacity(t);
+    }
+    for (snapshot.items) |transfer| transfer.kill();
 }
 
 // Unlike abortOwner, the owner intends to stay alive (e.g. window.stop()). Our
@@ -683,6 +703,20 @@ pub fn request(self: *Client, req: Request, owner: ?*Owner) anyerror!void {
 //
 // The errdefer must cover the mutation only, never submit itself.
 pub fn newRequest(self: *Client, req: Request, owner: ?*Owner) anyerror!*Transfer {
+    if (req.keepalive) {
+        var bytes = if (req.body) |body| body.len else 0;
+        if (bytes > 64 * 1024) return error.KeepaliveQuotaExceeded;
+        if (owner) |o| {
+            var node = o.transfers.first;
+            while (node) |n| : (node = n.next) {
+                const other: *Transfer = @fieldParentPtr("owner_node", n);
+                if (!other.req.keepalive or other._outcome_delivered) continue;
+                const len = if (other.req.body) |body| body.len else 0;
+                if (len > 64 * 1024 - bytes) return error.KeepaliveQuotaExceeded;
+                bytes += len;
+            }
+        }
+    }
     const arena = try self.arena_pool.acquire(.small, "Request.arena");
 
     const transfer = blk: {
@@ -738,6 +772,7 @@ pub fn newRequest(self: *Client, req: Request, owner: ?*Owner) anyerror!*Transfe
             .req = owned,
             .cookie_jar = cookie_jar,
             .cookie_origin = cookie_origin,
+            .cookie_partition = if (owner) |o| try o.partitionKey(arena.allocator()) else null,
             .client = self,
             .arena = arena,
             .id = self.incrReqId(),
@@ -748,6 +783,11 @@ pub fn newRequest(self: *Client, req: Request, owner: ?*Owner) anyerror!*Transfe
             // a list it was never in.
             .owner = null,
             .owner_node = .{},
+            ._adblock_source_url = if (req.keepalive) source: {
+                const o = owner orelse break :source null;
+                const url = o.documentUrl() orelse break :source null;
+                break :source try arena.dupe(u8, url);
+            } else null,
         };
         try t.seedHeaders();
         break :blk t;
@@ -778,6 +818,8 @@ pub fn tick(self: *Client, timeout_ms: u32) !bool {
 }
 
 pub fn tickSync(self: *Client, timeout_ms: u32) !void {
+    const trace = log.CaptureSpan.start("tick-sync", null, null);
+    defer log.CaptureSpan.end(trace);
     if (self.hasPendingTeardown()) {
         return error.SyncWaitInterrupted;
     }
@@ -921,7 +963,11 @@ fn dispatchCompleted(self: *Client, mode: DrainMode) bool {
         }
         self.dispatch_count -= 1;
         transfer._dispatch_queued = false;
-        transfer.deliver();
+        {
+            const trace = log.CaptureSpan.start("http-callback", if (transfer.req.frame_id == 0) null else transfer.req.frame_id, null);
+            defer log.CaptureSpan.end(trace);
+            transfer.deliver();
+        }
         dispatched = true;
     }
 
@@ -1107,6 +1153,9 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
             continue :sw SubmitFrom.after_intercept;
         },
         .after_intercept => {
+            if (self.network.config.requireNetworkInterception() and transfer._approved_addresses == null) {
+                return transfer.failAsync(error.NetworkDecisionRequired);
+            }
             if (self.isUrlBlocked(transfer)) {
                 log.info(.http, "blocked url", .{ .url = transfer.req.url });
                 return transfer.failAsync(error.UrlBlocked);
@@ -2133,6 +2182,7 @@ pub const Request = struct {
     url: [:0]const u8,
     body: ?[]const u8 = null,
     resource_type: ResourceType,
+    keepalive: bool = false,
     redirect: RedirectMode = .follow,
     referrer_policy: ?referrer.Policy = null,
     basic_auth_credentials: ?[:0]const u8 = null,
@@ -2378,7 +2428,7 @@ fn fulfillRedirectInner(
         if (transfer.cookie_jar) |jar| {
             for (headers) |hdr| {
                 if (std.mem.eql(u8, hdr.name, "set-cookie")) {
-                    try jar.populateFromResponse(transfer.req.url, hdr.value);
+                    try jar.populateFromResponsePartitioned(transfer.req.url, hdr.value, transfer.cookie_partition);
                 }
             }
         }
@@ -2386,7 +2436,7 @@ fn fulfillRedirectInner(
 
     transfer.redirectTiming(headers);
     try transfer.applyRedirectTarget(transfer.req.url, location, status);
-    try self.pipeline(transfer, .after_intercept);
+    try self.pipeline(transfer, if (self.network.config.requireNetworkInterception()) .redirect else .after_intercept);
 }
 
 // The explicit opt-out for Request.shutdown_callback, for callers that hold
@@ -2470,6 +2520,30 @@ pub const Owner = struct {
         }
     }
 
+    /// Partition is the top-level schemeful site, independent of SameSite's opaque result.
+    pub fn partitionKey(self: *const Owner, allocator: Allocator) !?Cookie.PartitionKey {
+        var top = self;
+        while (top.parent) |parent| top = parent;
+        const url = top.documentUrl() orelse return null;
+        var key = Cookie.PartitionKey.fromUrl(allocator, url, false) catch |err| switch (err) {
+            error.InvalidCookie => return null,
+            else => return err,
+        };
+        var current: ?*const Owner = self;
+        while (current) |owner| : (current = owner.parent) {
+            const document_url = owner.documentUrl() orelse continue;
+            const site = Cookie.PartitionKey.fromUrl(allocator, document_url, false) catch |err| switch (err) {
+                error.InvalidCookie => {
+                    key.hasCrossSiteAncestor = true;
+                    continue;
+                },
+                else => return err,
+            };
+            if (!std.mem.eql(u8, site.topLevelSite, key.topLevelSite)) key.hasCrossSiteAncestor = true;
+        }
+        return key;
+    }
+
     // RFC 6265bis "site for cookies"
     pub fn siteForCookies(self: *const Owner) Cookie.SiteForCookies {
         var source = self;
@@ -2518,6 +2592,8 @@ pub const Transfer = struct {
 
     owner: ?*Owner,
     owner_node: std.DoublyLinkedList.Node = .{},
+    _adblock_source_url: ?[]const u8 = null,
+    _detached_consumer: ?struct { ctx: *anyopaque, shutdown: Request.ShutdownCallback } = null,
 
     // The transfer's lifecycle position. Source of truth for
     // "is this committed?" and "can we deinit synchronously?".
@@ -2540,6 +2616,10 @@ pub const Transfer = struct {
 
     // The owner's jar, unless the request opted out of cookies.
     cookie_jar: ?*CookieJar = null,
+    cookie_partition: ?Cookie.PartitionKey = null,
+    // A decision applies to exactly one hop; redirects clear it before reinterception.
+    _approved_addresses: ?[]const []const u8 = null,
+    _cross_origin_redirect: bool = false,
     // The site for SameSite checks: Request.cookie_origin, else the owner's.
     cookie_origin: Cookie.SiteForCookies = .none,
 
@@ -2900,6 +2980,7 @@ pub const Transfer = struct {
             return;
         }
         self._retired = true;
+        self.finishDetachedConsumer();
         self.leaveIntercept();
         if (self._conn) |c| {
             self.client.removeConn(c);
@@ -3093,6 +3174,7 @@ pub const Transfer = struct {
         try jar.forRequest(req.url, &aw.writer, .{
             .is_http = true,
             .origin_url = self.cookie_origin,
+            .partition_key = self.cookie_partition,
             .kind = self.requestKind(),
         });
         if (aw.written().len == 0) {
@@ -3133,6 +3215,28 @@ pub const Transfer = struct {
                 self.deinit();
             },
         }
+    }
+
+    fn detachKeepalive(self: *Transfer) void {
+        const owner = self.owner orelse return;
+        owner.removeTransfer(self);
+        self.owner = null;
+        self._detached_consumer = .{ .ctx = self.req.ctx, .shutdown = self.req.shutdown_callback };
+        self.req.ctx = self;
+        self.req.start_callback = null;
+        self.req.header_callback = Noop.headerCallback;
+        self.req.data_callback = Noop.dataCallback;
+        self.req.done_callback = Noop.doneCallback;
+        self.req.error_callback = Noop.errorCallback;
+        self.req.shutdown_callback = noopShutdown;
+        // A callback on the stack still owns its consumer until delivery unwinds.
+        if (self.state != .delivering) self.finishDetachedConsumer();
+    }
+
+    fn finishDetachedConsumer(self: *Transfer) void {
+        const consumer = self._detached_consumer orelse return;
+        self._detached_consumer = null;
+        consumer.shutdown(consumer.ctx);
     }
 
     // Decide whether to tear down now or defer.
@@ -3609,7 +3713,7 @@ pub const Transfer = struct {
             if (self.cookie_jar) |jar| {
                 for (self.res.headers) |hdr| {
                     if (std.mem.eql(u8, hdr.name, "set-cookie")) {
-                        jar.populateFromResponse(self.req.url, hdr.value) catch |err| {
+                        jar.populateFromResponsePartitioned(self.req.url, hdr.value, self.cookie_partition) catch |err| {
                             log.err(.http, "set cookie", .{ .err = err, .req = self });
                             return err;
                         };
@@ -3640,10 +3744,15 @@ pub const Transfer = struct {
         try conn.setHeaderCallback(Transfer.headerCallback);
         try conn.setFollowLocation(false);
         try conn.setProxy(client.http_proxy);
-        try conn.setTlsVerify(client.tls_verify, client.use_proxy);
+        try conn.setTlsVerify(client.tls_verify or client.network.config.tlsSpkiPins() != null, client.use_proxy);
         try conn.setHttpVersion(client.http_version);
 
         try conn.setURL(req.url);
+        const public_host = client.network.config.requireNetworkInterception();
+        if (public_host) {
+            if (client.use_proxy) return error.PublicNetworkProxyUnsupported;
+            try conn.approveNetwork(self.arena.allocator(), req.url, self._approved_addresses orelse return error.NetworkDecisionRequired);
+        }
         try conn.setMethod(req.method);
         if (req.body) |b| {
             try conn.setBody(b);
@@ -3659,6 +3768,7 @@ pub const Transfer = struct {
         conn.clearHeaders();
         const arena = self.arena.allocator();
         for (self.req_headers.items) |hdr| {
+            if (public_host and (http.isMetadataHeader(hdr.name) or (self._cross_origin_redirect and http.isSourceCredential(hdr.name)))) continue;
             try conn.addHeader(arena, hdr.name, hdr.value);
         }
         if (req.body != null and self.findRequestHeader("content-type") == null) {
@@ -3681,7 +3791,7 @@ pub const Transfer = struct {
             // generates it, so the entry is inert there.
             try conn.addRawHeader("Expect:");
         }
-        try conn.secretHeaders(&client.network.config.http_headers);
+        if (!public_host) try conn.secretHeaders(&client.network.config.http_headers);
         try conn.commitHeaders();
 
         // Add cookies from cookie jar.
@@ -3699,7 +3809,7 @@ pub const Transfer = struct {
         }
 
         // add credentials
-        if (req.basic_auth_credentials) |creds| {
+        if (if (public_host and self._cross_origin_redirect) null else req.basic_auth_credentials) |creds| {
             if (self._auth_challenge != null and self._auth_challenge.?.source == .proxy) {
                 try conn.setProxyCredentials(creds);
             } else {
@@ -3793,11 +3903,12 @@ pub const Transfer = struct {
 
     // Called above (in handleRedirect) and by a CDP fulfill request which redirects
     fn applyRedirectTarget(transfer: *Transfer, base: [:0]const u8, location: []const u8, status: u16) !void {
+        transfer._approved_addresses = null;
         const req = &transfer.req;
         const arena = transfer.arena;
 
         transfer._redirect_count += 1;
-        if (transfer._redirect_count > transfer.client.network.config.httpMaxRedirects()) {
+        if (transfer._redirect_count > transfer.client.network.config.httpMaxRedirects() or (transfer.client.network.config.requireNetworkInterception() and transfer._redirect_count > 10)) {
             return error.TooManyRedirects;
         }
 
@@ -3845,6 +3956,7 @@ pub const Transfer = struct {
         // origin.
         // _auth_challenge is always cleared thanks to detectAuthChallenge.
         if (!URL.isSameOrigin(url, req.url)) {
+            transfer._cross_origin_redirect = true;
             transfer.removeHeader("Authorization");
         }
 
@@ -4488,6 +4600,7 @@ pub const Transfer = struct {
         // Mid-stream batch fully delivered; the conn is still receiving.
         transfer._events.clearRetainingCapacity();
         transfer.state = .inflight;
+        transfer.finishDetachedConsumer();
     }
 
     fn finishDelivery(self: *Transfer) void {

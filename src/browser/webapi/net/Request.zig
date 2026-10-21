@@ -50,6 +50,7 @@ _body_view: ?*ReadableStream = null, // lazily-created, exposed via the `body` g
 _arena: *lp.Arena,
 _cache: Cache,
 _credentials: Credentials,
+_keepalive: bool,
 _redirect: Redirect,
 _mode: Mode,
 _signal: ?*AbortSignal,
@@ -67,6 +68,7 @@ pub const InitOpts = struct {
     cache: ?Cache = null,
     credentials: ?Credentials = null,
     headers: ?Headers.InitOpts = null,
+    keepalive: ?bool = null,
     method: ?[]const u8 = null,
     mode: ?Mode = null,
     priority: ?[]const u8 = null,
@@ -157,6 +159,10 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         .url => .@"same-origin",
         .request => |r| r._credentials,
     };
+    const keepalive = opts.keepalive orelse switch (input) {
+        .url => false,
+        .request => |r| r._keepalive,
+    };
     const redirect: Redirect = opts.redirect orelse switch (input) {
         .url => .follow,
         .request => |r| r._redirect,
@@ -173,6 +179,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
     var body_stream: ?*ReadableStream = null;
     const body = if (opts.body) |b| blk: {
         if (b == .stream) {
+            if (keepalive) return error.TypeError;
             // Drained on first use, not here: the stream may not be closed yet.
             body_stream = b.stream;
             break :blk null;
@@ -191,6 +198,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
     } else switch (input) {
         .url => null,
         .request => |r| blk: {
+            if (keepalive and r._body_stream != null) return error.TypeError;
             body_stream = r._body_stream;
             // Dupe: the source Request owns its body bytes and may be finalized
             // before this one.
@@ -236,6 +244,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         ._headers = headers,
         ._cache = cache,
         ._credentials = credentials,
+        ._keepalive = keepalive,
         ._redirect = redirect,
         ._mode = mode,
         ._body = body,
@@ -294,6 +303,10 @@ fn getCache(self: *const Request) []const u8 {
 
 fn getCredentials(self: *const Request) []const u8 {
     return @tagName(self._credentials);
+}
+
+fn getKeepalive(self: *const Request) bool {
+    return self._keepalive;
 }
 
 fn getRedirect(self: *const Request) []const u8 {
@@ -499,6 +512,7 @@ pub fn clone(self: *Request, exec: *const Execution) !*Request {
         ._headers = if (self._headers) |h| try Headers.initGuarded(.{ .obj = h }, h._guard, exec) else null,
         ._cache = self._cache,
         ._credentials = self._credentials,
+        ._keepalive = self._keepalive,
         ._redirect = self._redirect,
         ._mode = self._mode,
         ._body = if (body) |b| try arena.dupe(u8, b) else null,
@@ -550,6 +564,7 @@ pub const JsApi = struct {
     pub const headers = bridge.accessor(Request.getHeaders, null, .{});
     pub const cache = bridge.accessor(Request.getCache, null, .{});
     pub const credentials = bridge.accessor(Request.getCredentials, null, .{});
+    pub const keepalive = bridge.accessor(Request.getKeepalive, null, .{});
     pub const redirect = bridge.accessor(Request.getRedirect, null, .{});
     pub const mode = bridge.accessor(Request.getMode, null, .{});
     pub const signal = bridge.accessor(Request.getSignal, null, .{});

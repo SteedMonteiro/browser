@@ -65,6 +65,7 @@ pub fn newInstance(self: *const Function, caught: *js.TryCatch.Caught) !js.Objec
 // the caller on how to handle the error (e.g. window.reportError)
 pub fn newInstanceThrow(self: *const Function) !js.Object {
     const local = self.local;
+    if (local.ctx.global.session().script_execution_disabled) return error.ScriptExecutionDisabled;
 
     if (comptime lp.IS_DEBUG == false) {
         // This should not be possible, yet it happens. In Release, we'll log an
@@ -165,6 +166,7 @@ const CallOpts = struct {
 };
 fn _tryCallWithThis(self: *const Function, comptime T: type, this: anytype, args: anytype, caught: *js.TryCatch.Caught, comptime opts: CallOpts) !T {
     const local = self.local;
+    if (local.ctx.global.session().script_execution_disabled) return error.ScriptExecutionDisabled;
 
     if (comptime lp.IS_DEBUG == false) {
         // This should not be possible, yet it happens. In Release, we'll log an

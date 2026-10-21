@@ -2,19 +2,21 @@
 //! Parley shapes text once per anonymous inline box, then reuses the layout
 //! during intrinsic measurement. No window system, GPU or animation clock.
 use super::{
-    LpRenderOpts, LpWriteFn, Renderer, Rgb, Sink, MAX_RASTER_DIM, MAX_RASTER_PIXELS,
-    RC_ENCODE_FAILED, RC_INVALID, RC_NO_RASTER, RC_OK, RC_PANIC, RC_WRITE_REFUSED,
-    RENDER_MEASURE_ONLY,
+    LayoutHandle, LpBlock, LpLayout, LpLayoutBlock, LpLayoutPaint, LpRenderOpts, LpSpan, LpWriteFn,
+    Renderer, Rgb, Sink, LAYOUT_NONE, MAX_RASTER_DIM, MAX_RASTER_PIXELS, RC_ENCODE_FAILED,
+    RC_INVALID, RC_NO_RASTER, RC_OK, RC_PANIC, RC_WRITE_REFUSED, RENDER_MEASURE_ONLY,
 };
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty, TextStyle, WhiteSpaceCollapse,
 };
 use std::{borrow::Cow, os::raw::c_void};
+use taffy::geometry::Point;
 use taffy::prelude::*;
 use taffy::style::{BoxSizing, GridAutoTracks, GridTemplateTracks, Overflow};
 use tiny_skia::{
-    Color, FillRule, IntRect, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+    Color, FillRule, GradientStop, IntRect, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
+    PixmapPaint, Rect, Shader, SpreadMode, Transform,
 };
 
 #[repr(C)]
@@ -87,7 +89,13 @@ impl Default for Typography {
 struct Visual {
     text: Typography,
     background: [u8; 4],
+    gradient: Option<Gradient>,
+    clip_text: bool,
     border_colors: [[u8; 4]; 4],
+    outline_color: [u8; 4],
+    outline_width: f32,
+    outline_offset: f32,
+    outline_visible: bool,
     radius: [f32; 4],
     opacity: f32,
     visible: bool,
@@ -98,7 +106,13 @@ impl Default for Visual {
         Self {
             text: Typography::default(),
             background: [0; 4],
+            gradient: None,
+            clip_text: false,
             border_colors: [[0; 4]; 4],
+            outline_color: [0, 0, 0, 255],
+            outline_width: 3.0,
+            outline_offset: 0.0,
+            outline_visible: false,
             radius: [0.0; 4],
             opacity: 1.0,
             visible: true,
@@ -107,21 +121,215 @@ impl Default for Visual {
     }
 }
 struct Node<'a> {
+    parent: Option<usize>,
     style: Style,
     visual: Visual,
     inline: bool,
+    contents: bool,
+    atomic_inline: bool,
+    text_background: Option<usize>,
     fixed: bool,
+    frame_fixed: bool,
     scroll_x: f32,
     scroll_y: f32,
     translate_x: f32,
     kind: u32,
     tag: &'a str,
     text: &'a str,
+    image: &'a [u8],
+    href: &'a str,
+    viewport: Size<f32>,
+    root_font: f32,
+    frame_root: Option<usize>,
     children: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct Gradient {
+    angle: f32,
+    stops: Vec<(f32, [u8; 4])>,
+}
+fn css_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
+fn gradient_stop(part: &str) -> Option<(&str, Option<f32>)> {
+    let mut depth = 0usize;
+    for (i, c) in part.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ if css_space(c) && depth == 0 => {
+                let position = part[i..].trim_matches(css_space);
+                return Some((
+                    &part[..i],
+                    Some(number(position.strip_suffix('%')?)? / 100.0),
+                ));
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((part, None))
+}
+
+impl Gradient {
+    fn parse(value: &str, current: [u8; 4]) -> Option<Self> {
+        if value.len() > 65536 {
+            return None;
+        }
+        let prefix = "linear-gradient(";
+        if !value.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+            return None;
+        }
+        let body = value.get(prefix.len()..)?.strip_suffix(')')?;
+        let mut parts = Vec::new();
+        let (mut depth, mut start) = (0usize, 0);
+        for (i, c) in body.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                ',' if depth == 0 => {
+                    if parts.len() == 16 {
+                        return None;
+                    }
+                    parts.push(body[start..i].trim_matches(css_space));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        parts.push(body[start..].trim_matches(css_space));
+        let angle = [
+            ("deg", std::f32::consts::PI / 180.0),
+            ("rad", 1.0),
+            ("turn", std::f32::consts::TAU),
+        ]
+        .into_iter()
+        .find_map(|(unit, scale)| {
+            let value = parts.first()?;
+            let start = value.len().checked_sub(unit.len())?;
+            value
+                .get(start..)?
+                .eq_ignore_ascii_case(unit)
+                .then_some(())?;
+            number(&value[..start])
+                .map(|n| n * scale)
+                .filter(|n| n.is_finite())
+        });
+        if angle.is_some() {
+            parts.remove(0);
+        }
+        if !(2..=16).contains(&parts.len()) {
+            return None;
+        }
+        let mut stops = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (c, offset) = gradient_stop(part)?;
+            stops.push((offset, color(c, current)?));
+        }
+        let last = stops.len() - 1;
+        stops[0].0.get_or_insert(0.0);
+        stops[last].0.get_or_insert(1.0);
+        let mut previous = 0;
+        for next in 1..stops.len() {
+            if let Some(value) = stops[next].0 {
+                let from = stops[previous].0?;
+                let to = value.max(from);
+                for i in previous + 1..=next {
+                    stops[i].0 =
+                        Some(from + (to - from) * (i - previous) as f32 / (next - previous) as f32);
+                }
+                previous = next;
+            }
+        }
+        Some(Self {
+            angle: angle.unwrap_or(std::f32::consts::PI),
+            stops: stops
+                .into_iter()
+                .map(|(p, c)| Some((p?, c)))
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn shader(&self, area: Rect, opacity: f32, under: [u8; 4]) -> Option<Shader<'static>> {
+        debug_assert!(
+            self.stops.len() >= 2 && self.stops.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+        );
+        let composite = |c: [u8; 4]| {
+            let (a, b) = (c[3] as f32 / 255.0, under[3] as f32 / 255.0);
+            let alpha = a + b * (1.0 - a);
+            let mut result = [0; 4];
+            if alpha > 0.0 {
+                for i in 0..3 {
+                    result[i] =
+                        ((c[i] as f32 * a + under[i] as f32 * b * (1.0 - a)) / alpha).round() as u8;
+                }
+                result[3] = (alpha * 255.0 * opacity).round() as u8;
+            }
+            result
+        };
+        let (dx, dy) = (self.angle.sin(), -self.angle.cos());
+        let length = area.width() * dx.abs() + area.height() * dy.abs();
+        let first = self.stops.first()?.0;
+        let last = self.stops.last()?.0;
+        // Coincident stops still have a hard edge along a nonzero CSS axis.
+        let (first, last) = if first == last {
+            (first.min(0.0), last.max(1.0))
+        } else {
+            (first, last)
+        };
+        let center = (
+            area.left() + area.width() / 2.0,
+            area.top() + area.height() / 2.0,
+        );
+        let point = |p: f32| {
+            tiny_skia::Point::from_xy(
+                center.0 + dx * length * (p - 0.5),
+                center.1 + dy * length * (p - 0.5),
+            )
+        };
+        LinearGradient::new(
+            point(first),
+            point(last),
+            self.stops
+                .iter()
+                .map(|(p, c)| {
+                    let c = composite(*c);
+                    GradientStop::new(
+                        ((*p - first) / (last - first)).clamp(0.0, 1.0),
+                        Color::from_rgba8(c[0], c[1], c[2], c[3]),
+                    )
+                })
+                .collect(),
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+    }
 }
 
 fn length(v: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<String> {
     let v = v.trim();
+    if let Some(arguments) = v.strip_prefix("min(").and_then(|s| s.strip_suffix(')')) {
+        let mut minimum = f32::INFINITY;
+        for argument in split_math_arguments(arguments)? {
+            let argument = argument.trim();
+            if number(argument.trim()).is_some() {
+                return None;
+            }
+            minimum = minimum.min(px(argument, font, root, viewport)?);
+        }
+        return Some(format!("{minimum}px"));
+    }
+    if let Some(expression) = v.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+        let (left, operator, right) = split_calc_expression(expression)?;
+        let left = px(left, font, root, viewport)?;
+        let right = px(right, font, root, viewport)?;
+        let result = if operator == b'+' { left + right } else { left - right };
+        return (result.is_finite() && result.abs() <= 1_000_000.0).then(|| format!("{result}px"));
+    }
     for (unit, factor) in [
         ("rem", root),
         ("em", font),
@@ -143,6 +351,68 @@ fn length(v: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<String> 
     }
     Some(v.into())
 }
+
+fn split_math_arguments(value: &str) -> Option<Vec<&str>> {
+    let mut arguments = Vec::new();
+    let mut depth = 0_u32;
+    let mut start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                arguments.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    arguments.push(&value[start..]);
+    (!arguments.iter().any(|argument| argument.trim().is_empty())).then_some(arguments)
+}
+
+fn split_calc_expression(value: &str) -> Option<(&str, u8, &str)> {
+    let mut depth = 0_u32;
+    for (index, byte) in value.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b'+' | b'-' if depth == 0 && index > 0 => {
+                let left = value[..index].trim();
+                let right = value[index + 1..].trim();
+                if left.is_empty() || right.is_empty() {
+                    return None;
+                }
+                return Some((left, byte, right));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+// Taffy's track parser requires length units even for CSS's unitless zero.
+fn track_lengths(v: &str, font: f32, root: f32, viewport: Size<f32>) -> String {
+    let delimiter = |c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']');
+    let mut out = String::with_capacity(v.len());
+    let mut repeat_count = false;
+    for chunk in v.split_inclusive(delimiter) {
+        let word = chunk.trim_end_matches(delimiter);
+        if !word.is_empty() {
+            if !repeat_count && (number(word) == Some(0.0) || number(word).is_none()) {
+                out.push_str(&length(word, font, root, viewport).unwrap_or_else(|| word.into()));
+            } else {
+                out.push_str(word);
+            }
+            repeat_count = word.eq_ignore_ascii_case("repeat");
+        }
+        out.push_str(&chunk[word.len()..]);
+    }
+    out
+}
+
 fn px(v: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<f32> {
     length(v, font, root, viewport)?
         .strip_suffix("px")?
@@ -186,19 +456,11 @@ fn color_at(v: &str, current: [u8; 4], depth: u8) -> Option<[u8; 4]> {
         if parts.len() != 3 || !parts[0].eq_ignore_ascii_case("in srgb") {
             return None;
         }
-        fn split_weight(part: &str) -> (&str, Option<f32>) {
-            if let Some((c, w)) = part.rsplit_once(' ') {
-                if let Some(n) = w.strip_suffix('%').and_then(number) {
-                    return (c, Some(n / 100.0));
-                }
-            }
-            (part, None)
-        }
-        let (a, aw) = split_weight(parts[1]);
-        let (b, bw) = split_weight(parts[2]);
+        let (a, aw) = gradient_stop(parts[1])?;
+        let (b, bw) = gradient_stop(parts[2])?;
         let mut aw = aw.unwrap_or_else(|| bw.map(|w| 1.0 - w).unwrap_or(0.5));
         let mut bw = bw.unwrap_or(1.0 - aw);
-        if aw < 0.0 || bw < 0.0 || aw + bw <= 0.0 {
+        if aw < 0.0 || bw < 0.0 || aw > 1.0 || bw > 1.0 || aw + bw <= 0.0 {
             return None;
         }
         let multiplier = (aw + bw).min(1.0);
@@ -259,7 +521,6 @@ unsafe fn nodes_from_ffi<'a>(
         return None;
     }
     let mut nodes: Vec<Node> = Vec::with_capacity(len);
-    let mut root_font = 16.0;
     for (i, r) in std::slice::from_raw_parts(raw, len).iter().enumerate() {
         if i > 0 && r.parent as usize >= i {
             return None;
@@ -274,31 +535,97 @@ unsafe fn nodes_from_ffi<'a>(
             None
         };
         let inherited = parent.map(|p| p.visual.text.clone()).unwrap_or_default();
+        let mut viewport = parent.map(|p| p.viewport).unwrap_or(viewport);
+        let mut root_font = parent.map(|p| p.root_font).unwrap_or(16.0);
+        if r.kind == 4 {
+            root_font = 16.0;
+            for d in std::slice::from_raw_parts(r.declarations, r.declarations_len) {
+                let name = string(d.name, d.name_len)?;
+                let value = string(d.value, d.value_len)?;
+                if let Some(size) = value
+                    .strip_suffix("px")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                {
+                    if name == "-lp-viewport-width" {
+                        viewport.width = size;
+                    }
+                    if name == "-lp-viewport-height" {
+                        viewport.height = size;
+                    }
+                }
+            }
+        }
+        let image = if r.kind == 3 {
+            if r.text.is_null() || r.text_len > 16 * 1024 * 1024 {
+                return None;
+            }
+            std::slice::from_raw_parts(r.text, r.text_len)
+        } else {
+            &[]
+        };
         let mut node = Node {
+            parent: (i > 0).then_some(r.parent as usize),
             style: Style {
                 display: Display::Block,
                 box_sizing: BoxSizing::ContentBox,
                 ..Default::default()
             },
             visual: Visual {
-                text: inherited,
+                text: if r.kind == 4 {
+                    Typography::default()
+                } else {
+                    inherited
+                },
                 visible: parent.is_none_or(|p| p.visual.visible),
                 opacity: parent.map(|p| p.visual.opacity).unwrap_or(1.0),
                 ..Default::default()
             },
             inline: r.kind == 1 || is_inline(tag),
+            contents: false,
+            atomic_inline: false,
+            text_background: if r.kind == 4 {
+                None
+            } else {
+                parent.and_then(|p| p.text_background)
+            },
             fixed: false,
+            frame_fixed: false,
             scroll_x: r.scroll_x,
             scroll_y: r.scroll_y,
             translate_x: r.translate_x,
             kind: r.kind,
             tag,
-            text: string(r.text, r.text_len)?,
+            text: if r.kind == 3 {
+                ""
+            } else {
+                string(r.text, r.text_len)?
+            },
+            image,
+            href: parent.map(|p| p.href).unwrap_or(""),
+            viewport,
+            root_font,
+            frame_root: if r.kind == 4 {
+                Some(i)
+            } else {
+                parent.and_then(|p| p.frame_root)
+            },
             children: Vec::new(),
         };
         // Small UA defaults; author declarations below override each property.
         if tag == "body" {
             node.style.margin = taffy::geometry::Rect::length(8.0);
+        }
+        if r.kind == 4 {
+            node.style.position = Position::Absolute;
+            node.style.inset = taffy::geometry::Rect::length(0.0);
+            node.style.size = Size::percent(1.0);
+            node.style.overflow = Point {
+                x: Overflow::Clip,
+                y: Overflow::Clip,
+            };
+            node.visual.background = [255, 255, 255, 255];
+            node.href = "";
         }
         if matches!(
             tag,
@@ -394,6 +721,7 @@ unsafe fn nodes_from_ffi<'a>(
         }
         let font = node.visual.text.size;
         node.visual.border_colors = [node.visual.text.color; 4];
+        node.visual.outline_color = node.visual.text.color;
         let mut border_styles = ["none"; 4];
         let mut border_width = [0.0; 4];
         let mut inline_container = false;
@@ -425,7 +753,9 @@ unsafe fn nodes_from_ffi<'a>(
             match name {
                 "display" => {
                     inline_container = matches!(v, "inline-block" | "inline-flex" | "inline-grid");
-                    node.inline = matches!(v, "inline" | "contents");
+                    node.inline = v == "inline";
+                    node.contents = v == "contents";
+                    node.atomic_inline = inline_container;
                     node.style.display = match v {
                         "flex" | "inline-flex" => Display::Flex,
                         "grid" | "inline-grid" => Display::Grid,
@@ -433,6 +763,7 @@ unsafe fn nodes_from_ffi<'a>(
                         _ => Display::Block,
                     };
                 }
+                "-lp-href" => node.href = v,
                 "position" => {
                     node.fixed = v == "fixed";
                     if matches!(v, "absolute" | "fixed") {
@@ -522,28 +853,32 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "grid-template-columns" => {
-                    if let Ok(a) =
-                        v.parse::<GridTemplateTracks<String, GridTemplateComponent<String>>>()
+                    if let Ok(a) = track_lengths(v, font, root_font, viewport)
+                        .parse::<GridTemplateTracks<String, GridTemplateComponent<String>>>()
                     {
                         node.style.grid_template_columns = a.tracks;
                         node.style.grid_template_column_names = a.line_names;
                     }
                 }
                 "grid-template-rows" => {
-                    if let Ok(a) =
-                        v.parse::<GridTemplateTracks<String, GridTemplateComponent<String>>>()
+                    if let Ok(a) = track_lengths(v, font, root_font, viewport)
+                        .parse::<GridTemplateTracks<String, GridTemplateComponent<String>>>()
                     {
                         node.style.grid_template_rows = a.tracks;
                         node.style.grid_template_row_names = a.line_names;
                     }
                 }
                 "grid-auto-columns" => {
-                    if let Ok(a) = v.parse::<GridAutoTracks>() {
+                    if let Ok(a) =
+                        track_lengths(v, font, root_font, viewport).parse::<GridAutoTracks>()
+                    {
                         node.style.grid_auto_columns = a.0;
                     }
                 }
                 "grid-auto-rows" => {
-                    if let Ok(a) = v.parse::<GridAutoTracks>() {
+                    if let Ok(a) =
+                        track_lengths(v, font, root_font, viewport).parse::<GridAutoTracks>()
+                    {
                         node.style.grid_auto_rows = a.0;
                     }
                 }
@@ -595,11 +930,32 @@ unsafe fn nodes_from_ffi<'a>(
                         node.style.overflow.y = a;
                     }
                 }
+                "outline-width" => {
+                    node.visual.outline_width = match v {
+                        "thin" => 1.0,
+                        "medium" => 3.0,
+                        "thick" => 5.0,
+                        _ => px(v, font, root_font, viewport).unwrap_or(0.0).max(0.0),
+                    }
+                }
+                "outline-offset" => {
+                    node.visual.outline_offset = px(v, font, root_font, viewport).unwrap_or(0.0)
+                }
+                "outline-style" => node.visual.outline_visible = v != "none" && v != "hidden",
+                "outline-color" => {
+                    if let Some(c) = color(v, node.visual.text.color) {
+                        node.visual.outline_color = c;
+                    }
+                }
                 "background-color" => {
                     if let Some(c) = color(v, node.visual.text.color) {
                         node.visual.background = c;
                     }
                 }
+                "background-image" => {
+                    node.visual.gradient = Gradient::parse(v, node.visual.text.color)
+                }
+                "background-clip" => node.visual.clip_text = v == "text",
                 "font-weight" => {
                     node.visual.text.weight = match v {
                         "bold" | "bolder" => 700.0,
@@ -711,20 +1067,101 @@ unsafe fn nodes_from_ffi<'a>(
             bottom: LengthPercentage::length(border_width[2]),
             left: LengthPercentage::length(border_width[3]),
         };
-        if r.kind == 2 {
+        node.root_font = root_font;
+        if r.kind == 2 || r.kind == 3 {
             node.inline = false;
             node.style.item_is_replaced = true;
-            if node.style.size.width.is_auto() {
+            if r.kind == 2 && node.style.size.width.is_auto() {
                 node.style.size.width = Dimension::length(24.0);
             }
-            if node.style.size.height.is_auto() {
+            if r.kind == 2 && node.style.size.height.is_auto() {
                 node.style.size.height = Dimension::length(24.0);
             }
         }
+        if r.kind == 3 {
+            let mut natural = Size::ZERO;
+            for d in std::slice::from_raw_parts(r.declarations, r.declarations_len) {
+                let name = string(d.name, d.name_len)?;
+                let value = string(d.value, d.value_len)?;
+                let size = px(value, 16.0, root_font, viewport).unwrap_or(0.0);
+                if name == "-lp-natural-width" {
+                    natural.width = size;
+                }
+                if name == "-lp-natural-height" {
+                    natural.height = size;
+                }
+            }
+            if natural.width > 0.0 && natural.height > 0.0 {
+                if node.style.aspect_ratio.is_none()
+                    && (node.style.size.width.is_auto() || node.style.size.height.is_auto())
+                {
+                    node.style.aspect_ratio = Some(natural.width / natural.height);
+                }
+                if node.style.size.width.is_auto() && node.style.size.height.is_auto() {
+                    node.style.size.width = Dimension::length(natural.width);
+                }
+            }
+        }
+        let parent_index = if node.fixed {
+            node.frame_root.unwrap_or(r.parent as usize)
+        } else {
+            r.parent as usize
+        };
+        if node.frame_root.is_some() {
+            node.frame_fixed = node.fixed;
+            node.fixed = false;
+        }
+        if node.visual.clip_text
+            && (node.visual.gradient.is_some() || node.visual.background[3] > 0)
+        {
+            node.text_background = Some(i);
+        }
         nodes.push(node);
         if i > 0 {
-            nodes[r.parent as usize].children.push(i);
+            nodes[parent_index].children.push(i);
         }
+    }
+    // Only actual documents propagate their root/background to the canvas;
+    // a selected subtree keeps its own box background and dimensions.
+    for i in 0..nodes.len() {
+        if nodes[i].tag != "document" || (i != 0 && nodes[i].kind != 4) {
+            continue;
+        }
+        let Some(root) = nodes[i]
+            .children
+            .iter()
+            .copied()
+            .find(|c| !nodes[*c].tag.is_empty())
+        else {
+            continue;
+        };
+        let source = if nodes[root].tag == "html" && nodes[root].visual.background[3] == 0 {
+            nodes[root]
+                .children
+                .iter()
+                .copied()
+                .find(|c| nodes[*c].tag == "body")
+                .unwrap_or(root)
+        } else {
+            root
+        };
+        let mut background = nodes[source].visual.background;
+        let opacity = if nodes[source].visual.visible && nodes[i].visual.opacity > 0.0 {
+            (nodes[source].visual.opacity / nodes[i].visual.opacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        background[3] = (background[3] as f32 * opacity).round() as u8;
+        if nodes[i].kind == 4 {
+            // A frame has its own white canvas beneath its propagated color.
+            let alpha = background[3] as f32 / 255.0;
+            for channel in &mut background[..3] {
+                *channel = (*channel as f32 * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+            }
+            background[3] = 255;
+        }
+        nodes[i].visual.background = background;
+        nodes[source].visual.background = [0; 4];
     }
     Some(nodes)
 }
@@ -734,6 +1171,16 @@ struct TextBox {
     nowrap: bool,
     intrinsic_height: f32,
     align: Alignment,
+    source_parts: Vec<(String, String)>,
+}
+#[derive(Clone, Copy)]
+struct Placement {
+    item: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    clip: Rect,
 }
 struct Item {
     id: NodeId,
@@ -749,9 +1196,12 @@ struct Scene<'a> {
     texts: Vec<TextBox>,
     items: Vec<Item>,
     fixed: Vec<usize>,
+    split_inline: Vec<bool>,
+    paint_areas: Vec<Option<Rect>>,
 }
 impl<'a> Scene<'a> {
     fn new(nodes: Vec<Node<'a>>) -> Self {
+        let len = nodes.len();
         Self {
             nodes,
             tree: {
@@ -762,6 +1212,8 @@ impl<'a> Scene<'a> {
             texts: Vec::new(),
             items: Vec::new(),
             fixed: Vec::new(),
+            split_inline: vec![false; len],
+            paint_areas: vec![None; len],
         }
     }
     fn text_box(
@@ -771,12 +1223,23 @@ impl<'a> Scene<'a> {
         indices: &[usize],
         scale: f32,
     ) -> usize {
+        debug_assert!(indices.iter().all(|i| !self.has_flow_block(*i)));
         let base = &self.nodes[source].visual.text;
         let root = TextStyle {
             font_family: FontFamily::Source(Cow::Borrowed(&base.family)),
             font_size: base.size,
             font_weight: FontWeight::new(base.weight),
-            brush: Rgb(base.color[0], base.color[1], base.color[2], base.color[3]),
+            brush: Rgb(
+                base.color[0],
+                base.color[1],
+                base.color[2],
+                base.color[3],
+                if self.nodes[source].text_background.is_some() {
+                    source as u32 + 1
+                } else {
+                    0
+                },
+            ),
             line_height: base.line_height,
             overflow_wrap: OverflowWrap::Normal,
             ..Default::default()
@@ -787,6 +1250,7 @@ impl<'a> Scene<'a> {
         // Collapse normal whitespace while walking, so explicit <br> and
         // preformatted newlines survive Parley's whitespace processing.
         builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+        let mut source_parts = Vec::new();
         let mut pending_space = false;
         let mut line_start = true;
         let mut stack: Vec<usize> = indices.iter().rev().copied().collect();
@@ -798,6 +1262,7 @@ impl<'a> Scene<'a> {
             let t = &n.visual.text;
             if n.tag == "br" {
                 builder.push_text("\n");
+                source_parts.push(("\n".into(), String::new()));
                 pending_space = false;
                 line_start = true;
                 continue;
@@ -822,6 +1287,11 @@ impl<'a> Scene<'a> {
                                     / self.nodes[source].visual.opacity.max(0.00001)))
                             .clamp(0.0, 255.0)
                             .round() as u8
+                        } else {
+                            0
+                        },
+                        if n.text_background.is_some() {
+                            i as u32 + 1
                         } else {
                             0
                         },
@@ -855,11 +1325,13 @@ impl<'a> Scene<'a> {
                         }
                     }
                 }
-                match t.transform.as_str() {
-                    "uppercase" => builder.push_text(&content.to_uppercase()),
-                    "lowercase" => builder.push_text(&content.to_lowercase()),
-                    _ => builder.push_text(&content),
-                }
+                let content = match t.transform.as_str() {
+                    "uppercase" => content.to_uppercase(),
+                    "lowercase" => content.to_lowercase(),
+                    _ => content,
+                };
+                builder.push_text(&content);
+                source_parts.push((content, n.href.to_string()));
                 builder.pop_style_span();
             }
             if i != source || !indices.is_empty() {
@@ -880,6 +1352,7 @@ impl<'a> Scene<'a> {
             }
         };
         self.texts.push(TextBox {
+            source_parts,
             layout,
             nowrap: self.nodes[source].tag == "input"
                 || matches!(base.whitespace.as_str(), "nowrap" | "pre"),
@@ -914,6 +1387,69 @@ impl<'a> Scene<'a> {
         });
         Ok(index)
     }
+    // Only the box tree is flattened: original DOM Nodes still own their
+    // computed inheritance, source indices and frame boundaries. Snapshot
+    // limits (65536nodes/depth256) also bound this traversal.
+    fn box_children(&self, source: usize) -> Vec<usize> {
+        let mut children = Vec::new();
+        let mut pending: Vec<_> = self.nodes[source].children.iter().rev().copied().collect();
+        while let Some(child) = pending.pop() {
+            if self.nodes[child].contents && self.nodes[child].kind == 0 {
+                pending.extend(self.nodes[child].children.iter().rev().copied());
+            } else {
+                children.push(child);
+            }
+        }
+        children
+    }
+    fn has_flow_block(&self, source: usize) -> bool {
+        let mut pending = vec![source];
+        while let Some(i) = pending.pop() {
+            let n = &self.nodes[i];
+            if n.style.display == Display::None
+                || n.kind != 0
+                || n.atomic_inline
+                || n.style.position == Position::Absolute
+            {
+                continue;
+            }
+            if !n.inline && !n.contents {
+                return true;
+            }
+            pending.extend_from_slice(&n.children);
+        }
+        false
+    }
+    fn flow_children(&mut self, source: usize) -> Vec<usize> {
+        if self.nodes[source].style.display != Display::Block {
+            return self.box_children(source);
+        }
+        let mut children = Vec::new();
+        let mut pending: Vec<_> = self.box_children(source).into_iter().rev().collect();
+        while let Some(i) = pending.pop() {
+            if self.nodes[i].inline && !self.nodes[i].atomic_inline && self.has_flow_block(i) {
+                self.split_inline[i] = true;
+                pending.extend(self.box_children(i).into_iter().rev());
+            } else {
+                children.push(i);
+            }
+        }
+        children
+    }
+    fn flow_translate(&self, source: usize, ancestor: usize) -> f32 {
+        if source == ancestor {
+            return 0.0;
+        }
+        let mut x = 0.0;
+        let mut parent = self.nodes[source].parent;
+        while let Some(i) = parent.filter(|i| *i != ancestor) {
+            if self.split_inline[i] {
+                x += self.nodes[i].translate_x;
+            }
+            parent = self.nodes[i].parent;
+        }
+        x
+    }
     fn build(
         &mut self,
         renderer: &mut Renderer,
@@ -923,17 +1459,17 @@ impl<'a> Scene<'a> {
     ) -> Result<usize, taffy::TaffyError> {
         // DOM snapshot already enforces depth <=256.
         assert!(depth <= 256);
+        let children = self.flow_children(i);
         let n = &self.nodes[i];
         let mut style = n.style.clone();
         let kind = n.kind;
-        let children = n.children.clone();
         let inline_context = style.display == Display::Block;
         let only_inline =
             kind != 2 && children.iter().all(|c| self.nodes[*c].inline) && !children.is_empty();
         let mut item_children = Vec::new();
         let mut text = None;
         let mut text_sources = Vec::new();
-        let id = if kind == 2 {
+        let id = if kind == 2 || kind == 3 {
             self.tree.new_leaf(style)?
         } else if kind == 1
             || only_inline && inline_context
@@ -948,6 +1484,12 @@ impl<'a> Scene<'a> {
             let mut run = Vec::new();
             for c in children {
                 if inline_context && self.nodes[c].inline {
+                    if run.first().is_some_and(|first| {
+                        self.flow_translate(*first, i) != self.flow_translate(c, i)
+                    }) {
+                        item_children.push(self.anonymous(renderer, i, &run, scale)?);
+                        run.clear();
+                    }
                     run.push(c);
                     continue;
                 }
@@ -1071,6 +1613,11 @@ impl<'a> Scene<'a> {
             let x = px + l.location.x;
             let y = py + l.location.y;
             max_bottom = max_bottom.max(y + l.size.height);
+            // A child document scrolls inside its owner; its overflowing flow
+            // cannot enlarge the outer document's full-page capture.
+            if self.nodes[self.items[i].source].kind == 4 {
+                continue;
+            }
             for c in &self.items[i].children {
                 stack.push((*c, x, y));
             }
@@ -1080,23 +1627,21 @@ impl<'a> Scene<'a> {
     fn paint(&mut self, renderer: &mut Renderer, root: usize, pixmap: &mut Pixmap, scale: f32) {
         self.paint_scrolled(renderer, root, pixmap, scale, 0.0, 0.0);
     }
-    fn paint_scrolled(
-        &mut self,
-        renderer: &mut Renderer,
+    fn placements(
+        &self,
         root: usize,
-        pixmap: &mut Pixmap,
         scale: f32,
         scroll_x: f32,
         scroll_y: f32,
-    ) {
-        let bounds =
-            Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
+        bounds: Rect,
+    ) -> Vec<Placement> {
+        let mut out = Vec::new();
         let mut stack = vec![(root, -scroll_x * scale, -scroll_y * scale, bounds)];
         while let Some((i, px, py, clip)) = stack.pop() {
             let item = &self.items[i];
             let l = self.tree.layout(item.id).unwrap();
             let node = &self.nodes[item.source];
-            if node.style.display == Display::None {
+            if node.style.display == Display::None || (node.kind == 4 && !node.visual.visible) {
                 continue;
             }
             let (px, py, clip) = if node.fixed && !item.anonymous {
@@ -1115,111 +1660,14 @@ impl<'a> Scene<'a> {
             let y = py + l.location.y * scale;
             let w = l.size.width * scale;
             let h = l.size.height * scale;
-            let mut mask = None;
-            if clip != bounds {
-                mask = Mask::new(pixmap.width(), pixmap.height());
-                if let Some(m) = &mut mask {
-                    let mut pb = PathBuilder::new();
-                    pb.push_rect(clip);
-                    m.fill_path(
-                        &pb.finish().unwrap(),
-                        FillRule::Winding,
-                        false,
-                        Transform::identity(),
-                    );
-                }
-            }
-            if node.visual.visible && node.visual.opacity > 0.0 {
-                // Anonymous inline boxes inherit typography but do not paint
-                // their parent's background or border a second time.
-                if !item.anonymous
-                    && Rect::from_xywh(x, y, w, h)
-                        .and_then(|r| r.intersect(&clip))
-                        .is_some()
-                {
-                    paint_box(
-                        pixmap,
-                        x,
-                        y,
-                        w,
-                        h,
-                        l.border,
-                        scale,
-                        &node.visual,
-                        mask.as_ref(),
-                    );
-                }
-                if let Some(t) = item.text {
-                    let text = &mut self.texts[t];
-                    let cw = (w
-                        - (l.padding.left + l.padding.right + l.border.left + l.border.right)
-                            * scale)
-                        .max(0.0);
-                    text.layout
-                        .break_all_lines(if text.nowrap { None } else { Some(cw + 0.01) });
-                    text.layout.align(text.align, AlignmentOptions::default());
-                    let ox = x + (l.padding.left + l.border.left) * scale;
-                    let oy = y + (l.padding.top + l.border.top) * scale;
-                    for line in text.layout.lines() {
-                        for run in line.items() {
-                            if let PositionedLayoutItem::GlyphRun(gr) = run {
-                                renderer.draw_glyph_run(
-                                    pixmap,
-                                    &gr,
-                                    ox,
-                                    oy,
-                                    mask.as_ref(),
-                                    node.visual.opacity,
-                                );
-                            }
-                        }
-                    }
-                }
-                if node.kind == 2
-                    && w > 0.0
-                    && h > 0.0
-                    && (w as f64 * h as f64) <= MAX_RASTER_PIXELS as f64
-                    && Rect::from_xywh(x, y, w, h)
-                        .and_then(|r| r.intersect(&clip))
-                        .is_some()
-                {
-                    let c = node.visual.text.color;
-                    let xml = node.text.replace(
-                        "currentColor",
-                        &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
-                    );
-                    let options = resvg::usvg::Options {
-                        image_href_resolver: resvg::usvg::ImageHrefResolver {
-                            resolve_data: Box::new(|_, _, _| None),
-                            resolve_string: Box::new(|_, _| None),
-                        },
-                        ..Default::default()
-                    };
-                    if let Ok(svg) = resvg::usvg::Tree::from_str(&xml, &options) {
-                        let mut layer =
-                            Pixmap::new(w.ceil().min(16384.0) as u32, h.ceil().min(16384.0) as u32);
-                        if let Some(layer) = &mut layer {
-                            let size = svg.size();
-                            resvg::render(
-                                &svg,
-                                Transform::from_scale(w / size.width(), h / size.height()),
-                                &mut layer.as_mut(),
-                            );
-                            pixmap.draw_pixmap(
-                                x.floor() as i32,
-                                y.floor() as i32,
-                                layer.as_ref(),
-                                &PixmapPaint {
-                                    opacity: node.visual.opacity,
-                                    ..Default::default()
-                                },
-                                Transform::identity(),
-                                mask.as_ref(),
-                            );
-                        }
-                    }
-                }
-            }
+            out.push(Placement {
+                item: i,
+                x,
+                y,
+                w,
+                h,
+                clip,
+            });
             let child_clip = if node.style.overflow.x != Overflow::Visible
                 || node.style.overflow.y != Overflow::Visible
             {
@@ -1251,16 +1699,343 @@ impl<'a> Scene<'a> {
                 let mut children = item.children.clone();
                 children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
                 for child in children.into_iter().rev() {
+                    let child_item = &self.items[child];
+                    let source = if child_item.anonymous {
+                        child_item
+                            .text_sources
+                            .first()
+                            .copied()
+                            .unwrap_or(child_item.source)
+                    } else {
+                        child_item.source
+                    };
+                    let inline_x = self.flow_translate(source, item.source) * scale;
+                    let child_node = &self.nodes[child_item.source];
+                    let frame_fixed =
+                        child_node.frame_fixed && child_node.frame_root == Some(item.source);
                     stack.push((
                         child,
-                        x - node.scroll_x * scale,
-                        y - node.scroll_y * scale,
+                        x - if frame_fixed {
+                            0.0
+                        } else {
+                            node.scroll_x * scale
+                        } + inline_x,
+                        y - if frame_fixed {
+                            0.0
+                        } else {
+                            node.scroll_y * scale
+                        },
                         child_clip,
                     ));
                 }
             }
         }
+        out
     }
+    fn canvas_placement(&self, p: Placement, bounds: Rect) -> Placement {
+        let item = &self.items[p.item];
+        if item.source == 0 && !item.anonymous && self.nodes[0].tag == "document" {
+            Placement {
+                x: bounds.left(),
+                y: bounds.top(),
+                w: bounds.width(),
+                h: bounds.height(),
+                clip: bounds,
+                ..p
+            }
+        } else {
+            p
+        }
+    }
+    fn paint_scrolled(
+        &mut self,
+        renderer: &mut Renderer,
+        root: usize,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) {
+        let bounds =
+            Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
+        let placements = self.placements(root, scale, scroll_x, scroll_y, bounds);
+        self.prepare_paint_areas(&placements, scale);
+        for p in placements {
+            let p = self.canvas_placement(p, bounds);
+            self.paint_placement(renderer, p, pixmap, bounds, scale, true, true, false);
+        }
+    }
+    fn prepare_paint_areas(&mut self, placements: &[Placement], scale: f32) {
+        if !self.nodes.iter().any(|n| n.text_background.is_some()) {
+            return;
+        }
+        self.paint_areas.fill(None);
+        for p in placements {
+            let item = &self.items[p.item];
+            if !item.anonymous {
+                self.paint_areas[item.source] = Rect::from_xywh(p.x, p.y, p.w, p.h);
+            }
+        }
+        // An inline background owns the union of its shaped fragments, not
+        // its siblings' text box. Atomic inline boxes use their real CSS box.
+        let mut fragments = vec![None; self.nodes.len()];
+        for p in placements {
+            let item = &self.items[p.item];
+            let Some(t) = item.text else { continue };
+            let l = self.tree.layout(item.id).unwrap();
+            let text = &mut self.texts[t];
+            let cw = (p.w
+                - (l.padding.left + l.padding.right + l.border.left + l.border.right) * scale)
+                .max(0.0);
+            text.layout
+                .break_all_lines(if text.nowrap { None } else { Some(cw + 0.01) });
+            text.layout.align(text.align, AlignmentOptions::default());
+            for line in text.layout.lines() {
+                for run in line.items() {
+                    let PositionedLayoutItem::GlyphRun(gr) = run else {
+                        continue;
+                    };
+                    let Some(source) = gr.style().brush.4.checked_sub(1) else {
+                        continue;
+                    };
+                    let Some(owner) = self.nodes[source as usize].text_background else {
+                        continue;
+                    };
+                    if self.paint_areas[owner].is_some() {
+                        continue;
+                    }
+                    let m = gr.run().metrics();
+                    if let Some(area) = Rect::from_xywh(
+                        p.x + (l.padding.left + l.border.left) * scale + gr.offset(),
+                        p.y + (l.padding.top + l.border.top) * scale + gr.baseline() - m.ascent,
+                        gr.advance(),
+                        m.ascent + m.descent,
+                    ) {
+                        fragments[owner] = Some(union_rect(fragments[owner], area));
+                    }
+                }
+            }
+        }
+        for (area, fragment) in self.paint_areas.iter_mut().zip(fragments) {
+            if area.is_none() {
+                *area = fragment;
+            }
+        }
+    }
+    fn paint_placement(
+        &mut self,
+        renderer: &mut Renderer,
+        p: Placement,
+        pixmap: &mut Pixmap,
+        bounds: Rect,
+        scale: f32,
+        draw_text: bool,
+        print_background: bool,
+        content_only: bool,
+    ) {
+        let item = &self.items[p.item];
+        let l = self.tree.layout(item.id).unwrap();
+        let node = &self.nodes[item.source];
+        let Placement {
+            x, y, w, h, clip, ..
+        } = p;
+        let mut mask = None;
+        if clip != bounds {
+            mask = Mask::new(pixmap.width(), pixmap.height());
+            if let Some(m) = &mut mask {
+                let mut pb = PathBuilder::new();
+                pb.push_rect(clip);
+                m.fill_path(
+                    &pb.finish().unwrap(),
+                    FillRule::Winding,
+                    false,
+                    Transform::identity(),
+                );
+            }
+        }
+        if node.visual.visible && node.visual.opacity > 0.0 {
+            // Anonymous inline boxes inherit typography but do not paint
+            // their parent's background or border a second time.
+            if !content_only
+                && !item.anonymous
+                && Rect::from_xywh(x, y, w, h)
+                    .and_then(|r| r.intersect(&clip))
+                    .is_some()
+            {
+                let mut visual = node.visual.clone();
+                if !print_background {
+                    visual.background = [0; 4];
+                    visual.gradient = None;
+                }
+                paint_box(pixmap, x, y, w, h, l.border, scale, &visual, mask.as_ref());
+            }
+            if let Some(t) = item.text.filter(|_| draw_text) {
+                let text = &mut self.texts[t];
+                let cw = (w
+                    - (l.padding.left + l.padding.right + l.border.left + l.border.right) * scale)
+                    .max(0.0);
+                text.layout
+                    .break_all_lines(if text.nowrap { None } else { Some(cw + 0.01) });
+                text.layout.align(text.align, AlignmentOptions::default());
+                let ox = x + (l.padding.left + l.border.left) * scale;
+                let oy = y + (l.padding.top + l.border.top) * scale;
+                for line in text.layout.lines() {
+                    for run in line.items() {
+                        if let PositionedLayoutItem::GlyphRun(gr) = run {
+                            let background = gr.style().brush.4.checked_sub(1).and_then(|source| {
+                                let source = &self.nodes[source as usize];
+                                if !source.visual.visible {
+                                    return None;
+                                }
+                                if source.visual.opacity <= 0.0 {
+                                    return None;
+                                }
+                                let owner = source.text_background?;
+                                let area = self.paint_areas[owner]?;
+                                let clip = area.intersect(&clip)?;
+                                let visual = &self.nodes[owner].visual;
+                                let paint = background_paint(visual, area, source.visual.opacity)?;
+                                Some((paint, clip))
+                            });
+                            let background_mask = background.as_ref().and_then(|(_, clip)| {
+                                clip_mask(pixmap.width(), pixmap.height(), *clip, bounds)
+                            });
+                            let background = background
+                                .as_ref()
+                                .filter(|(_, clip)| *clip == bounds || background_mask.is_some());
+                            renderer.draw_glyph_run(
+                                pixmap,
+                                &gr,
+                                ox,
+                                oy,
+                                mask.as_ref(),
+                                node.visual.opacity,
+                                background.map(|(paint, _)| (paint, background_mask.as_ref())),
+                            );
+                        }
+                    }
+                }
+            }
+            if node.kind == 2
+                && w > 0.0
+                && h > 0.0
+                && (w as f64 * h as f64) <= MAX_RASTER_PIXELS as f64
+                && Rect::from_xywh(x, y, w, h)
+                    .and_then(|r| r.intersect(&clip))
+                    .is_some()
+            {
+                let c = node.visual.text.color;
+                let xml = node.text.replace(
+                    "currentColor",
+                    &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
+                );
+                let options = resvg::usvg::Options {
+                    image_href_resolver: resvg::usvg::ImageHrefResolver {
+                        resolve_data: Box::new(|_, _, _| None),
+                        resolve_string: Box::new(|_, _| None),
+                    },
+                    ..Default::default()
+                };
+                if let Ok(svg) = resvg::usvg::Tree::from_str(&xml, &options) {
+                    let mut layer =
+                        Pixmap::new(w.ceil().min(16384.0) as u32, h.ceil().min(16384.0) as u32);
+                    if let Some(layer) = &mut layer {
+                        let size = svg.size();
+                        resvg::render(
+                            &svg,
+                            Transform::from_scale(w / size.width(), h / size.height()),
+                            &mut layer.as_mut(),
+                        );
+                        pixmap.draw_pixmap(
+                            x.floor() as i32,
+                            y.floor() as i32,
+                            layer.as_ref(),
+                            &PixmapPaint {
+                                opacity: node.visual.opacity,
+                                ..Default::default()
+                            },
+                            Transform::identity(),
+                            mask.as_ref(),
+                        );
+                    }
+                }
+            }
+            if node.kind == 3 && w > 0.0 && h > 0.0 {
+                if let Some(image) = decode_bitmap(node.image) {
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        image.as_ref(),
+                        &PixmapPaint {
+                            opacity: node.visual.opacity,
+                            ..Default::default()
+                        },
+                        Transform::from_row(
+                            w / image.width() as f32,
+                            0.0,
+                            0.0,
+                            h / image.height() as f32,
+                            x,
+                            y,
+                        ),
+                        mask.as_ref(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Decode only supported bitmap formats within the existing raster budget.
+fn decode_bitmap(data: &[u8]) -> Option<Pixmap> {
+    if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_RASTER_PIXELS {
+            return None;
+        }
+        return Pixmap::decode_png(data).ok();
+    }
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(data);
+    decoder.set_max_decoding_buffer_size((MAX_RASTER_PIXELS * 4) as usize);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let pixels = u64::from(info.width) * u64::from(info.height);
+    if pixels == 0 || pixels > MAX_RASTER_PIXELS {
+        return None;
+    }
+    if matches!(info.pixel_format, jpeg_decoder::PixelFormat::L16) {
+        return None;
+    }
+    let bytes = decoder.decode().ok()?;
+    let mut image = Pixmap::new(u32::from(info.width), u32::from(info.height))?;
+    for (pixel, source) in image
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(bytes.chunks_exact(info.pixel_format.pixel_bytes()))
+    {
+        let rgb = match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => [source[0], source[1], source[2]],
+            jpeg_decoder::PixelFormat::L8 => [source[0]; 3],
+            jpeg_decoder::PixelFormat::L16 => return None,
+            jpeg_decoder::PixelFormat::CMYK32 => {
+                let c = source[0] as u16;
+                let m = source[1] as u16;
+                let y = source[2] as u16;
+                let k = source[3] as u16;
+                [
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
+                ]
+            }
+        };
+        pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    Some(image)
 }
 
 #[repr(C)]
@@ -1280,6 +2055,10 @@ pub struct SceneRect {
     css_height: f32,
     flags: u32,
     order: u32,
+    content_x: f32,
+    content_y: f32,
+    content_width: f32,
+    content_height: f32,
 }
 
 impl Scene<'_> {
@@ -1302,15 +2081,18 @@ impl Scene<'_> {
             let x = px + l.location.x;
             let y = py + l.location.y;
             if !item.anonymous {
+                let client_width = (l.size.width - l.border.left - l.border.right).max(0.0);
+                let client_height = (l.size.height - l.border.top - l.border.bottom).max(0.0);
                 out[item.source] = SceneRect {
                     x,
                     y,
                     width: l.size.width,
                     height: l.size.height,
-                    client_width: (l.size.width - l.border.left - l.border.right).max(0.0),
-                    client_height: (l.size.height - l.border.top - l.border.bottom).max(0.0),
-                    scroll_width: l.scrollable_overflow_rect.right.max(l.size.width),
-                    scroll_height: l.scrollable_overflow_rect.bottom.max(l.size.height),
+                    client_width,
+                    client_height,
+                    // Taffy's reachable overflow already starts at the padding-box origin.
+                    scroll_width: l.scrollable_overflow_rect.right.max(client_width),
+                    scroll_height: l.scrollable_overflow_rect.bottom.max(client_height),
                     client_left: l.border.left,
                     client_top: l.border.top,
                     css_width: if node.style.box_sizing == BoxSizing::BorderBox {
@@ -1347,6 +2129,11 @@ impl Scene<'_> {
                             0
                         },
                     order,
+                    // ResizeObserver content coordinates start at the padding edge.
+                    content_x: l.padding.left,
+                    content_y: l.padding.top,
+                    content_width: (client_width - l.padding.left - l.padding.right).max(0.0),
+                    content_height: (client_height - l.padding.top - l.padding.bottom).max(0.0),
                 };
                 order += 1;
             }
@@ -1364,7 +2151,10 @@ impl Scene<'_> {
                 };
                 let mut inline = item.text_sources.clone();
                 while let Some(source) = inline.pop() {
-                    out[source] = rect;
+                    // A contents wrapper stays boxless even inside shaped text.
+                    if !self.nodes[source].contents || self.nodes[source].kind != 0 {
+                        out[source] = rect;
+                    }
                     inline.extend_from_slice(&self.nodes[source].children);
                 }
                 order += 1;
@@ -1373,6 +2163,48 @@ impl Scene<'_> {
             children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
             for child in children.into_iter().rev() {
                 stack.push((child, x, y, fixed));
+            }
+        }
+        // Split inline ancestors own fragments, not the boxes of their
+        // promoted blocks. Contents remains boxless and children keep layout.
+        for source in (0..self.nodes.len()).rev() {
+            let rect = out[source];
+            if rect.flags & 1 == 0 || self.nodes[source].style.position == Position::Absolute {
+                continue;
+            }
+            let mut parent = self.nodes[source].parent;
+            while let Some(i) = parent {
+                let node = &self.nodes[i];
+                if !node.inline && !node.contents {
+                    break;
+                }
+                if self.split_inline[i] {
+                    let previous = out[i];
+                    let (left, top, right, bottom) = if previous.flags & 1 == 0 {
+                        (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height)
+                    } else {
+                        (
+                            previous.x.min(rect.x),
+                            previous.y.min(rect.y),
+                            (previous.x + previous.width).max(rect.x + rect.width),
+                            (previous.y + previous.height).max(rect.y + rect.height),
+                        )
+                    };
+                    out[i] = SceneRect {
+                        x: left,
+                        y: top,
+                        width: right - left,
+                        height: bottom - top,
+                        flags: rect.flags & 3,
+                        order: if previous.flags & 1 == 0 {
+                            rect.order
+                        } else {
+                            previous.order.min(rect.order)
+                        },
+                        ..Default::default()
+                    };
+                }
+                parent = node.parent;
             }
         }
     }
@@ -1386,6 +2218,30 @@ pub unsafe extern "C" fn lp_scene_layout(
     width: u32,
     height: u32,
     out: *mut SceneRect,
+) -> i32 {
+    lp_scene_layout_grid(
+        renderer,
+        raw,
+        len,
+        width,
+        height,
+        out,
+        std::ptr::null_mut(),
+        None,
+    )
+}
+
+// The sink copies resolved CSS text while this same geometry scene is alive.
+#[no_mangle]
+pub unsafe extern "C" fn lp_scene_layout_grid(
+    renderer: *mut Renderer,
+    raw: *const BoxNode,
+    len: usize,
+    width: u32,
+    height: u32,
+    out: *mut SceneRect,
+    context: *mut c_void,
+    sink: Option<unsafe extern "C" fn(*mut c_void, usize, bool, *const u8, usize) -> bool>,
 ) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if renderer.is_null() || out.is_null() || width == 0 {
@@ -1405,6 +2261,25 @@ pub unsafe extern "C" fn lp_scene_layout(
         let out = std::slice::from_raw_parts_mut(out, len);
         out.fill(SceneRect::default());
         scene.rects(root, out);
+        if let Some(sink) = sink {
+            for item in &scene.items {
+                if item.anonymous {
+                    continue;
+                }
+                if let taffy::tree::DetailedLayoutInfo::Grid(grid) =
+                    scene.tree.detailed_layout_info(item.id)
+                {
+                    for (rows, text) in [
+                        (false, grid.grid_template_columns()),
+                        (true, grid.grid_template_rows()),
+                    ] {
+                        if !sink(context, item.source, rows, text.as_ptr(), text.len()) {
+                            return RC_INVALID;
+                        }
+                    }
+                }
+            }
+        }
         RC_OK
     }))
     .unwrap_or(RC_PANIC)
@@ -1473,10 +2348,45 @@ fn paint_box(
     };
     let mut paint = Paint::default();
     paint.anti_alias = true;
-    let mut fill = |path: &tiny_skia::Path, c: [u8; 4]| {
-        paint.set_color_rgba8(c[0], c[1], c[2], (c[3] as f32 * v.opacity).round() as u8);
-        pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
-    };
+    if v.outline_visible && v.outline_width > 0.0 {
+        let offset = v.outline_offset * scale;
+        let width = v.outline_width * scale;
+        let radius = v
+            .radius
+            .map(|r| (if r < 0.0 { -r * w.min(h) } else { r * scale }) + offset + width);
+        if let Some(outer) = rounded(
+            x - offset - width,
+            y - offset - width,
+            w + 2.0 * (offset + width),
+            h + 2.0 * (offset + width),
+            radius,
+        ) {
+            let mut pb = PathBuilder::new();
+            pb.push_path(&outer);
+            if let Some(inner) = rounded(
+                x - offset,
+                y - offset,
+                w + 2.0 * offset,
+                h + 2.0 * offset,
+                radius.map(|r| (r - width).max(0.0)),
+            ) {
+                pb.push_path(&inner);
+            }
+            paint.set_color_rgba8(
+                v.outline_color[0],
+                v.outline_color[1],
+                v.outline_color[2],
+                (v.outline_color[3] as f32 * v.opacity).round() as u8,
+            );
+            pixmap.fill_path(
+                &pb.finish().unwrap(),
+                &paint,
+                FillRule::EvenOdd,
+                Transform::identity(),
+                mask,
+            );
+        }
+    }
     // Equal borders are a rounded ring. Different side colors use rectangular
     // sides; this is sufficient for the library's ordinary card/form controls.
     if b.top == b.right
@@ -1514,22 +2424,16 @@ fn paint_box(
             mask,
         );
         if let Some(inner) = inner {
-            paint.set_color_rgba8(
-                v.background[0],
-                v.background[1],
-                v.background[2],
-                (v.background[3] as f32 * v.opacity).round() as u8,
-            );
-            pixmap.fill_path(
+            paint_background(
+                pixmap,
                 &inner,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
+                Rect::from_xywh(x, y, w, h).unwrap(),
+                v,
                 mask,
             );
         }
     } else {
-        fill(&path, v.background);
+        paint_background(pixmap, &path, Rect::from_xywh(x, y, w, h).unwrap(), v, mask);
         for (j, r) in [
             (x, y, w, b.top * scale),
             (x + w - b.right * scale, y, b.right * scale, h),
@@ -1542,10 +2446,137 @@ fn paint_box(
             if let Some(rect) = Rect::from_xywh(r.0, r.1, r.2, r.3) {
                 let mut pb = PathBuilder::new();
                 pb.push_rect(rect);
-                fill(&pb.finish().unwrap(), v.border_colors[j]);
+                paint_color(
+                    pixmap,
+                    &pb.finish().unwrap(),
+                    v.border_colors[j],
+                    v.opacity,
+                    mask,
+                );
             }
         }
     }
+}
+
+fn union_rect(current: Option<Rect>, next: Rect) -> Rect {
+    let Some(current) = current else { return next };
+    Rect::from_ltrb(
+        current.left().min(next.left()),
+        current.top().min(next.top()),
+        current.right().max(next.right()),
+        current.bottom().max(next.bottom()),
+    )
+    .unwrap()
+}
+
+fn clip_mask(width: u32, height: u32, clip: Rect, bounds: Rect) -> Option<Mask> {
+    if clip == bounds {
+        return None;
+    }
+    let mut mask = Mask::new(width, height)?;
+    let mut path = PathBuilder::new();
+    path.push_rect(clip);
+    mask.fill_path(
+        &path.finish()?,
+        FillRule::Winding,
+        false,
+        Transform::identity(),
+    );
+    Some(mask)
+}
+
+fn background_paint(visual: &Visual, area: Rect, opacity: f32) -> Option<Paint<'static>> {
+    let c = visual.background;
+    let shader = if let Some(gradient) = &visual.gradient {
+        gradient.shader(area, opacity, visual.background)?
+    } else {
+        Shader::SolidColor(Color::from_rgba8(
+            c[0],
+            c[1],
+            c[2],
+            (c[3] as f32 * opacity).round() as u8,
+        ))
+    };
+    Some(Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    })
+}
+
+fn paint_background(
+    pixmap: &mut Pixmap,
+    path: &tiny_skia::Path,
+    area: Rect,
+    visual: &Visual,
+    mask: Option<&Mask>,
+) {
+    if visual.clip_text {
+        return;
+    }
+    if let Some(paint) = background_paint(visual, area, visual.opacity) {
+        pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+}
+
+fn paint_color(
+    pixmap: &mut Pixmap,
+    path: &tiny_skia::Path,
+    c: [u8; 4],
+    opacity: f32,
+    mask: Option<&Mask>,
+) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(c[0], c[1], c[2], (c[3] as f32 * opacity).round() as u8);
+    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), mask);
+}
+
+// Returns 1 only after actual content pixels were painted in the viewport.
+#[no_mangle]
+pub unsafe extern "C" fn lp_scene_contentful_paint(
+    renderer: *mut Renderer,
+    raw: *const BoxNode,
+    len: usize,
+    width: u32,
+    height: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if renderer.is_null()
+            || width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > MAX_RASTER_PIXELS
+            || u64::from(width) > MAX_RASTER_DIM
+            || u64::from(height) > MAX_RASTER_DIM
+        {
+            return RC_INVALID;
+        }
+        let viewport = Size {
+            width: width as f32,
+            height: height as f32,
+        };
+        let Some(nodes) = nodes_from_ffi(raw, len, viewport) else {
+            return RC_INVALID;
+        };
+        let mut scene = Scene::new(nodes);
+        let renderer = &mut *renderer;
+        let Ok((root, _)) = scene.compute(renderer, viewport, 1.0) else {
+            return RC_INVALID;
+        };
+        let Some(mut pixmap) = Pixmap::new(width, height) else {
+            return RC_NO_RASTER;
+        };
+        let bounds = Rect::from_xywh(0.0, 0.0, width as f32, height as f32).unwrap();
+        let placements = scene.placements(root, 1.0, scroll_x, scroll_y, bounds);
+        scene.prepare_paint_areas(&placements, 1.0);
+        for p in placements {
+            scene.paint_placement(renderer, p, &mut pixmap, bounds, 1.0, true, false, true);
+        }
+        i32::from(pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
+    }))
+    .unwrap_or(RC_PANIC)
 }
 
 #[no_mangle]
@@ -1589,10 +2620,7 @@ pub unsafe extern "C" fn lp_render_scene_png(
             opts.height
         };
         let reach = if opts.clip_w > 0.0 {
-            (opts.clip_y + opts.clip_h)
-                .ceil()
-                .max(0.0)
-                .min(height as f32) as u32
+            (opts.clip_y + opts.clip_h).ceil().max(0.0) as u32
         } else {
             0
         };
@@ -1620,6 +2648,30 @@ pub unsafe extern "C" fn lp_render_scene_png(
             write,
             failed: false,
         };
+        if opts.flags & (1 << 1) != 0 {
+            // WebP VP8L is lossless and preserves alpha; its dimensions are 14-bit.
+            if view.width() > 16384 || view.height() > 16384 {
+                return RC_INVALID;
+            }
+            let mut rgba = Vec::with_capacity(view.data().len());
+            for pixel in view.pixels() {
+                let p = pixel.demultiply();
+                rgba.extend_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+            }
+            let encoded = image_webp::WebPEncoder::new(&mut sink).encode(
+                &rgba,
+                view.width(),
+                view.height(),
+                image_webp::ColorType::Rgba8,
+            );
+            return if sink.failed {
+                RC_WRITE_REFUSED
+            } else if encoded.is_err() {
+                RC_ENCODE_FAILED
+            } else {
+                RC_OK
+            };
+        }
         let encoded = (|| -> Result<(), png::EncodingError> {
             let mut enc = png::Encoder::new(&mut sink, view.width(), view.height());
             enc.set_color(png::ColorType::Rgba);
@@ -1639,6 +2691,231 @@ pub unsafe extern "C" fn lp_render_scene_png(
         }
     }))
     .unwrap_or(RC_PANIC)
+}
+
+/// Export the same scene as PNG, in paint order, with selectable positioned
+/// glyphs and bounded raster layers for boxes, SVG and decoded images.
+#[no_mangle]
+pub unsafe extern "C" fn lp_scene_pdf_layout(
+    renderer: *mut Renderer,
+    raw: *const BoxNode,
+    len: usize,
+    width: f32,
+    height: f32,
+    print_background: bool,
+    out: *mut LpLayout,
+) -> *mut LayoutHandle {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if renderer.is_null()
+            || out.is_null()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 1.0
+            || height < 1.0
+        {
+            return std::ptr::null_mut();
+        }
+        let viewport = Size { width, height };
+        let Some(nodes) = nodes_from_ffi(raw, len, viewport) else {
+            eprintln!("pdf scene: invalid capture buffers ({} boxes)", len);
+            return std::ptr::null_mut();
+        };
+        let renderer = &mut *renderer;
+        let mut scene = Scene::new(nodes);
+        let (root, content_height) = match scene.compute(renderer, viewport, 1.0) {
+            Ok(layout) => layout,
+            Err(err) => {
+                eprintln!("pdf scene: CSS layout failed: {:?}", err);
+                return std::ptr::null_mut();
+            }
+        };
+        let bounds = Rect::from_xywh(
+            0.0,
+            0.0,
+            width,
+            content_height.max(height.ceil() as u32) as f32,
+        )
+        .unwrap();
+        let placements = scene.placements(root, 1.0, 0.0, 0.0, bounds);
+        let mut h = LayoutHandle::export(&[], content_height as f32, &renderer.fallbacks);
+        let mut total_pixels = 0u64;
+        for p in placements {
+            let p = scene.canvas_placement(p, bounds);
+            let item = &scene.items[p.item];
+            let node = &scene.nodes[item.source];
+            if !node.visual.visible || node.visual.opacity <= 0.0 {
+                continue;
+            }
+            let text = item.text;
+            let opacity = node.visual.opacity;
+            let mut paint = LAYOUT_NONE;
+            if !item.anonymous
+                && (node.kind == 2
+                    || node.kind == 3
+                    || (print_background && node.visual.background[3] > 0)
+                    || (print_background
+                        && node.visual.gradient.is_some()
+                        && !node.visual.clip_text)
+                    || node.visual.border_colors.iter().any(|c| c[3] > 0))
+            {
+                if let Some(rect) = Rect::from_xywh(p.x, p.y, p.w, p.h)
+                    .and_then(|r| r.intersect(&p.clip))
+                    .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+                {
+                    let x = rect.left().floor();
+                    let y = rect.top().floor();
+                    let w = (rect.right().ceil() - x) as u32;
+                    let ph = (rect.bottom().ceil() - y) as u32;
+                    total_pixels += u64::from(w) * u64::from(ph);
+                    if w as u64 > MAX_RASTER_DIM
+                        || ph as u64 > MAX_RASTER_DIM
+                        || total_pixels > MAX_RASTER_PIXELS
+                    {
+                        eprintln!(
+                            "pdf scene: raster limit {}x{}, aggregate {} pixels",
+                            w, ph, total_pixels
+                        );
+                        return std::ptr::null_mut();
+                    }
+                    let Some(mut pixmap) = Pixmap::new(w, ph) else {
+                        eprintln!("pdf scene: cannot allocate {}x{} layer", w, ph);
+                        return std::ptr::null_mut();
+                    };
+                    let local_bounds = Rect::from_xywh(0.0, 0.0, w as f32, ph as f32).unwrap();
+                    let local = Placement {
+                        x: p.x - x,
+                        y: p.y - y,
+                        clip: Rect::from_ltrb(
+                            p.clip.left() - x,
+                            p.clip.top() - y,
+                            p.clip.right() - x,
+                            p.clip.bottom() - y,
+                        )
+                        .unwrap(),
+                        ..p
+                    };
+                    scene.paint_placement(
+                        renderer,
+                        local,
+                        &mut pixmap,
+                        local_bounds,
+                        1.0,
+                        false,
+                        print_background,
+                        false,
+                    );
+                    let mut rgb = Vec::with_capacity(w as usize * ph as usize * 3);
+                    let mut alpha = Vec::with_capacity(w as usize * ph as usize);
+                    for pixel in pixmap.pixels() {
+                        let c = pixel.demultiply();
+                        rgb.extend_from_slice(&[c.red(), c.green(), c.blue()]);
+                        alpha.push(c.alpha());
+                    }
+                    paint = h.paints.len() as u32;
+                    h.paints.push(LpLayoutPaint {
+                        x,
+                        y,
+                        width: w,
+                        height: ph,
+                        rgb: rgb.as_ptr(),
+                        alpha: alpha.as_ptr(),
+                    });
+                    h.pixels.push((rgb, alpha));
+                }
+            }
+            let lines = h.lines.len() as u32;
+            let mut parts = Vec::new();
+            if let Some(t) = text {
+                let l = scene.tree.layout(scene.items[p.item].id).unwrap();
+                let text = &mut scene.texts[t];
+                let cw = (p.w - l.padding.left - l.padding.right - l.border.left - l.border.right)
+                    .max(0.0);
+                text.layout
+                    .break_all_lines(if text.nowrap { None } else { Some(cw + 0.01) });
+                text.layout.align(text.align, AlignmentOptions::default());
+                let runs_start = h.runs.len();
+                h.export_layout(
+                    &text.layout,
+                    p.x + l.padding.left + l.border.left,
+                    p.y + l.padding.top + l.border.top,
+                );
+                for r in &mut h.runs[runs_start..] {
+                    r.alpha = (r.alpha as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+                }
+                parts = text.source_parts.clone();
+            }
+            if paint == LAYOUT_NONE && h.lines.len() == lines as usize {
+                continue;
+            }
+            let spans: Vec<LpSpan> = parts
+                .iter()
+                .map(|(text, href)| LpSpan {
+                    text: text.as_ptr(),
+                    len: text.len(),
+                    href: href.as_ptr(),
+                    href_len: href.len(),
+                    flags: 0,
+                    color: 0,
+                    font_size: -1.0,
+                    font_weight: 0,
+                })
+                .collect();
+            h.source_blocks.push(LpBlock {
+                spans: spans.as_ptr(),
+                spans_len: spans.len(),
+                marker: b"".as_ptr(),
+                marker_len: 0,
+                kind: 0,
+                level: 0,
+                list_depth: 0,
+                quote_depth: 0,
+                flags: 0,
+                background: 0,
+                text_align: 0,
+            });
+            h.source_spans.push(spans);
+            h.source_text.push(parts);
+            h.blocks.push(LpLayoutBlock {
+                x: p.x,
+                y: p.y,
+                quote_x: 0.0,
+                lines,
+                lines_len: h.lines.len() as u32 - lines,
+                marker_line: LAYOUT_NONE,
+                kind: 0,
+                quote_bars: 0,
+                paint,
+                clip_x: p.clip.left(),
+                clip_y: p.clip.top(),
+                clip_w: p.clip.width(),
+                clip_h: p.clip.height(),
+            });
+        }
+        // Font buffers and fallback names have renderer lifetime, as in lp_layout_new.
+        for f in &mut h.fonts {
+            if let Some(fb) = renderer
+                .fallbacks
+                .iter()
+                .find(|fb| fb.data == f.data && fb.index == f.index)
+            {
+                f.name = fb.name.as_ptr();
+                f.name_len = fb.name.len();
+                f.mono = fb.mono as u8;
+            }
+        }
+        let h = std::boxed::Box::new(h);
+        *out = h.view();
+        std::boxed::Box::into_raw(h)
+    }))
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic");
+        eprintln!("pdf scene: panic: {}", message);
+        std::ptr::null_mut()
+    })
 }
 
 // ABI metadata is checked by the Zig test runner before any capture buffers
@@ -1691,6 +2968,10 @@ pub unsafe extern "C" fn lp_scene_rect_abi(out: *mut u32) {
         offset_of!(SceneRect, css_height),
         offset_of!(SceneRect, flags),
         offset_of!(SceneRect, order),
+        offset_of!(SceneRect, content_x),
+        offset_of!(SceneRect, content_y),
+        offset_of!(SceneRect, content_width),
+        offset_of!(SceneRect, content_height),
     ]
     .map(|n| n as u32);
     std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
@@ -1699,6 +2980,63 @@ pub unsafe extern "C" fn lp_scene_rect_abi(out: *mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_calc_works_inside_min_lengths() {
+        let viewport = Size {
+            width: 1280.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            length("min(370px, calc(100vw - 32px))", 16.0, 16.0, viewport).as_deref(),
+            Some("370px")
+        );
+        assert_eq!(
+            length("min(600px, calc(100vh - 110px))", 16.0, 16.0, viewport).as_deref(),
+            Some("600px")
+        );
+        assert_eq!(
+            length("min(370px, calc(100vw - 1200px))", 16.0, 16.0, viewport).as_deref(),
+            Some("80px")
+        );
+    }
+
+    #[test]
+    fn coincident_gradient_stops_keep_their_hard_edge() {
+        let gradient = Gradient::parse("linear-gradient(90deg,red 50%,blue 50%)", [0; 4]).unwrap();
+        let area = Rect::from_xywh(0.0, 0.0, 100.0, 10.0).unwrap();
+        let mut pixels = Pixmap::new(100, 10).unwrap();
+        let paint = Paint {
+            shader: gradient.shader(area, 1.0, [0; 4]).unwrap(),
+            ..Default::default()
+        };
+        pixels.fill_rect(area, &paint, Transform::identity(), None);
+        assert_eq!(
+            (pixels.pixels()[510].red(), pixels.pixels()[510].blue()),
+            (255, 0)
+        );
+        assert_eq!(
+            (pixels.pixels()[590].red(), pixels.pixels()[590].blue()),
+            (0, 255)
+        );
+    }
+
+    #[test]
+    fn gradient_positions_split_only_at_css_top_level_whitespace() {
+        let expected =
+            Gradient::parse("linear-gradient(rgb(1, 2, 3) 0%,blue 100%)", [0; 4]).unwrap();
+        for space in [" ", "\t", "\n", "\r", "\u{000c}"] {
+            let value = format!("linear-gradient(rgb(1, 2, 3){space}0%,blue{space}100%)");
+            assert_eq!(
+                Gradient::parse(&value, [0; 4]).unwrap().stops,
+                expected.stops
+            );
+        }
+        assert_eq!(
+            color("color-mix(in srgb,red\t25%,blue)", [0; 4]),
+            color("color-mix(in srgb,red 25%,blue)", [0; 4])
+        );
+    }
+
     #[test]
     fn studio_alpha_tokens_mix_in_srgb() {
         assert_eq!(
@@ -1825,6 +3163,45 @@ mod tests {
         assert_eq!(p.pixel(24, 49).unwrap().red(), 255);
         assert_eq!(p.pixel(135, 40).unwrap().green(), 255);
     }
+    #[test]
+    fn min_max_height_bounds_scrollable_group() {
+        let group = decls(&[
+            ("display", "grid"),
+            ("max-height", "min(42vh, 360px)"),
+            ("overflow-y", "auto"),
+        ]);
+        let content = decls(&[("height", "600px")]);
+        let boxes = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &group),
+            raw(1, 0, "div", "", &content),
+        ];
+        for (height, expected) in [(1000.0, 360.0), (400.0, 168.0)] {
+            let viewport = Size {
+                width: 600.0,
+                height,
+            };
+            let nodes = unsafe { nodes_from_ffi(boxes.as_ptr(), boxes.len(), viewport) }.unwrap();
+            let mut scene = Scene::new(nodes);
+            let mut renderer = Renderer::new(&[]);
+            let (root, _) = scene.compute(&mut renderer, viewport, 1.0).unwrap();
+            let mut rects = vec![SceneRect::default(); boxes.len()];
+            scene.rects(root, &mut rects);
+            assert_eq!(rects[1].height, expected, "viewport height {height}");
+            assert_eq!(rects[1].client_height, expected);
+            assert_eq!(rects[1].scroll_height, 600.0);
+        }
+        for value in ["min()", "min(42vh,)", "min(42vh, nope)", "min(42vh, NaNpx)", "min(42vh,360)", "min(1.2,1.5)"] {
+            let invalid = decls(&[("max-height", value)]);
+            let raw = vec![
+                raw(0, 0, "document", "", &[]),
+                raw(0, 0, "div", "", &invalid),
+            ];
+            let (scene, _, _) = scene(&raw);
+            assert_eq!(scene.nodes[1].style.max_size.height, LengthPercentageAuto::AUTO, "{value}");
+        }
+    }
+
     #[test]
     fn intrinsic_text_does_not_wrap_after_measurement() {
         let flex = decls(&[("display", "flex"), ("justify-content", "space-between")]);
@@ -2133,5 +3510,39 @@ mod tests {
         assert_eq!(p.pixel(310, 20).unwrap().green(), 255);
         assert_eq!(p.pixel(10, 135).unwrap().blue(), 255);
         assert_eq!(p.pixel(10, 135).unwrap().green(), 128);
+    }
+
+    #[test]
+    fn iframe_fixed_pixels_skip_only_own_document_scroll() {
+        let ancestor = decls(&[("position", "absolute"), ("left", "20px"), ("top", "30px"),
+            ("width", "220px"), ("height", "100px"), ("overflow-x", "hidden"), ("overflow-y", "hidden")]);
+        let frame = decls(&[("position", "absolute"), ("left", "10px"), ("top", "40px"),
+            ("width", "200px"), ("height", "120px"), ("overflow-x", "hidden"), ("overflow-y", "hidden")]);
+        let fixed = decls(&[("position", "fixed"), ("left", "10px"), ("top", "10px"),
+            ("width", "30px"), ("height", "20px"), ("background-color", "red")]);
+        let normal = decls(&[("position", "absolute"), ("left", "70px"), ("top", "80px"),
+            ("width", "30px"), ("height", "20px"), ("background-color", "blue")]);
+        let nested = decls(&[("position", "absolute"), ("left", "100px"), ("top", "60px"),
+            ("width", "60px"), ("height", "50px"), ("overflow-x", "hidden"), ("overflow-y", "hidden")]);
+        let nested_fixed = decls(&[("position", "fixed"), ("left", "5px"), ("top", "5px"),
+            ("width", "10px"), ("height", "10px"), ("background-color", "lime")]);
+        let clipped = decls(&[("position", "fixed"), ("left", "10px"), ("top", "95px"),
+            ("width", "30px"), ("height", "20px"), ("background-color", "red")]);
+        let mut raw = vec![raw(0, 0, "document", "", &[]), raw(0, 0, "div", "", &ancestor),
+            raw(1, 4, "document", "", &frame), raw(2, 0, "div", "", &fixed),
+            raw(2, 0, "div", "", &normal), raw(2, 4, "document", "", &nested),
+            raw(5, 0, "div", "", &nested_fixed), raw(2, 0, "div", "", &clipped)];
+        raw[1].scroll_y = 20.0;
+        raw[2].scroll_y = 50.0;
+        raw[5].scroll_y = 15.0;
+        let (mut scene, mut renderer, root) = scene(&raw);
+        let mut pixels = Pixmap::new(600, 400).unwrap();
+        pixels.fill(Color::WHITE);
+        scene.paint_scrolled(&mut renderer, root, &mut pixels, 1.0, 0.0, 10.0);
+        let rgb = |x, y| { let p = pixels.pixel(x, y).unwrap(); (p.red(), p.green(), p.blue()) };
+        assert_eq!(rgb(45, 55), (255, 0, 0));
+        assert_eq!(rgb(105, 75), (0, 0, 255));
+        assert_eq!(rgb(137, 57), (0, 255, 0));
+        assert_eq!(rgb(45, 140), (255, 255, 255));
     }
 }

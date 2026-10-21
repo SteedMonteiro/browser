@@ -61,6 +61,14 @@ pub const GlobalScope = union(enum) {
         }
     }
 
+    // A dedicated worker is retained until its parent frame is torn down.
+    pub fn isClosedWorker(self: GlobalScope) bool {
+        return switch (self) {
+            .frame => false,
+            .worker => |worker| worker.isClosedDedicated(),
+        };
+    }
+
     pub fn session(self: GlobalScope) *Session {
         return switch (self) {
             inline else => |g| g._session,

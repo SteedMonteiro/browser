@@ -152,6 +152,7 @@ const ClassifyOpts = struct {
 
 /// How `node` renders, or null when it doesn't.
 pub fn classify(self: *const RenderTree, node: *Node, opts: ClassifyOpts) ?Child {
+    if (Element.Html.Details.isHiddenChild(node)) return null;
     if (node.is(Element)) |el| {
         const d = self.display(el, opts.slotted) orelse return null;
         return .{ .node = node, .what = .{ .element = d }, .separated = false };
@@ -196,6 +197,7 @@ fn display(self: *const RenderTree, el: *Element, is_slotted: bool) ?StyleManage
 /// The element's own display when it renders; null when it doesn't. Own
 /// state only: ancestors are handled by not descending into them.
 fn visibleDisplay(el: *Element, frame: *Frame, visual: bool) ?StyleManager.Display {
+    if (Element.Html.Details.isHiddenChild(el.asNode())) return null;
     const tag = el.getTag();
     if (tag.isMetadata() or (!visual and tag == .svg)) {
         return null;
@@ -217,6 +219,7 @@ fn isVisibleElement(el: *Element, frame: *Frame) bool {
 }
 
 fn isSignificantText(node: *Node) bool {
+    if (Element.Html.Details.isHiddenChild(node)) return false;
     const text = node.is(Node.CData.Text) orelse return false;
     return !isAllWhitespace(text.ownData());
 }

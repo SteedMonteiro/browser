@@ -214,9 +214,10 @@ pub const RGBA = packed struct(u32) {
     }
 
     /// Parses the given color.
-    /// Currently we only parse hex colors and named colors; other variants
-    /// require CSS evaluation.
+    /// Color functions are resolved by CSS evaluation except display-p3, which
+    /// is needed by the native screenshot renderer.
     pub fn parse(input: []const u8) !RGBA {
+        if (parseDisplayP3(input)) |p3| return p3;
         if (!isHexColor(input)) {
             // Try named colors.
             return find(input) orelse return error.Invalid;
@@ -255,6 +256,54 @@ pub const RGBA = packed struct(u32) {
             },
             else => return error.Invalid,
         }
+    }
+
+    fn parseDisplayP3(input: []const u8) ?RGBA {
+        if (!std.ascii.startsWithIgnoreCase(input, "color(") or !std.mem.endsWith(u8, input, ")")) return null;
+        const body = std.mem.trim(u8, input[6 .. input.len - 1], &std.ascii.whitespace);
+        const slash = std.mem.indexOfScalar(u8, body, '/');
+        const coordinates = std.mem.trim(u8, if (slash) |i| body[0..i] else body, &std.ascii.whitespace);
+        const alpha_value = if (slash) |i| std.mem.trim(u8, body[i + 1 ..], &std.ascii.whitespace) else null;
+        if (alpha_value) |alpha| {
+            if (alpha.len == 0 or std.mem.indexOfScalar(u8, alpha, '/') != null) return null;
+        }
+
+        var tokens = std.mem.tokenizeAny(u8, coordinates, &std.ascii.whitespace);
+        if (!std.ascii.eqlIgnoreCase(tokens.next() orelse return null, "display-p3")) return null;
+        var p3: [3]f64 = undefined;
+        for (&p3) |*channel| channel.* = parseColorComponent(tokens.next() orelse return null) orelse return null;
+        if (tokens.next() != null) return null;
+
+        const linear = .{
+            srgbLinear(p3[0]) * 1.2249401763 - srgbLinear(p3[1]) * 0.2249401763,
+            -srgbLinear(p3[0]) * 0.0420569554 + srgbLinear(p3[1]) * 1.0420569554,
+            -srgbLinear(p3[0]) * 0.0196375546 - srgbLinear(p3[1]) * 0.0786360456 + srgbLinear(p3[2]) * 1.0982736006,
+        };
+        const alpha = std.math.clamp(parseColorComponent(alpha_value orelse "1") orelse return null, 0, 1);
+        return .{
+            .r = srgbByte(linear.@"0"),
+            .g = srgbByte(linear.@"1"),
+            .b = srgbByte(linear.@"2"),
+            .a = @intFromFloat(@round(alpha * 255)),
+        };
+    }
+
+    fn parseColorComponent(token: []const u8) ?f64 {
+        const percent = std.mem.endsWith(u8, token, "%");
+        const number = std.fmt.parseFloat(f64, if (percent) token[0 .. token.len - 1] else token) catch return null;
+        if (!std.math.isFinite(number)) return null;
+        return if (percent) number / 100 else number;
+    }
+
+    fn srgbLinear(channel: f64) f64 {
+        if (channel <= 0.04045) return channel / 12.92;
+        return @exp(@log((channel + 0.055) / 1.055) * 2.4);
+    }
+
+    fn srgbByte(channel: f64) u8 {
+        const clamped = std.math.clamp(channel, 0, 1);
+        const encoded = if (clamped <= 0.0031308) clamped * 12.92 else 1.055 * @exp(@log(clamped) / 2.4) - 0.055;
+        return @intFromFloat(@round(encoded * 255));
     }
 
     /// By default, browsers prefer lowercase formatting.
@@ -296,3 +345,16 @@ pub const RGBA = packed struct(u32) {
         return @as(f32, @floatFromInt(self.a)) / 255;
     }
 };
+
+test "display-p3 colors convert to sRGB for native rendering" {
+    const gray = try RGBA.parse("color(display-p3 0.5 0.5 0.5)");
+    try std.testing.expectEqual(@as(u8, 128), gray.r);
+    try std.testing.expectEqual(@as(u8, 128), gray.g);
+    try std.testing.expectEqual(@as(u8, 128), gray.b);
+    try std.testing.expectEqual(@as(u8, 255), gray.a);
+
+    const translucent = try RGBA.parse("COLOR(display-p3 50% 50% 50% / 50%)");
+    try std.testing.expectEqual(gray.r, translucent.r);
+    try std.testing.expectEqual(@as(u8, 128), translucent.a);
+    try std.testing.expectError(error.Invalid, RGBA.parse("color(display-p3 nope 0 0)"));
+}

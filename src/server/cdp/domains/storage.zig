@@ -100,10 +100,7 @@ const CookieSourceScheme = enum {
     Secure,
 };
 
-pub const CookiePartitionKey = struct {
-    topLevelSite: []const u8,
-    hasCrossSiteAncestor: bool,
-};
+pub const CookiePartitionKey = Cookie.PartitionKey;
 
 pub const CdpCookie = struct {
     name: []const u8,
@@ -170,12 +167,6 @@ pub fn setCdpCookies(cookie_jar: *CookieJar, params: []const CdpCookie) !usize {
 }
 
 fn buildCdpCookie(allocator: Allocator, param: CdpCookie) !Cookie {
-    // Silently ignore partitionKey since we don't support partitioned cookies (CHIPS).
-    // This allows Puppeteer's frame.setCookie() to work, which may send cookies with
-    // partitionKey as part of its cookie-setting workflow.
-    if (param.partitionKey != null) {
-        log.debug(.not_implemented, "partition key", .{ .src = "buildCdpCookie" });
-    }
     // Chrome's MakeCookieFromProtocolValues: an https url makes the cookie
     // Secure whatever `secure` says, and a `domain` overrides the url's host.
     // Only a domain with a leading dot is a Domain attribute; without one,
@@ -212,6 +203,7 @@ fn buildCdpCookie(allocator: Allocator, param: CdpCookie) !Cookie {
         .secure = secure,
         .http_only = param.httpOnly,
         .same_site = parseSameSite(param.sameSite),
+        .partition_key = param.partitionKey,
     }) catch |err| switch (err) {
         // Chrome refuses a cookie for a bad domain like any other bad field.
         error.InvalidDomain => error.InvalidCookie,
@@ -250,7 +242,7 @@ pub const CookieWriter = struct {
         if (self.urls) |urls| {
             for (self.cookies) |*cookie| {
                 for (urls) |*url| {
-                    if (cookie.appliesTo(url, .{ .same_site = true, .is_http = true, .kind = .navigation })) { // TBD same_site, should we compare to the pages url?
+                    if (cookie.appliesTo(url, .{ .same_site = true, .is_http = true, .kind = .navigation, .partition_key = cookie.partition_key })) { // TBD same_site, should we compare to the pages url?
                         try writeCookie(cookie, w);
                         break;
                     }
@@ -303,6 +295,11 @@ fn writeCookie(cookie: *const Cookie, w: anytype) !void {
                 .lax => try w.write("Lax"),
                 .strict => try w.write("Strict"),
             }
+        }
+
+        if (cookie.partition_key) |key| {
+            try w.objectField("partitionKey");
+            try w.write(key);
         }
 
         // TODO experimentals

@@ -74,6 +74,8 @@ _load_aborted: bool = false,
 _active_parser_aborted: bool = false,
 // Its frame navigated to another document: open/write are no-ops.
 _navigated_away: bool = false,
+_page_showing: bool = false,
+_visibility_hidden: bool = false,
 // The iframe load event steps' flags: a document.open() while the element's
 // load event fires for this document mutes its later ones.
 _iframe_load_in_progress: bool = false,
@@ -83,6 +85,7 @@ _elements_by_id: std.StringHashMapUnmanaged(*Element) = .empty,
 // Track IDs that were removed from the map - they might have duplicates in the tree
 _removed_ids: std.StringHashMapUnmanaged(void) = .empty,
 _active_element: ?*Element = null,
+_keyboard_focus: bool = true,
 _style_sheets: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
@@ -91,6 +94,7 @@ _script_created_parser: ?Parser.Streaming = null,
 _close_requested: bool = false,
 _adopted_style_sheets: ?js.Object.Global = null,
 _selection: Selection = .{ ._rc = .init(1) },
+_selection_change_pending: bool = false,
 // Ordered stack of currently-showing popovers
 _open_popovers: std.ArrayList(*Element) = .empty,
 
@@ -283,6 +287,7 @@ fn getCookie(self: *Document, frame: *Frame) ![]const u8 {
         .is_http = false,
         .kind = .subresource,
         .origin_url = frame.siteForCookies(),
+        .partition_key = try frame._http_owner.partitionKey(frame.local_arena),
     });
     return aw.written();
 }
@@ -294,7 +299,7 @@ pub fn setCookie(self: *Document, cookie_str: []const u8, frame: *Frame) ![]cons
     // we use the cookie jar's allocator to parse the cookie because it
     // outlives the frame's arena.
     const Cookie = @import("storage/Cookie.zig");
-    const c = Cookie.parse(frame._session.cookie_jar.allocator, frame.url, cookie_str) catch {
+    var c = Cookie.parse(frame._session.cookie_jar.allocator, frame.url, cookie_str) catch {
         // Invalid cookies should be silently ignored, not throw errors
         return "";
     };
@@ -306,6 +311,14 @@ pub fn setCookie(self: *Document, cookie_str: []const u8, frame: *Frame) ![]cons
         c.deinit();
         return ""; // SameSite cookies cannot be set from a cross-site context.
     }
+    const partition = frame._http_owner.partitionKey(frame.local_arena) catch |err| {
+        c.deinit();
+        return err;
+    };
+    c.bindPartition(partition) catch {
+        c.deinit();
+        return "";
+    };
     try frame._session.cookie_jar.add(c, lp.datetime.timestamp(.real), false);
     return cookie_str;
 }
@@ -487,7 +500,7 @@ pub fn extent(self: *Document) Extent {
 pub fn scrollSize(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
     const size = self.extent();
-    const viewport = frame.page.getViewport();
+    const viewport = frame.getViewport();
     return .{
         .width = @max(size.width, @as(f64, @floatFromInt(viewport.width))),
         .height = @max(size.height, @as(f64, @floatFromInt(viewport.height))),
@@ -758,6 +771,12 @@ pub fn getActiveElement(self: *Document) ?*Element {
 
 /// Focus takes part in the cascade (`:focus`, `:focus-within`), so every write
 /// to `_active_element` has to go through here to stamp the style version.
+pub fn setKeyboardFocus(self: *Document, keyboard: bool, frame: *Frame) void {
+    if (self._keyboard_focus == keyboard) return;
+    self._keyboard_focus = keyboard;
+    frame.styleChanged();
+}
+
 pub fn setActiveElement(self: *Document, element: ?*Element, frame: *Frame) void {
     if (self._active_element == element) {
         return;
@@ -900,7 +919,7 @@ pub fn elementFromVerticalPoint(self: *Document, y: f64, frame: *Frame) !?*Eleme
 
 fn elementFromPointImpl(self: *Document, x: f64, y: f64, ignore_x: bool, _: *Frame) !?*Element {
     const owner = self._frame orelse return null;
-    const viewport = owner.page.getViewport();
+    const viewport = owner.getViewport();
     if (y < 0 or y >= @as(f64, @floatFromInt(viewport.height)) or (!ignore_x and (x < 0 or x >= @as(f64, @floatFromInt(viewport.width))))) return null;
     return (try screenshot.geometryFor(owner)).hitTest(x, y, ignore_x, owner);
 }
@@ -1691,8 +1710,16 @@ pub const JsApi = struct {
     pub const lastElementChild = bridge.accessor(Document.getLastElementChild, null, .{});
     pub const childElementCount = bridge.accessor(Document.getChildElementCount, null, .{});
     pub const adoptedStyleSheets = bridge.accessor(Document.getAdoptedStyleSheets, Document.setAdoptedStyleSheets, .{});
-    pub const hidden = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const visibilityState = bridge.property("visible", .{ .template = false, .readonly = true });
+    pub const hidden = bridge.accessor(struct {
+        fn get(self: *const Document) bool {
+            return self._visibility_hidden;
+        }
+    }.get, null, .{});
+    pub const visibilityState = bridge.accessor(struct {
+        fn get(self: *const Document) []const u8 {
+            return if (self._visibility_hidden) "hidden" else "visible";
+        }
+    }.get, null, .{});
     pub const defaultView = bridge.accessor(struct {
         fn defaultView(self: *const Document) ?*@import("Window.zig") {
             const frame = self._frame orelse return null;

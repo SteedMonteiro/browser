@@ -84,9 +84,11 @@ const EventListeners = struct {
     frame_child_frame_detached: List = .{},
     frame_dom_content_loaded: List = .{},
     frame_loaded: List = .{},
+    frame_contentful_paint: List = .{},
     http_request_fail: List = .{},
     http_request_start: List = .{},
     http_request_intercept: List = .{},
+    websocket_request_intercept: List = .{},
     http_request_done: List = .{},
     http_request_auth_required: List = .{},
     http_response_intercept: List = .{},
@@ -119,9 +121,11 @@ const Events = union(enum) {
     frame_child_frame_detached: *const FrameChildFrameDetached,
     frame_dom_content_loaded: *const FrameDOMContentLoaded,
     frame_loaded: *const FrameLoaded,
+    frame_contentful_paint: *const FrameContentfulPaint,
     http_request_fail: *const RequestFail,
     http_request_start: *const RequestStart,
     http_request_intercept: *const RequestIntercept,
+    websocket_request_intercept: *const WebSocketRequestIntercept,
     http_request_auth_required: *const RequestAuthRequired,
     http_response_intercept: *const ResponseIntercept,
     http_request_served_from_cache: *const RequestServedFromCache,
@@ -229,6 +233,12 @@ pub const FrameDOMContentLoaded = struct {
     timestamp: u64,
 };
 
+pub const FrameContentfulPaint = struct {
+    frame_id: u32,
+    loader_id: u32,
+    timestamp: f64,
+};
+
 pub const FrameLoaded = struct {
     req_id: u32,
     frame_id: u32,
@@ -243,6 +253,11 @@ pub const RequestStart = struct {
 
 pub const RequestIntercept = struct {
     transfer: *Transfer,
+    wait_for_interception: *bool,
+};
+
+pub const WebSocketRequestIntercept = struct {
+    socket: *@import("browser/webapi/net/WebSocket.zig"),
     wait_for_interception: *bool,
 };
 
@@ -315,6 +330,7 @@ pub const CookieChanged = struct {
     secure: bool,
     http_only: bool,
     same_site: Cookie.SameSite,
+    partition_key: ?Cookie.PartitionKey = null,
 
     pub const Kind = enum { changed, deleted };
 };

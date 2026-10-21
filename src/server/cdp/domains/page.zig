@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 pub fn processMessage(cmd: *CDP.Command) !void {
     const action = std.meta.stringToEnum(enum {
         enable,
+        disable,
         getFrameTree,
         getNavigationHistory,
         setLifecycleEventsEnabled,
@@ -58,7 +59,11 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .enable => return cmd.sendResult(null, .{}),
+        .enable, .disable => {
+            const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+            try bc.pageEnable(cmd.input.session_id, action == .enable);
+            return cmd.sendResult(null, .{});
+        },
         .getFrameTree => return getFrameTree(cmd),
         .getNavigationHistory => return getNavigationHistory(cmd),
         .setLifecycleEventsEnabled => return setLifecycleEventsEnabled(cmd),
@@ -113,15 +118,14 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
 
     if (params.enabled == false) {
-        bc.lifecycleEventsDisable();
+        try bc.lifecycleEventsEnable(cmd.input.session_id, false);
         return cmd.sendResult(null, .{});
     }
 
     // Enable lifecycle events.
-    try bc.lifecycleEventsEnable();
+    try bc.lifecycleEventsEnable(cmd.input.session_id, true);
 
-    // When we enable lifecycle events, we must dispatch events for all
-    // attached targets.
+    // Replay current lifecycle state only to the channel enabling it.
     const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
 
     switch (frame._load_state) {
@@ -136,8 +140,8 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const loader_id = &id.toLoaderId(frame._loader_id);
 
             const now = lp.datetime.timestamp(.boot);
-            try sendPageLifecycle(bc, "DOMContentLoaded", now, frame_id, loader_id);
-            try sendPageLifecycle(bc, "load", now, frame_id, loader_id);
+            try sendCommandLifecycle(cmd, "DOMContentLoaded", now, frame_id, loader_id);
+            try sendCommandLifecycle(cmd, "load", now, frame_id, loader_id);
 
             // Dispatch network events only for complete page, ie. w/ real nav
             // done.
@@ -147,10 +151,10 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
                 const http_buffered = http_client.dispatch_count;
                 const total_network_activity = http_active + http_buffered + http_client.intercepted;
                 if (frame._notified_network_almost_idle.check(total_network_activity <= 2)) {
-                    try sendPageLifecycle(bc, "networkAlmostIdle", now, frame_id, loader_id);
+                    try sendCommandLifecycle(cmd, "networkAlmostIdle", now, frame_id, loader_id);
                 }
                 if (frame._notified_network_idle.check(total_network_activity == 0)) {
-                    try sendPageLifecycle(bc, "networkIdle", now, frame_id, loader_id);
+                    try sendCommandLifecycle(cmd, "networkIdle", now, frame_id, loader_id);
                 }
             }
         },
@@ -360,6 +364,7 @@ fn navigate(cmd: *CDP.Command) !void {
     const opts: Frame.NavigateOpts = .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = try navigationSession(bc, cmd),
         .kind = .{ .push = null },
         .referer = if (params.referrer) |source| try referrer.compute(frame.call_arena, policy, source, encoded_url) else null,
         .referrer_policy = policy,
@@ -428,6 +433,7 @@ fn doReload(cmd: *CDP.Command) !void {
     try session.initiateRootNavigation(frame._frame_id, reload_url, .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = try navigationSession(bc, cmd),
         .kind = .reload,
         .force = if (params) |p| p.ignoreCache orelse false else false,
         .method = if (prev_nav) |p| p.method else .GET,
@@ -506,6 +512,7 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
     const opts = Frame.NavigateOpts{
         .reason = .history,
         .cdp_id = cmd.input.id,
+        .cdp_session_id = try navigationSession(bc, cmd),
         .kind = .{ .traverse = idx },
     };
 
@@ -514,6 +521,21 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
     }
 
     try session.initiateRootNavigation(frame._frame_id, url, opts);
+}
+
+// Use the attached session's arena-owned id, not the command input buffer.
+fn navigationSession(bc: *CDP.BrowserContext, cmd: *const CDP.Command) ![]const u8 {
+    const session_id = cmd.input.session_id orelse bc.session_id orelse return error.SessionIdNotLoaded;
+    const attached = bc.attached_sessions.get(session_id) orelse return error.SessionNotAttached;
+    return attached.id;
+}
+
+fn navigationReply(bc: *CDP.BrowserContext, opts: Frame.NavigatedOpts, result: anytype) !void {
+    const input_id = opts.cdp_id orelse return;
+    const session_id = opts.cdp_session_id orelse bc.session_id orelse return;
+    // A late response belongs to its departed sender, never its replacement.
+    if (!bc.attached_sessions.contains(session_id)) return;
+    try bc.cdp.sendJSON(.{ .id = input_id, .result = result, .sessionId = session_id }, .{});
 }
 
 pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNavigate) !void {
@@ -548,14 +570,14 @@ pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNa
     };
     if (reason_) |reason| {
         if (event.opts.reason != .initialFrameNavigation) {
-            try cdp.sendEvent("Page.frameScheduledNavigation", .{
+            try cdp.sendTargetEvent("Page.frameScheduledNavigation", .{
                 .frameId = frame_id,
                 .delay = 0,
                 .reason = reason,
                 .url = event.url,
             }, .{ .session_id = session_id });
         }
-        try cdp.sendEvent("Page.frameRequestedNavigation", .{
+        try cdp.sendTargetEvent("Page.frameRequestedNavigation", .{
             .frameId = frame_id,
             .reason = reason,
             .url = event.url,
@@ -564,7 +586,7 @@ pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNa
     }
 
     // frameStartedNavigating event
-    try cdp.sendEvent("Page.frameStartedNavigating", .{
+    try cdp.sendTargetEvent("Page.frameStartedNavigating", .{
         .frameId = frame_id,
         .url = event.url,
         .loaderId = loader_id,
@@ -572,7 +594,7 @@ pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNa
     }, .{ .session_id = session_id });
 
     // frameStartedLoading event
-    try cdp.sendEvent("Page.frameStartedLoading", .{
+    try cdp.sendTargetEvent("Page.frameStartedLoading", .{
         .frameId = frame_id,
     }, .{ .session_id = session_id });
 }
@@ -631,18 +653,11 @@ pub fn frameCreated(bc: *CDP.BrowserContext, frame: *Frame) !void {
 // an errorText (Chrome semantics: "present if and only if navigation has
 // failed") so the client isn't left waiting on the command id forever.
 pub fn frameNavigateFailed(bc: *CDP.BrowserContext, event: *const Notification.FrameNavigateFailed) !void {
-    const session_id = bc.session_id orelse return;
-
-    const input_id = event.opts.cdp_id orelse return;
-    try bc.cdp.sendJSON(.{
-        .id = input_id,
-        .result = .{
-            .frameId = &id.toFrameId(event.frame_id),
-            .loaderId = &id.toLoaderId(event.loader_id),
-            .errorText = network.errorText(event.err),
-        },
-        .sessionId = session_id,
-    }, .{});
+    try navigationReply(bc, event.opts, .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .loaderId = &id.toLoaderId(event.loader_id),
+        .errorText = network.errorText(event.err),
+    });
 }
 
 // Fired from Frame.deinit while the frame's JS is still alive.
@@ -658,13 +673,13 @@ pub fn frameChildFrameCreated(bc: *CDP.BrowserContext, event: *const Notificatio
     const cdp = bc.cdp;
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent("Page.frameAttached", .{
+    try cdp.sendTargetEvent("Page.frameAttached", .{
         .frameId = frame_id,
         .parentFrameId = &id.toFrameId(event.parent_id),
     }, .{ .session_id = session_id });
 
     if (bc.page_life_cycle_events) {
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
             .name = "init",
             .frameId = frame_id,
             .loaderId = &id.toLoaderId(event.loader_id),
@@ -675,7 +690,7 @@ pub fn frameChildFrameCreated(bc: *CDP.BrowserContext, event: *const Notificatio
 
 pub fn frameChildFrameDetached(bc: *CDP.BrowserContext, event: *const Notification.FrameChildFrameDetached) !void {
     const session_id = bc.session_id orelse return;
-    try bc.cdp.sendEvent("Page.frameDetached", .{
+    try bc.cdp.sendTargetEvent("Page.frameDetached", .{
         .frameId = &id.toFrameId(event.frame_id),
         .reason = "remove",
     }, .{ .session_id = session_id });
@@ -696,19 +711,10 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // the frameStartedLoading, but before any lifecycleEvent. So we
     // unfortunately have to put the input_id ito the NavigateOpts which gets
     // passed back into the notification.
-    if (event.opts.cdp_id) |input_id| {
-        try cdp.sendJSON(.{
-            .id = input_id,
-            .result = .{
-                .frameId = frame_id,
-                .loaderId = loader_id,
-            },
-            .sessionId = session_id,
-        }, .{});
-    }
+    try navigationReply(bc, event.opts, .{ .frameId = frame_id, .loaderId = loader_id });
 
     if (bc.page_life_cycle_events) {
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
             .name = "init",
             .frameId = frame_id,
             .loaderId = loader_id,
@@ -729,7 +735,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     };
 
     if (reason_ != null) {
-        try cdp.sendEvent("Page.frameClearedScheduledNavigation", .{
+        try cdp.sendTargetEvent("Page.frameClearedScheduledNavigation", .{
             .frameId = frame_id,
         }, .{ .session_id = session_id });
     }
@@ -747,7 +753,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // context, causing Puppeteer's frame.evaluate()/frame.content() to hang
     // forever.
     if (is_root_frame) {
-        try cdp.sendEvent("Runtime.executionContextsCleared", null, .{ .session_id = session_id });
+        try cdp.sendTargetEvent("Runtime.executionContextsCleared", null, .{ .session_id = session_id });
     }
 
     // Look up the actual navigated frame. For main frame navigations this is
@@ -758,7 +764,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     const frame = bc.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
 
     // frameNavigated event
-    try cdp.sendEvent("Page.frameNavigated", .{
+    try cdp.sendTargetEvent("Page.frameNavigated", .{
         .type = "Navigation",
         .frame = FrameWriter{ .bc = bc, .frame = frame },
     }, .{ .session_id = session_id });
@@ -845,7 +851,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // The DOM.documentUpdated event must be send after the frameNavigated one.
     // chromedp client expects to receive the events is this order.
     // see https://github.com/chromedp/chromedp/issues/1558
-    try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
+    try cdp.sendTargetEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
 }
 
 pub fn frameNavigatedWithinDocument(bc: anytype, event: *const Notification.FrameNavigatedWithinDocument) !void {
@@ -857,7 +863,7 @@ pub fn frameNavigatedWithinDocument(bc: anytype, event: *const Notification.Fram
     // frameNavigated — we deliberately do NOT send Runtime.executionContextsCleared
     // or DOM.documentUpdated; doing so would invalidate the client's live
     // execution context ids and break Puppeteer's frame.evaluate().
-    try bc.cdp.sendEvent("Page.navigatedWithinDocument", .{
+    try bc.cdp.sendTargetEvent("Page.navigatedWithinDocument", .{
         .frameId = frame_id,
         .url = event.url,
         .navigationType = @tagName(event.navigation_type),
@@ -870,7 +876,7 @@ pub fn frameDOMContentLoaded(bc: anytype, event: *const Notification.FrameDOMCon
     const timestamp = event.timestamp;
     var cdp = bc.cdp;
 
-    try cdp.sendEvent(
+    try cdp.sendTargetEvent(
         "Page.domContentEventFired",
         .{ .timestamp = timestamp },
         .{ .session_id = session_id },
@@ -879,7 +885,7 @@ pub fn frameDOMContentLoaded(bc: anytype, event: *const Notification.FrameDOMCon
     if (bc.page_life_cycle_events) {
         const frame_id = &id.toFrameId(event.frame_id);
         const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
             .timestamp = timestamp,
             .name = "DOMContentLoaded",
             .frameId = frame_id,
@@ -895,7 +901,7 @@ pub fn frameLoaded(bc: anytype, event: *const Notification.FrameLoaded) !void {
 
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent(
+    try cdp.sendTargetEvent(
         "Page.loadEventFired",
         .{ .timestamp = timestamp },
         .{ .session_id = session_id },
@@ -905,7 +911,7 @@ pub fn frameLoaded(bc: anytype, event: *const Notification.FrameLoaded) !void {
 
     if (bc.page_life_cycle_events) {
         const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
             .timestamp = timestamp,
             .name = "load",
             .frameId = frame_id,
@@ -913,8 +919,19 @@ pub fn frameLoaded(bc: anytype, event: *const Notification.FrameLoaded) !void {
         }, .{ .session_id = session_id });
     }
 
-    return cdp.sendEvent("Page.frameStoppedLoading", .{
+    return cdp.sendTargetEvent("Page.frameStoppedLoading", .{
         .frameId = frame_id,
+    }, .{ .session_id = session_id });
+}
+
+pub fn frameContentfulPaint(bc: *CDP.BrowserContext, event: *const Notification.FrameContentfulPaint) !void {
+    if (!bc.page_life_cycle_events) return;
+    const session_id = bc.session_id orelse return;
+    return bc.cdp.sendTargetEvent("Page.lifecycleEvent", .{
+        .name = "firstContentfulPaint",
+        .frameId = &id.toFrameId(event.frame_id),
+        .loaderId = &id.toLoaderId(event.loader_id),
+        .timestamp = event.timestamp,
     }, .{ .session_id = session_id });
 }
 
@@ -926,12 +943,17 @@ pub fn frameNetworkAlmostIdle(bc: *CDP.BrowserContext, event: *const Notificatio
     return sendPageLifecycle(bc, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
+fn sendCommandLifecycle(cmd: *CDP.Command, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    return bc.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{ .name = name, .frameId = frame_id, .loaderId = loader_id, .timestamp = timestamp }, .{ .session_id = cmd.input.session_id orelse bc.session_id });
+}
+
 fn sendPageLifecycle(bc: *CDP.BrowserContext, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
     const session_id = bc.session_id orelse return;
 
-    return bc.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
+    return bc.cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
         .name = name,
         .frameId = frame_id,
         .loaderId = loader_id,
@@ -969,7 +991,7 @@ pub fn javascriptDialogOpening(bc: anytype, event: *const Notification.Javascrip
     const session_id = bc.session_id orelse return;
     var cdp = bc.cdp;
 
-    try cdp.sendEvent("Page.javascriptDialogOpening", .{
+    try cdp.sendTargetEvent("Page.javascriptDialogOpening", .{
         .url = event.url,
         .message = event.message,
         .type = event.dialog_type,
@@ -1084,11 +1106,13 @@ fn captureScreenshot(cmd: *CDP.Command) !void {
     const params = try cmd.params(Params) orelse Params{};
 
     const format = params.format orelse "png";
-    if (!std.mem.eql(u8, format, "png")) {
+    if (!std.mem.eql(u8, format, "png") and !std.mem.eql(u8, format, "webp")) {
         log.debug(.not_implemented, "Page.captureScreenshot params", .{ .format = format });
         return cmd.sendError(-32000, "unsupported screenshot format.", .{});
     }
-    if (params.quality != null) {
+    if (params.quality) |quality| if (quality > 100) return cmd.sendError(-32602, "quality must be in [0, 100]", .{});
+    // CDP defines quality for JPEG only; WebP is encoded losslessly.
+    if (params.quality != null and !std.mem.eql(u8, format, "webp")) {
         log.debug(.not_implemented, "Page.captureScreenshot params", .{ .quality = params.quality });
     }
 
@@ -1097,6 +1121,9 @@ fn captureScreenshot(cmd: *CDP.Command) !void {
     const viewport = cmd.cdp.browser.getViewport();
 
     var opts: lp.screenshot.Opts = .fromViewport(viewport, params.captureBeyondViewport orelse false);
+    opts.trace = .{ .request = cmd.input.id, .channel = cmd.input.session_id, .connection = @intCast(cmd.cdp.link.socket) };
+    errdefer lp.screenshot.traceCapture(opts.trace, "failed");
+    opts.format = if (std.mem.eql(u8, format, "webp")) .webp else .png;
     if (params.clip) |clip| {
         opts.clip = .{
             .x = @floatCast(clip.x),
@@ -1108,8 +1135,11 @@ fn captureScreenshot(cmd: *CDP.Command) !void {
     }
 
     // Prepared streams itself as base64 straight into the outgoing message.
+    lp.screenshot.traceCapture(opts.trace, "collect-start");
     const shot = try lp.screenshot.preparePng(cmd.arena, .{ .root = frame.window._document.asNode() }, opts, frame);
-    return cmd.sendResult(.{ .data = shot }, .{});
+    lp.screenshot.traceCapture(opts.trace, "collect-end");
+    try cmd.sendResult(.{ .data = shot }, .{});
+    lp.screenshot.traceCapture(opts.trace, "response-written");
 }
 
 fn printToPDF(cmd: *CDP.Command) !void {

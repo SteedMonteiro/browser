@@ -37,6 +37,7 @@ const log = lp.log;
 const Execution = js.Execution;
 
 const WebSocket = @This();
+const IpFilter = @import("../../../network/IpFilter.zig");
 
 pub const Proto = EventTarget;
 
@@ -56,6 +57,9 @@ _got_upgrade: bool = false,
 
 _conn: ?*http.Connection,
 _http_client: *HttpClient,
+_headers: []const http.Header = &.{},
+_approved_addresses: ?[]const []const u8 = null,
+_interception_cancel: ?struct { context: *anyopaque, id: u32, callback: *const fn (*anyopaque, u32, *WebSocket) void } = null,
 
 _owner_node: std.DoublyLinkedList.Node = .{},
 
@@ -172,6 +176,7 @@ pub fn init(url: []const u8, protocols: [][]const u8, exec: *const Execution) !*
         return error.SyntaxError;
     };
 
+    if (exec.js.global.isClosedWorker()) return error.InvalidStateError;
     const http_client = &exec.session.browser.http_client;
 
     const self = try exec._factory.eventTargetWithAllocator(arena.allocator(), WebSocket{
@@ -219,12 +224,79 @@ fn connect(self: *WebSocket, protocols: [][]const u8) !void {
         return error.BlockedPort;
     }
 
+    const allocator = arena.allocator();
+    var headers: std.ArrayList(http.Header) = .empty;
+    for (http_client.baselineHeaders()) |header| try headers.append(allocator, .{ .name = header.name, .value = header.value });
+    if (protocols.len > 0) try headers.append(allocator, .{ .name = "Sec-WebSocket-Protocol", .value = try std.mem.join(allocator, ", ", protocols) });
+    try headers.append(allocator, .{ .name = "Origin", .value = (try URL.getOrigin(allocator, exec.url.*)) orelse "null" });
+    self._headers = headers.items;
+    var paused = false;
+    exec.session.notification.dispatch(.websocket_request_intercept, &.{ .socket = self, .wait_for_interception = &paused });
+    if (paused) return;
+    if (http_client.network.config.requireNetworkInterception()) return error.NetworkDecisionRequired;
+    return self.connectPrepared();
+}
+
+pub fn requestUrl(self: *const WebSocket) []const u8 {
+    return self._url;
+}
+pub fn requestHeaders(self: *const WebSocket) []const http.Header {
+    return self._headers;
+}
+pub fn ownerFrameId(self: *const WebSocket) u32 {
+    return self._exec.frameId();
+}
+pub fn ownerPage(self: *const WebSocket) *Page {
+    return self._exec.page;
+}
+pub fn requiresNetworkDecision(self: *const WebSocket) bool {
+    return self._http_client.network.config.requireNetworkInterception();
+}
+
+pub fn continueHandshake(self: *WebSocket, headers: ?[]const http.Header, addresses: ?[]const []const u8) !void {
+    if (!self._active or self._ready_state != .connecting) return;
+    const allocator = self._arena.allocator();
+    if (addresses) |values| {
+        try IpFilter.validatePublicAddresses(values);
+        const owned = try allocator.alloc([]const u8, values.len);
+        for (values, 0..) |value, index| owned[index] = try allocator.dupe(u8, value);
+        self._approved_addresses = owned;
+    } else if (self.requiresNetworkDecision()) return error.NetworkDecisionRequired;
+    if (headers) |values| {
+        const owned = try allocator.alloc(http.Header, values.len);
+        for (values, 0..) |value, index| owned[index] = .{ .name = try allocator.dupe(u8, value.name), .value = try allocator.dupe(u8, value.value) };
+        self._headers = owned;
+    }
+    self.connectPrepared() catch |err| self.transportClosed(err);
+}
+
+pub fn denyHandshake(self: *WebSocket) void {
+    self.transportClosed(error.NetworkDecisionRefused);
+}
+
+fn cancelInterception(self: *WebSocket) void {
+    const cancel = self._interception_cancel orelse return;
+    self._interception_cancel = null;
+    cancel.callback(cancel.context, cancel.id, self);
+}
+
+fn connectPrepared(self: *WebSocket) !void {
+    const exec = self._exec;
+    const arena = self._arena;
+    const resolved_url = self._url;
+    const http_client = self._http_client;
+    const public_host = self.requiresNetworkDecision();
+    if (public_host and http_client.use_proxy) return error.PublicNetworkProxyUnsupported;
     const conn = http_client.network.newConnection() orelse {
         return error.NoFreeConnection;
     };
 
+    conn.transport = .{ .websocket = self };
     errdefer http_client.network.releaseConnection(conn);
 
+    try conn.setProxy(http_client.http_proxy);
+    // The strict callback below handles the origin's 101 upgrade, not CONNECT200.
+    try conn.suppressConnectHeaders();
     try conn.setURL(resolved_url);
     try conn.setConnectOnly(false);
 
@@ -232,22 +304,13 @@ fn connect(self: *WebSocket, protocols: [][]const u8) !void {
     try conn.setWriteCallback(receivedDataCallback);
     try conn.setHeaderCallback(receivedHeaderCallback);
 
+    if (public_host) try conn.approveNetwork(arena.allocator(), resolved_url, self._approved_addresses orelse return error.NetworkDecisionRequired);
+    try conn.setFollowLocation(false);
     const allocator = arena.allocator();
-    for (http_client.baselineHeaders()) |hdr| {
-        try conn.addHeader(allocator, hdr.name, hdr.value);
-    }
-    if (protocols.len > 0) {
-        try conn.addHeader(allocator, "Sec-WebSocket-Protocol", try std.mem.join(allocator, ", ", protocols));
-    }
-
-    {
-        // The upgrade is a browser-initiated HTTP request and must carry the
-        // document's origin (RFC 6455 §4.1). Origin-checking endpoints (CSRF
-        // protection on WS servers) reject upgrades that arrive without it.
-        // Non-tuple origins (about:blank, data:) serialize to "null", like
-        // Chrome sends for opaque origins.
-        const origin = (try URL.getOrigin(allocator, exec.url.*)) orelse "null";
-        try conn.addHeader(allocator, "Origin", origin);
+    for (self._headers) |header| {
+        // Origin and negotiated subprotocol remain native; continuation only supplies headers.
+        if (public_host and http.isMetadataHeader(header.name)) continue;
+        try conn.addHeader(allocator, header.name, header.value);
     }
 
     {
@@ -256,6 +319,7 @@ fn connect(self: *WebSocket, protocols: [][]const u8) !void {
             .is_http = true,
             .kind = .subresource,
             .origin_url = exec.siteForCookies(),
+            .partition_key = try exec.httpOwner().partitionKey(allocator),
         });
         if (buf.written().len > 0) {
             try buf.writer.writeByte(0);
@@ -311,6 +375,7 @@ pub fn asEventTarget(self: *WebSocket) *EventTarget {
 // we're being aborted internally (e.g. frame shutting down). Must not run
 // user JS: buffered events are dropped, not delivered.
 pub fn kill(self: *WebSocket) void {
+    self.cancelInterception();
     self.unlinkDispatch();
     self.clearEvents();
     self.deactivate();
@@ -431,6 +496,7 @@ fn deactivate(self: *WebSocket) void {
     if (!self._active) {
         return;
     }
+    self.cancelInterception();
     self._active = false;
     self.releaseTransport();
     self._exec.httpOwner().removeWS(self);
@@ -620,6 +686,7 @@ pub fn close(self: *WebSocket, code_: ?u16, reason_: ?[]const u8) !void {
         // Connection not yet established - fail it. The close event is
         // buffered like everything else; anything already received but
         // undelivered (open, messages) is dropped.
+        self.cancelInterception();
         self._ready_state = .closed;
         self._close_code = code;
         self._close_reason = try self._arena.dupe(u8, reason);
@@ -904,6 +971,9 @@ fn receivedHeaderCallback(buffer: [*]const u8, header_count: usize, buf_len: usi
         if (!self._got_101 or !self._got_upgrade) {
             return 0;
         }
+
+        // The HTTP handshake is bounded; an upgraded socket has no total lifetime limit.
+        conn.setTimeout(0) catch return 0;
 
         log.info(.websocket, "connected", .{ .url = self._url });
 

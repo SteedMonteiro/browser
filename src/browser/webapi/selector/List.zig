@@ -23,6 +23,7 @@ const Page = @import("../../Page.zig");
 const Frame = @import("../../Frame.zig");
 
 const Node = @import("../Node.zig");
+const Element = @import("../Element.zig");
 const ValidityState = @import("../element/html/ValidityState.zig");
 const Part = @import("Selector.zig").Part;
 const Selector = @import("Selector.zig");
@@ -594,7 +595,7 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, scope: *N
         .default => return false,
 
         // User interaction
-        .hover => return false,
+        .hover => return Frame.user_input.isHovered(el, frame),
         .active => return false,
         .focus => {
             const doc = node.ownerDocument(frame) orelse return false;
@@ -606,7 +607,11 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, scope: *N
             const active = doc._active_element orelse return false;
             return node.contains(active.asNode());
         },
-        .focus_visible => return false,
+        .focus_visible => {
+            const doc = node.ownerDocument(frame) orelse return false;
+            if (doc._active_element != el) return false;
+            return doc._keyboard_focus or el.isEditingHost() or el.is(Element.Html.Input) != null or el.is(Element.Html.TextArea) != null;
+        },
 
         // Link states. In a headless browser no link is ever visited, so
         // :link matches every hyperlink (a or area with an href attribute)

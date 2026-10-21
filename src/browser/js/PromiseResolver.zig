@@ -53,13 +53,19 @@ pub fn resolve(self: PromiseResolver, comptime source: []const u8, value: anytyp
 fn _resolve(self: PromiseResolver, value: anytype) !void {
     const local = self.local;
     const js_val = try local.zigValueToJs(value, .{});
+    if (try self.deferSettlement(js_val, false)) return;
+    try self.resolveValue(js_val);
+    self.local.runMicrotasks();
+}
 
+/// No deferral/checkpoint: for new immediate promises or deferred replay.
+/// Asynchronous page results must use resolve(), preserving suspension.
+pub fn resolveValue(self: PromiseResolver, value: js.Value) !void {
     var out: v8.MaybeBool = undefined;
-    v8.v8__Promise__Resolver__Resolve(self.handle, self.local.handle, js_val.handle, &out);
+    v8.v8__Promise__Resolver__Resolve(self.handle, self.local.handle, value.handle, &out);
     if (!out.has_value or !out.value) {
         return error.FailedToResolvePromise;
     }
-    local.runMicrotasks();
 }
 
 pub fn reject(self: PromiseResolver, comptime source: []const u8, value: anytype) void {
@@ -109,19 +115,55 @@ fn _reject(self: PromiseResolver, value: anytype) !void {
     const local = self.local;
     const js_val = try local.zigValueToJs(value, .{});
     try self.rejectValue(js_val);
-    local.runMicrotasks();
+    self.local.runMicrotasks();
 }
 
 /// Rejects with an already-built JS value, without running a microtask
 /// checkpoint. For use while the calling script is still on the stack, where
 /// draining the queue would run unrelated reactions mid-script.
 pub fn rejectValue(self: PromiseResolver, value: js.Value) !void {
+    if (try self.deferSettlement(value, true)) return;
     var out: v8.MaybeBool = undefined;
     v8.v8__Promise__Resolver__Reject(self.handle, self.local.handle, value.handle, &out);
     if (!out.has_value or !out.value) {
         return error.FailedToRejectPromise;
     }
 }
+
+// Keep native page results pending while Inspector checkpoints are allowed.
+// Context teardown releases them; reenabling settles them before its checkpoint.
+fn deferSettlement(self: PromiseResolver, value: js.Value, rejected: bool) !bool {
+    const ctx = self.local.ctx;
+    if (!ctx.global.session().script_execution_disabled) return false;
+    const resolver = try self.persist();
+    errdefer resolver.deinit();
+    const result = try value.persist();
+    errdefer result.deinit();
+    try ctx.deferred_promises.append(ctx.arena.allocator(), .{ .resolver = resolver, .value = result, .rejected = rejected });
+    return true;
+}
+
+pub const Deferred = struct {
+    resolver: Global,
+    value: js.Value.Global,
+    rejected: bool,
+
+    pub fn deinit(self: Deferred) void {
+        self.resolver.deinit();
+        self.value.deinit();
+    }
+
+    pub fn settle(self: Deferred, local: *const js.Local) void {
+        defer self.deinit();
+        const resolver = self.resolver.local(local);
+        const value = self.value.local(local);
+        if (self.rejected) {
+            resolver.rejectValue(value) catch |err| log.err(.bug, "deferred reject", .{ .err = err, .persistent = false });
+        } else {
+            resolver.resolveValue(value) catch |err| log.err(.bug, "deferred resolve", .{ .err = err, .persistent = false });
+        }
+    }
+};
 
 pub fn persist(self: PromiseResolver) !Global {
     return .{ .slot = try js.newTrackedSlot(self.local.ctx, self.handle) };

@@ -56,6 +56,28 @@ pub fn getOpen(self: *const Details) bool {
     return self.asConstElement().getAttributeSafe(comptime .wrap("open")) != null;
 }
 
+/// Only the first summary child is the disclosure's native control.
+pub fn fromSummary(element: *Element) ?*Details {
+    if (element.getTag() != .summary) return null;
+    const parent = element.parentElement() orelse return null;
+    const details = parent.is(Details) orelse return null;
+    var previous = element.previousElementSibling();
+    while (previous) |sibling| : (previous = sibling.previousElementSibling()) {
+        if (sibling.getTag() == .summary) return null;
+    }
+    return details;
+}
+
+/// The closed disclosure's content is suppressed independently of author CSS.
+/// Only its first summary element remains in the rendered content.
+pub fn isHiddenChild(node: *Node) bool {
+    const parent = node.parentNode() orelse return false;
+    const details = parent.is(Details) orelse return false;
+    if (details.getOpen()) return false;
+    const el = node.is(Element) orelse return true;
+    return fromSummary(el) == null;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Details);
 

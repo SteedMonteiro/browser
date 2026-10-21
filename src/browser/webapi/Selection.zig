@@ -26,6 +26,7 @@ const Frame = @import("../Frame.zig");
 const Range = @import("Range.zig");
 const AbstractRange = @import("AbstractRange.zig");
 const Node = @import("Node.zig");
+const Document = @import("Document.zig");
 const Event = @import("Event.zig");
 
 /// https://w3c.github.io/selection-api/
@@ -54,10 +55,61 @@ pub fn acquireRef(self: *Selection) void {
     self._rc.acquire();
 }
 
-fn dispatchSelectionChangeEvent(frame: *Frame) !void {
-    const event = try Event.init("selectionchange", .{}, frame.page);
-    try frame._event_manager.dispatch(frame.document.asEventTarget(), event);
+fn dispatchSelectionChangeEvent(self: *Selection) !void {
+    const document: *Document = @fieldParentPtr("_selection", self);
+    if (document._selection_change_pending or document._navigated_away) return;
+    const frame = document._frame orelse return;
+    if (frame.document != document or frame.isGoingAway()) return;
+
+    document._selection_change_pending = true;
+    errdefer document._selection_change_pending = false;
+    try frame.js.scheduler.add(document, SelectionChangeCallback.run, 0, .{
+        .name = "document.selectionchange",
+        .finalizer = SelectionChangeCallback.cancelled,
+    });
 }
+
+// Documents outlive their frame in the Page factory; no callback allocation or JS handle is needed.
+const SelectionChangeCallback = struct {
+    fn cancelled(ctx: *anyopaque) void {
+        const document: *Document = @ptrCast(@alignCast(ctx));
+        document._selection_change_pending = false;
+    }
+
+    fn run(ctx: *anyopaque) !?u32 {
+        const document: *Document = @ptrCast(@alignCast(ctx));
+        if (document._navigated_away) {
+            cancelled(ctx);
+            return null;
+        }
+        const frame = document._frame orelse {
+            cancelled(ctx);
+            return null;
+        };
+        if (frame.document != document or frame.isGoingAway()) {
+            cancelled(ctx);
+            return null;
+        }
+        if (frame._session.script_execution_disabled) {
+            // One retained notification, with rollback if queuing its retry fails.
+            frame.js.scheduler.add(document, run, 10, .{
+                .name = "document.selectionchange",
+                .blocks_done = false,
+                .finalizer = cancelled,
+            }) catch |err| {
+                cancelled(ctx);
+                return err;
+            };
+            return null;
+        }
+
+        // A listener may mutate Selection again; that schedules a separate task.
+        document._selection_change_pending = false;
+        const event = try Event.initTrusted(lp.String.wrap("selectionchange"), .{}, frame.page);
+        try frame._event_manager.dispatch(document.asEventTarget(), event);
+        return null;
+    }
+};
 
 fn isInTree(self: *const Selection) bool {
     if (self._range == null) {
@@ -158,7 +210,7 @@ fn addRange(self: *Selection, range: *Range, frame: *Frame) !void {
     }
 
     self.setRange(range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn removeRange(self: *Selection, range: *Range, frame: *Frame) !void {
@@ -167,7 +219,7 @@ fn removeRange(self: *Selection, range: *Range, frame: *Frame) !void {
         return error.NotFound;
     }
     self.setRange(null, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn removeAllRanges(self: *Selection, frame: *Frame) !void {
@@ -177,7 +229,7 @@ fn removeAllRanges(self: *Selection, frame: *Frame) !void {
 
     self.setRange(null, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn collapseToEnd(self: *Selection, frame: *Frame) !void {
@@ -193,7 +245,7 @@ fn collapseToEnd(self: *Selection, frame: *Frame) !void {
 
     self.setRange(new_range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn collapseToStart(self: *Selection, frame: *Frame) !void {
@@ -209,7 +261,7 @@ fn collapseToStart(self: *Selection, frame: *Frame) !void {
 
     self.setRange(new_range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn containsNode(self: *const Selection, node: *Node, partial: bool) !bool {
@@ -241,7 +293,7 @@ fn containsNode(self: *const Selection, node: *Node, partial: bool) !bool {
 fn deleteFromDocument(self: *Selection, frame: *Frame) !void {
     const range = self._range orelse return;
     try range.deleteContents(frame);
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void {
@@ -290,7 +342,7 @@ fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void {
     }
 
     self.setRange(new_range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn getRangeAt(self: *Selection, index: u32) !*Range {
@@ -613,7 +665,7 @@ fn applyModify(self: *Selection, alter: ModifyAlter, new_node: *Node, new_offset
 
             self.setRange(new_range, frame);
             self._direction = .none;
-            try dispatchSelectionChangeEvent(frame);
+            try self.dispatchSelectionChangeEvent();
         },
         .extend => try self.extend(new_node, new_offset, frame),
     }
@@ -635,7 +687,7 @@ fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
 
     self.setRange(range, frame);
     self._direction = .forward;
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 fn setBaseAndExtent(
@@ -682,7 +734,7 @@ fn setBaseAndExtent(
     }
 
     self.setRange(range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 pub fn collapse(self: *Selection, _node: ?*Node, _offset: ?u32, frame: *Frame) !void {
@@ -709,7 +761,7 @@ pub fn collapse(self: *Selection, _node: ?*Node, _offset: ?u32, frame: *Frame) !
 
     self.setRange(range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try self.dispatchSelectionChangeEvent();
 }
 
 pub fn toString(self: *const Selection, frame: *Frame) ![]const u8 {

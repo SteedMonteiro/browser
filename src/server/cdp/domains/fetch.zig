@@ -22,6 +22,8 @@ const lp = @import("lightpanda");
 const http = @import("../../../network/http.zig");
 const Notification = @import("../../../Notification.zig");
 const HttpClient = @import("../../../network/HttpClient.zig");
+const WebSocket = @import("../../../browser/webapi/net/WebSocket.zig");
+const IpFilter = @import("../../../network/IpFilter.zig");
 
 const id = @import("../id.zig");
 const CDP = @import("../CDP.zig");
@@ -41,14 +43,27 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         fulfillRequest,
         continueWithAuth,
         getResponseBody,
+        getNetworkPolicy,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
+    if (action != .enable and action != .disable and action != .getNetworkPolicy) {
+        const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+        const owner = bc.fetch_session_id orelse return error.RequestNotFound;
+        if (!std.mem.eql(u8, owner, try commandSessionId(cmd, bc))) return error.FetchOwnership;
+    }
     switch (action) {
         .disable => return disable(cmd),
         .enable => return enable(cmd),
         .continueRequest => return continueRequest(cmd),
         .continueResponse => return continueResponse(cmd),
         .getResponseBody => return getResponseBody(cmd),
+        .getNetworkPolicy => return cmd.sendResult(.{
+            .required = cmd.cdp.browser.http_client.network.config.requireNetworkInterception(),
+            .addressPinning = true,
+            .webSocketInterception = true,
+            .directConnectionsOnly = true,
+            .maxRedirects = 10,
+        }, .{}),
         .continueWithAuth => return continueWithAuth(cmd),
         .failRequest => return failRequest(cmd),
         .fulfillRequest => return fulfillRequest(cmd),
@@ -140,6 +155,8 @@ pub fn requestIntercept(arena: Allocator, bc: *CDP.BrowserContext, intercept: *c
         .frameId = &id.toFrameId(transfer.req.frame_id),
         .request = network.RequestWriter.init(arena, transfer, bc.network_limits.post_data),
         .resourceType = fetchResourceType(transfer.req.resource_type),
+        .redirectCount = transfer._redirect_count,
+        .crossOriginRedirect = transfer._cross_origin_redirect,
         .networkId = &id.toRequestId(transfer), // matches the Network REQ-ID
     }, .{ .session_id = session_id });
 
@@ -150,6 +167,23 @@ pub fn requestIntercept(arena: Allocator, bc: *CDP.BrowserContext, intercept: *c
     });
     // Await either continueRequest, failRequest or fulfillRequest
 
+    intercept.wait_for_interception.* = true;
+}
+
+pub fn websocketIntercept(arena: Allocator, bc: *CDP.BrowserContext, intercept: *const Notification.WebSocketRequestIntercept) !void {
+    const session_id = bc.fetch_session_id orelse return;
+    const socket = intercept.socket;
+    if (!bc.intercept_state.matchesWebSocket(socket.requestUrl())) return;
+    const intercept_id = try bc.intercept_state.putWebSocket(socket);
+    errdefer bc.intercept_state.removeWebSocket(intercept_id);
+    var headers: std.json.ObjectMap = .empty;
+    for (socket.requestHeaders()) |header| try headers.put(arena, header.name, .{ .string = header.value });
+    try bc.cdp.sendEvent("Fetch.requestPaused", .{
+        .requestId = &id.toInterceptId(intercept_id),
+        .frameId = &id.toFrameId(socket.ownerFrameId()),
+        .request = .{ .url = socket.requestUrl(), .method = "GET", .headers = std.json.Value{ .object = headers }, .hasPostData = false, .initialPriority = "Medium", .referrerPolicy = "no-referrer" },
+        .resourceType = "WebSocket",
+    }, .{ .session_id = session_id });
     intercept.wait_for_interception.* = true;
 }
 
@@ -276,10 +310,28 @@ fn continueRequest(cmd: *CDP.Command) !void {
         postData: ?[]const u8 = null,
         headers: ?[]const http.Header = null,
         interceptResponse: bool = false,
+        validatedAddresses: ?[]const []const u8 = null,
+        validatedUrl: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
     if (params.interceptResponse) {
         return error.NotImplemented;
+    }
+
+    const intercept_id_value = try idFromRequestId(params.requestId);
+    if (bc.intercept_state.websockets.get(intercept_id_value)) |socket| {
+        if (params.url != null or params.method != null or params.postData != null) return error.NotImplemented;
+        if (socket.requiresNetworkDecision() and !std.mem.eql(u8, params.validatedUrl orelse return error.NetworkDecisionRequired, socket.requestUrl())) return error.InvalidNetworkDecision;
+        if (params.validatedAddresses) |addresses| try IpFilter.validatePublicAddresses(addresses) else if (socket.requiresNetworkDecision()) return error.NetworkDecisionRequired;
+        // Hold the interception reference through configuration and possible error delivery.
+        _ = bc.intercept_state.websockets.swapRemove(intercept_id_value);
+        socket._interception_cancel = null;
+        defer socket.releaseRef(socket.ownerPage());
+        socket.continueHandshake(params.headers, params.validatedAddresses) catch |err| {
+            socket.denyHandshake();
+            return err;
+        };
+        return cmd.sendResult(null, .{});
     }
 
     if (try pausedResponse(bc, params.requestId)) |transfer| {
@@ -298,7 +350,11 @@ fn continueRequest(cmd: *CDP.Command) !void {
     var intercept_state = &bc.intercept_state;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    if (client.network.config.requireNetworkInterception()) {
+        const addresses = params.validatedAddresses orelse return error.NetworkDecisionRequired;
+        try IpFilter.validatePublicAddresses(addresses);
+    }
+    const transfer_id = intercept_state.get(intercept_id) orelse return error.RequestNotFound;
     // Transfer may have been destroyed out-of-band between pause and now
     // (e.g. frame shutdown). Treat as a no-op rather than an error — the CDP
     // client's view of "this request still exists" is just stale.
@@ -314,27 +370,39 @@ fn continueRequest(cmd: *CDP.Command) !void {
         .new_url = params.url,
     });
 
-    const arena = transfer.arena;
-    const request = &transfer.req;
-    // Update the request with the new parameters
-    if (params.url) |url| {
-        request.url = try arena.dupeSentinel(u8, url, 0);
-    }
-    if (params.method) |method| {
-        request.method = std.meta.stringToEnum(http.Method, method) orelse return error.InvalidParams;
-    }
+    if (client.network.config.requireNetworkInterception() and !std.mem.eql(u8, params.validatedUrl orelse return error.NetworkDecisionRequired, params.url orelse transfer.req.url)) return error.InvalidNetworkDecision;
+    _ = intercept_state.remove(intercept_id);
+    {
+        // Only request mutation still owns the parked transfer; continuation owns its failures.
+        errdefer transfer.abortParked(error.InvalidNetworkDecision);
+        const arena = transfer.arena;
+        const request = &transfer.req;
+        // Update the request with the new parameters
+        if (params.url) |url| {
+            request.url = try arena.dupeSentinel(u8, url, 0);
+        }
+        if (params.method) |method| {
+            request.method = std.meta.stringToEnum(http.Method, method) orelse return error.InvalidParams;
+        }
 
-    if (params.headers) |headers| {
-        try transfer.replaceRequestHeaders(headers);
-    }
+        if (params.headers) |headers| {
+            try transfer.replaceRequestHeaders(headers);
+        }
 
-    if (params.postData) |b| {
-        const decoder = std.base64.standard.Decoder;
-        const body = try arena.alloc(u8, try decoder.calcSizeForSlice(b));
-        try decoder.decode(body, b);
-        request.body = body;
-    }
+        if (params.postData) |b| {
+            const decoder = std.base64.standard.Decoder;
+            const body = try arena.alloc(u8, try decoder.calcSizeForSlice(b));
+            try decoder.decode(body, b);
+            request.body = body;
+        }
 
+        if (params.validatedAddresses) |addresses| {
+            try IpFilter.validatePublicAddresses(addresses);
+            const owned = try transfer.arena.allocator().alloc([]const u8, addresses.len);
+            for (addresses, 0..) |address, index| owned[index] = try transfer.arena.dupe(u8, address);
+            transfer._approved_addresses = owned;
+        }
+    }
     try client.continueIntercepted(transfer);
     return cmd.sendResult(null, .{});
 }
@@ -455,6 +523,13 @@ fn failRequest(cmd: *CDP.Command) !void {
     var intercept_state = &bc.intercept_state;
     const intercept_id = try idFromRequestId(params.requestId);
 
+    if (intercept_state.websockets.get(intercept_id)) |socket| {
+        _ = intercept_state.websockets.swapRemove(intercept_id);
+        socket._interception_cancel = null;
+        defer socket.releaseRef(socket.ownerPage());
+        socket.denyHandshake();
+        return cmd.sendResult(null, .{});
+    }
     const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
     const transfer = client.findTransfer(transfer_id) orelse {
         log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "fail" });
@@ -552,6 +627,7 @@ pub const InterceptState = struct {
     next_id: u32 = 1,
     waiting: std.AutoArrayHashMapUnmanaged(u32, u32),
     patterns: []const Pattern = &.{},
+    websockets: std.AutoArrayHashMapUnmanaged(u32, *WebSocket) = .empty,
 
     const Pattern = struct {
         url: []const u8,
@@ -573,6 +649,57 @@ pub const InterceptState = struct {
         return intercept_id;
     }
 
+    pub fn onRequestFail(ctx: *anyopaque, failure: *const Notification.RequestFail) !void {
+        const self: *InterceptState = @ptrCast(@alignCast(ctx));
+        var i: usize = 0;
+        while (i < self.waiting.count()) {
+            if (self.waiting.values()[i] == failure.transfer.id) {
+                _ = self.waiting.swapRemove(self.waiting.keys()[i]);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn putWebSocket(self: *InterceptState, socket: *WebSocket) !u32 {
+        const intercept_id = self.next_id;
+        try self.websockets.put(self.allocator, intercept_id, socket);
+        self.next_id +%= 1;
+        socket.acquireRef();
+        socket._interception_cancel = .{ .context = self, .id = intercept_id, .callback = cancelWebSocket };
+        return intercept_id;
+    }
+
+    fn cancelWebSocket(ctx: *anyopaque, intercept_id: u32, socket: *WebSocket) void {
+        const self: *InterceptState = @ptrCast(@alignCast(ctx));
+        if (self.websockets.swapRemove(intercept_id)) socket.releaseRef(socket.ownerPage());
+    }
+
+    pub fn removeWebSocket(self: *InterceptState, intercept_id: u32) void {
+        const socket = self.websockets.get(intercept_id) orelse return;
+        socket._interception_cancel = null;
+        _ = self.websockets.swapRemove(intercept_id);
+        socket.releaseRef(socket.ownerPage());
+    }
+
+    pub fn cancelWebSockets(self: *InterceptState) void {
+        while (self.websockets.count() > 0) {
+            const socket = self.websockets.values()[0];
+            const intercept_id = self.websockets.keys()[0];
+            socket.denyHandshake();
+            self.removeWebSocket(intercept_id);
+        }
+    }
+
+    pub fn matchesWebSocket(self: *const InterceptState, url: []const u8) bool {
+        for (self.patterns) |pattern| {
+            if (pattern.stage != .Request) continue;
+            if (pattern.resource_type != null and pattern.resource_type != .WebSocket) continue;
+            if (wildcardMatch(pattern.url, url)) return true;
+        }
+        return false;
+    }
+
     // The transfer id an intercept id holds, leaving the entry in place.
     pub fn get(self: *const InterceptState, intercept_id: u32) ?u32 {
         return self.waiting.get(intercept_id);
@@ -585,6 +712,8 @@ pub const InterceptState = struct {
     }
 
     pub fn deinit(self: *InterceptState) void {
+        self.cancelWebSockets();
+        self.websockets.deinit(self.allocator);
         self.clearPatterns();
         self.waiting.deinit(self.allocator);
     }

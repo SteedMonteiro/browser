@@ -23,6 +23,7 @@ const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
 
 const Node = @import("../../Node.zig");
+const Event = @import("../../Event.zig");
 const Element = @import("../../Element.zig");
 const collections = @import("../../collections.zig");
 
@@ -261,7 +262,7 @@ fn selectFirstEnabled(self: *const Select) void {
 
 // A menu list (Blink's UsesMenuList) always shows a selected option when it
 // has an enabled one; multiple selects and list boxes have no default.
-fn isMenuList(self: *const Select) bool {
+pub fn isMenuList(self: *const Select) bool {
     return self.getMultiple() == false and self.displaySize() < 2;
 }
 
@@ -303,6 +304,106 @@ pub fn setValue(self: *Select, value: []const u8, frame: *Frame) !void {
         matched = matched or is_match;
     }
     frame.domChanged();
+}
+
+// Headless single-select keyboard policy: navigation commits immediately;
+// Enter does not repeat the notification. Programmatic setters stay silent.
+pub const UserMove = enum { first, last, previous, next };
+
+fn canUserSelect(self: *Select, frame: *Frame) bool {
+    const el = self.asElement();
+    return !self.getMultiple() and !frame.isGoingAway() and el.ownerFrame(frame) == frame and
+        frame.document._active_element == el and self.asNode().isConnected() and
+        !self.asNode().isInert(frame) and el.isVisible(frame) and !el.isDisabled();
+}
+
+pub fn pickValue(self: *Select, value: []const u8, frame: *Frame) !void {
+    if (!self.isMenuList() or !self.canUserSelect(frame) or self.asNode().getDocument(frame) != frame.document) {
+        return error.NativeSelectNotInteractable;
+    }
+    if (!self.asElement().checkVisibility(.{ .checkVisibilityCSS = true }, frame)) return error.NativeSelectNotInteractable;
+    var choice: ?*Option = null;
+    var it = OptionIterator.init(self);
+    while (it.next()) |option| {
+        if (!std.mem.eql(u8, option.getValue(frame), value)) continue;
+        if (choice != null) return error.AmbiguousOption;
+        choice = option;
+    }
+    const selected = choice orelse return error.OptionNotFound;
+    if (selected.asElement().isDisabled()) return error.OptionDisabled;
+    if (selected == self.selectedOption()) return;
+    return self.commitUserSelection(selected, frame);
+}
+
+// An unmodified option click replaces a multiple select's current selection.
+pub fn pickClickedOption(self: *Select, selected: *Option, frame: *Frame) !void {
+    const el = self.asElement();
+    const option_el = selected.asElement();
+    if (!self.getMultiple() or frame.isGoingAway() or el.ownerFrame(frame) != frame or
+        self.asNode().getDocument(frame) != frame.document or frame.document._active_element != el or
+        !self.asNode().isConnected() or self.asNode().isInert(frame) or el.isDisabled() or
+        !el.checkVisibility(.{ .checkVisibilityCSS = true }, frame)) return;
+    if (selected.ownerSelect() != self or option_el.ownerFrame(frame) != frame or
+        selected.asNode().getDocument(frame) != frame.document or !selected.asNode().isConnected() or
+        selected.asNode().isInert(frame) or option_el.isDisabled() or
+        !option_el.checkVisibility(.{ .checkVisibilityCSS = true }, frame)) return;
+
+    var belongs = false;
+    var changed = !selected._selected;
+    var it = OptionIterator.init(self);
+    while (it.next()) |option| {
+        if (option == selected) {
+            belongs = true;
+        } else if (option._selected) {
+            changed = true;
+        }
+    }
+    if (!belongs or !changed) return;
+    return self.commitUserSelection(selected, frame);
+}
+
+pub fn moveSelection(self: *Select, move: UserMove, frame: *Frame) !void {
+    if (!self.canUserSelect(frame)) return;
+
+    const current = self.selectedOption();
+    var choice: ?*Option = null;
+    var after = current == null;
+    var it = OptionIterator.init(self);
+    while (it.next()) |option| {
+        if (move == .previous and option == current) break;
+        if (option == current) after = true;
+        if (option.asElement().isDisabled()) continue;
+        switch (move) {
+            .first => {
+                choice = option;
+                break;
+            },
+            .last, .previous => choice = option,
+            .next => if (after and option != current) {
+                choice = option;
+                break;
+            },
+        }
+    }
+    const selected = choice orelse return;
+    if (selected == current) return;
+    return self.commitUserSelection(selected, frame);
+}
+
+fn commitUserSelection(self: *Select, selected: *Option, frame: *Frame) !void {
+    const el = self.asElement();
+    self.deselectOthers(selected);
+    selected._selected = true;
+    frame.domChanged();
+
+    const document = frame.document;
+    const input = try Event.initTrusted(comptime .wrap("input"), .{ .bubbles = true, .composed = true }, frame.page);
+    try frame._event_manager.dispatch(el.asEventTarget(), input);
+    // A listener may remove/adopt the control or navigate its owner. Do not
+    // continue the notification pair in another document or a closing frame.
+    if (frame.isGoingAway() or frame.document != document or el.ownerFrame(frame) != frame or !self.asNode().isConnected()) return;
+    const change = try Event.initTrusted(comptime .wrap("change"), .{ .bubbles = true }, frame.page);
+    try frame._event_manager.dispatch(el.asEventTarget(), change);
 }
 
 pub fn getSelectedIndex(self: *Select) i32 {

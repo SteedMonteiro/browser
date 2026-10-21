@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, link, open, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -16,19 +16,23 @@ const sleep = (ms, signal) => new Promise(resolve => {
   signal?.addEventListener('abort', done, { once: true });
 });
 
-async function bounded(task, milliseconds, operation) {
-  let timer;
+async function bounded(task, milliseconds, operation, signal) {
+  let timer, abort;
   try {
     return await Promise.race([task, new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${operation} timed out after ${milliseconds}ms`)), milliseconds);
+      abort = () => reject(signal.reason ?? new Error(`${operation} aborted`));
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
     })]);
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 }
 
-async function capture(cdp, fullPage = false) {
+async function capture(cdp, fullPage = false, timeout = 3000, signal) {
+  signal?.throwIfAborted();
   const { data } = await bounded(cdp.send('Page.captureScreenshot', {
     format: 'png', captureBeyondViewport: fullPage,
-  }), 3000, 'Native frame capture');
+  }), timeout, 'Native frame capture', signal);
   const png = Buffer.from(data, 'base64');
   if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     throw new Error('The browser returned an invalid PNG');
@@ -111,84 +115,149 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
   const extension = extname(path ?? '').toLowerCase();
   if (!['.mp4', '.webm', '.gif'].includes(extension)) throw new Error('Recording path must end in .mp4, .webm or .gif');
   signal?.throwIfAborted();
-  const first = await capture(cdp);
-  const width = first.readUInt32BE(16);
-  const height = first.readUInt32BE(20);
-  await mkdir(dirname(resolve(path)), { recursive: true });
-  const temporary = await mkdtemp(join(dirname(resolve(path)), '.lightpanda-video-'));
-  const output = join(temporary, `video${extension}`);
-  const encoder = spawn(ffmpeg, [
-    '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-    '-f', 'image2pipe', '-framerate', String(fps), '-vcodec', 'png', '-i', 'pipe:0',
-    '-an', ...encoding(extension), output,
-  ], { stdio: ['pipe', 'ignore', 'pipe'] });
-  let diagnostics = '';
-  encoder.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk.toString()).slice(-8192); });
-  // Observe errors immediately, even when FFmpeg fails between captures.
-  encoder.stdin.on('error', () => {});
-  let spawnError;
-  const closed = new Promise(resolve => {
-    encoder.once('error', error => { spawnError = error; });
-    encoder.once('close', code => resolve(code));
-  });
-  const write = png => bounded(new Promise((resolve, reject) =>
-    encoder.stdin.write(png, error => error ? reject(error) : resolve())
-  ), 2000, 'FFmpeg input');
-  const terminate = async () => {
-    encoder.stdin.destroy();
-    if (encoder.exitCode === null && encoder.signalCode === null) encoder.kill('SIGTERM');
-    try { await bounded(closed, 1000, 'FFmpeg shutdown'); }
-    catch {
-      encoder.kill('SIGKILL');
-      await bounded(closed, 1000, 'FFmpeg forced shutdown').catch(() => {
-        // Do not retain Node handles if the OS has not reaped the killed child.
-        encoder.stderr.destroy();
-        encoder.unref();
-      });
-    }
-  };
   const started = performance.now();
-  const period = 1000 / fps;
-  const total = Math.ceil(duration * fps);
-  let frames = 0;
-  let previous = first;
-  const sample = async () => {
-    const png = await capture(cdp);
-    if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) {
-      throw new Error('The viewport size changed during recording');
-    }
-    return png;
+  const initialDeadline = started + 30_000;
+  if (typeof cdp.on !== 'function' || typeof cdp.off !== 'function') {
+    throw new Error('Recording needs CDP notifications from the same page session');
+  }
+  let frameId, loaderId, frameUrl, revision = 0, ready = false, observing = false, initial = true;
+  const initialStop = new AbortController();
+  const abortInitial = () => initialStop.abort(signal.reason);
+  const detached = () => initialStop.abort(new Error('Recording CDP session detached'));
+  const navigated = ({ frame }) => {
+    if (!frame || frame.parentId) return;
+    frameId = frame.id; loaderId = frame.loaderId; frameUrl = frame.url;
+    revision++; ready = false;
+  };
+  const hasDocument = () => frameUrl && !/^about:blank(?:[?#]|$)/.test(frameUrl);
+  const lifecycle = event => {
+    // Enabling lifecycle notifications can replay old milestones, even for a
+    // waiting about:blank frame. Only matching, observed main-document events count.
+    if (observing && hasDocument() && event.name === 'DOMContentLoaded'
+      && event.frameId === frameId && event.loaderId === loaderId) ready = true;
+  };
+  cdp.on('Page.frameNavigated', navigated);
+  cdp.on('Page.lifecycleEvent', lifecycle);
+  cdp.on('Inspector.detached', detached);
+  signal?.addEventListener('abort', abortInitial, { once: true });
+  const remaining = () => {
+    const ms = initialDeadline - performance.now();
+    if (ms <= 0) throw new Error('Initial document capture timed out after 30000ms');
+    return ms;
+  };
+  const command = (method, params) => {
+    initialStop.signal.throwIfAborted();
+    return bounded(cdp.send(method, params), Math.min(3000, remaining()), `Recording ${method}`, initialStop.signal);
   };
   try {
-    while (frames < total && (frames === 0 || !signal?.aborted)) {
-      await write(previous);
-      frames++;
-      if (frames === total) break;
-      await sleep(started + frames * period - performance.now(), signal);
-      if (signal?.aborted) break;
-      const current = await sample();
-      const due = Math.min(total, Math.floor((performance.now() - started) / period));
-      // Repeat the previous sample for intervals spent capturing/encoding.
-      while (frames < due && !signal?.aborted) { await write(previous); frames++; }
-      previous = current;
+    // Resolve identity/readiness before the first PNG so an already-loaded
+    // document enters steady mode immediately on its first successful capture.
+    // These commands do not await a future navigation or move the film clock.
+    await command('Page.enable');
+    await command('Page.setLifecycleEventsEnabled', { enabled: true });
+    const before = revision;
+    const { frameTree } = await command('Page.getFrameTree');
+    if (revision === before && frameTree?.frame) {
+      const frame = frameTree.frame;
+      frameId = frame.id; loaderId = frame.loaderId; frameUrl = frame.url;
     }
-    // Abort may arrive between low-FPS samples or during an in-flight capture.
-    // Capture after sampling stops, while the caller still owns the open page;
-    // serialize this final sample through the same bounded encoder write.
-    await write(await sample());
-    frames++;
-    encoder.stdin.end();
-    const code = await bounded(closed, 5000, 'FFmpeg finalization');
-    if (code !== 0) throw new Error(spawnError?.message ?? `FFmpeg exited with ${code}: ${diagnostics.trim()}`);
-    // Publish only a finalized file. link() fails if the destination exists.
-    await link(output, resolve(path));
-    return { frames, duration: frames / fps, width, height };
-  } catch (error) {
-    await terminate();
-    if (spawnError) throw new Error(`Cannot start FFmpeg: ${spawnError.message}`, { cause: error });
-    throw error;
+    observing = true;
+    const current = revision;
+    const state = await command('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
+    if (revision === current && hasDocument()
+      && ['interactive', 'complete'].includes(state.result?.value)) ready = true;
+    const firstRevision = revision, firstReady = ready;
+    const first = await capture(cdp, false, remaining(), initialStop.signal);
+    if (firstReady && revision === firstRevision) initial = false;
+    const width = first.readUInt32BE(16);
+    const height = first.readUInt32BE(20);
+    await mkdir(dirname(resolve(path)), { recursive: true });
+    const temporary = await mkdtemp(join(dirname(resolve(path)), '.lightpanda-video-'));
+    const output = join(temporary, `video${extension}`);
+    const encoder = spawn(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-f', 'image2pipe', '-framerate', String(fps), '-vcodec', 'png', '-i', 'pipe:0',
+      '-an', ...encoding(extension), output,
+    ], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let diagnostics = '';
+    encoder.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk.toString()).slice(-8192); });
+    // Observe errors immediately, even when FFmpeg fails between captures.
+    encoder.stdin.on('error', () => {});
+    let spawnError;
+    const closed = new Promise(resolve => {
+      encoder.once('error', error => { spawnError = error; });
+      encoder.once('close', code => resolve(code));
+    });
+    const write = png => bounded(new Promise((resolve, reject) =>
+      encoder.stdin.write(png, error => error ? reject(error) : resolve())
+    ), 2000, 'FFmpeg input');
+    const terminate = async () => {
+      encoder.stdin.destroy();
+      if (encoder.exitCode === null && encoder.signalCode === null) encoder.kill('SIGTERM');
+      try { await bounded(closed, 1000, 'FFmpeg shutdown'); }
+      catch {
+        encoder.kill('SIGKILL');
+        await bounded(closed, 1000, 'FFmpeg forced shutdown').catch(() => {
+          // Do not retain Node handles if the OS has not reaped the killed child.
+          encoder.stderr.destroy();
+          encoder.unref();
+        });
+      }
+    };
+    const period = 1000 / fps;
+    const total = Math.ceil(duration * fps);
+    let frames = 0;
+    let previous = first;
+    const sample = async () => {
+      const generation = revision;
+      const mainReady = ready;
+      const png = await capture(cdp, false, initial ? remaining() : 3000, initial ? initialStop.signal : undefined);
+      // A capture already in flight at DCL keeps its original deadline. Require a
+      // successful capture begun after that milestone before entering steady mode.
+      if (initial && mainReady && generation === revision) initial = false;
+      if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) {
+        throw new Error('The viewport size changed during recording');
+      }
+      return png;
+    };
+    try {
+      while (frames < total && (frames === 0 || !signal?.aborted)) {
+        await write(previous);
+        frames++;
+        if (frames === total) break;
+        await sleep(started + frames * period - performance.now(), signal);
+        if (signal?.aborted) break;
+        const current = await sample();
+        const due = Math.min(total, Math.floor((performance.now() - started) / period));
+        // Repeat the previous sample for intervals spent capturing/encoding.
+        while (frames < due && !signal?.aborted) { await write(previous); frames++; }
+        previous = current;
+      }
+      // Abort may arrive between low-FPS samples or during an in-flight capture.
+      // Capture after sampling stops, while the caller still owns the open page;
+      // serialize this final sample through the same bounded encoder write.
+      await write(await sample());
+      frames++;
+      if (initial) throw new Error('Recording ended before the first main document capture');
+      encoder.stdin.end();
+      const code = await bounded(closed, 5000, 'FFmpeg finalization');
+      if (code !== 0) throw new Error(spawnError?.message ?? `FFmpeg exited with ${code}: ${diagnostics.trim()}`);
+      // Publish only a finalized file. link() fails if the destination exists.
+      await link(output, resolve(path));
+      return { frames, duration: frames / fps, width, height };
+    } catch (error) {
+      await terminate();
+      if (spawnError) throw new Error(`Cannot start FFmpeg: ${spawnError.message}`, { cause: error });
+      throw error;
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    initialStop.abort();
+    signal?.removeEventListener('abort', abortInitial);
+    cdp.off('Page.frameNavigated', navigated);
+    cdp.off('Page.lifecycleEvent', lifecycle);
+    cdp.off('Inspector.detached', detached);
   }
 }
 
@@ -196,16 +265,26 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
 export async function connect(endpoint, timeout = 30000) {
   const socket = new WebSocket(endpoint);
   const pending = new Map();
+  const listeners = new Map();
   let sequence = 0;
   const fail = error => {
     for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(error); }
     pending.clear();
+    for (const subscription of listeners.values()) {
+      if (subscription.method === 'Inspector.detached') for (const listener of subscription.callbacks) listener({});
+    }
+    listeners.clear();
   };
   socket.addEventListener('close', () => fail(new Error('CDP connection closed')));
   socket.addEventListener('error', () => fail(new Error('CDP connection failed')));
   socket.addEventListener('message', event => {
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
+    if (message.method) {
+      const subscription = listeners.get(JSON.stringify([message.sessionId, message.method]));
+      if (subscription) for (const listener of [...subscription.callbacks]) listener(message.params ?? {});
+      return;
+    }
     const request = pending.get(message.id);
     if (!request) return;
     clearTimeout(request.timer);
@@ -230,6 +309,18 @@ export async function connect(endpoint, timeout = 30000) {
         try { socket.send(JSON.stringify({ id, method, params, sessionId })); }
         catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
       });
+    },
+    on(method, listener, sessionId) {
+      const key = JSON.stringify([sessionId, method]);
+      let subscription = listeners.get(key);
+      if (!subscription) listeners.set(key, subscription = { method, callbacks: new Set() });
+      subscription.callbacks.add(listener);
+    },
+    off(method, listener, sessionId) {
+      const key = JSON.stringify([sessionId, method]);
+      const subscription = listeners.get(key);
+      subscription?.callbacks.delete(listener);
+      if (subscription?.callbacks.size === 0) listeners.delete(key);
     },
     close() { fail(new Error('CDP connection closed')); socket.close(); },
   };
@@ -261,7 +352,11 @@ async function main() {
   try {
     ({ targetId } = await connection.send('Target.createTarget', { url: 'about:blank' }));
     const { sessionId } = await connection.send('Target.attachToTarget', { targetId, flatten: true });
-    const cdp = { send: (method, params) => connection.send(method, params, sessionId) };
+    const cdp = {
+      send: (method, params) => connection.send(method, params, sessionId),
+      on: (method, listener) => connection.on(method, listener, sessionId),
+      off: (method, listener) => connection.off(method, listener, sessionId),
+    };
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.enable');
     const navigation = await cdp.send('Page.navigate', { url: values.url });
@@ -289,6 +384,6 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

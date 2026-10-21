@@ -501,6 +501,7 @@ fn visitNode(
 ) !void {
     const current_depth = stack.items.len;
     if (current_depth > self.max_depth) return;
+    if (Element.Html.Details.isHiddenChild(node)) return;
 
     // 1. Skip non-content nodes. An invisible element is passed through, not
     // cut: a descendant can be visible again.

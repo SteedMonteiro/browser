@@ -69,7 +69,7 @@ pub fn selectableSrcset(self: *const Source, frame: *Frame) ?[]const u8 {
         return null;
     }
     if (element.getAttributeInterned("media")) |media| {
-        if (std.mem.trim(u8, media, &std.ascii.whitespace).len > 0 and !MediaQuery.matchesWithPreferences(media, frame.page.getViewport(), frame.page.session.browser.emulated_media_preferences)) {
+        if (std.mem.trim(u8, media, &std.ascii.whitespace).len > 0 and !MediaQuery.matchesWithPreferences(media, (element.ownerFrame(frame) orelse frame).getViewport(), frame.page.session.browser.emulated_media_preferences)) {
             return null;
         }
     }

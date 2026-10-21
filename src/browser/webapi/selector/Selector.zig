@@ -263,7 +263,7 @@ pub const Part = union(enum) {
     pseudo_class: PseudoClass,
     attribute: Attribute,
     // Matches no element.
-    pseudo_element,
+    pseudo_element: []const u8,
 };
 
 pub const Attribute = struct {
@@ -398,7 +398,7 @@ pub const Compound = struct {
             .attribute => {
                 try writer.writeAll("TODO");
             },
-            .pseudo_element => try writer.writeAll("::pseudo-element"),
+            .pseudo_element => |value| try writer.writeAll(value),
         };
     }
 };

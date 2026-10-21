@@ -134,11 +134,7 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
 // Called from Frame.deinit when the frame is destroyed, so we don't need to
 // remove from the frame's worker list.
 pub fn deinit(self: *Worker) void {
-    // No pending frame for workers, so we can abort all frames.
-    if (self._http_transfer) |res| {
-        res.cancel();
-        self._http_transfer = null;
-    }
+    self.terminate();
     self.releaseScriptArena();
     self._worker_scope.deinit();
     self._frame.page.event_listeners.removeTarget(self.asEventTarget());
@@ -190,6 +186,7 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
 }
 
 fn loadInitialScript(self: *Worker, script: []const u8) !void {
+    if (self._worker_scope._closed) return;
     const js_context = self._worker_scope._proto.js;
 
     if (js_context.env.terminatePending()) {
@@ -263,6 +260,7 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     const self: *Worker = @ptrCast(@alignCast(ctx));
     self._http_transfer = null;
     self.releaseScriptArena();
+    if (self._worker_scope._closed) return;
 
     // TransferCanceled is not a load failure: terminate() (or worker teardown)
     // cancelled a still-inflight script fetch. We shouldn't fireErrorEvent
@@ -302,6 +300,10 @@ fn fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Glo
 }
 
 fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Global) !void {
+    if (self._worker_scope._closed) {
+        if (error_value) |value| value.release();
+        return;
+    }
     const frame = self._frame;
     const target = self.asEventTarget();
     // Check if there are any listeners
@@ -324,11 +326,7 @@ fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Gl
 }
 
 pub fn terminate(self: *Worker) void {
-    // Abort any pending script fetch
-    if (self._http_transfer) |resp| {
-        resp.cancel();
-        self._http_transfer = null;
-    }
+    self._worker_scope.close();
 }
 
 // Posts a message from the frame to the worker.
@@ -338,6 +336,7 @@ pub fn postMessage(self: *Worker, data: js.Value) !void {
 
 // Called internally by DedicatedWorkerGlobalScope when it wants to post a message to us
 pub fn receiveMessage(self: *Worker, data: js.Value) !void {
+    if (self._worker_scope._closed) return;
     const frame = self._frame;
     const cloned_data = blk: {
         var ls: js.Local.Scope = undefined;
@@ -387,6 +386,10 @@ const ReceiveMessageCallback = struct {
         defer self.deinit();
 
         const worker = self.worker;
+        if (worker._worker_scope._closed) {
+            if (self.data) |data| data.release() else |_| {}
+            return null;
+        }
         const frame = worker._frame;
         const target = worker.asEventTarget();
 

@@ -42,7 +42,7 @@ pub fn init(query: []const u8, frame: *Frame) !*MediaQueryList {
         ._proto = undefined,
         ._media = media,
         ._frame = frame,
-        ._matches = MediaQuery.matchesWithPreferences(media, frame.page.getViewport(), frame.page.session.browser.emulated_media_preferences),
+        ._matches = MediaQuery.matchesWithPreferences(media, frame.getViewport(), frame.page.session.browser.emulated_media_preferences),
     });
     try frame._media_query_lists.append(frame.page_arena, self);
     return self;
@@ -59,7 +59,7 @@ pub fn getMedia(self: *const MediaQueryList) []const u8 {
 /// Re-evaluates against the same viewport and media preferences as CSS @media.
 fn getMatches(self: *const MediaQueryList) bool {
     const page = self._frame.page;
-    return MediaQuery.matchesWithPreferences(self._media, page.getViewport(), page.session.browser.emulated_media_preferences);
+    return MediaQuery.matchesWithPreferences(self._media, self._frame.getViewport(), page.session.browser.emulated_media_preferences);
 }
 
 pub fn mediaFeaturesChanged(self: *MediaQueryList) void {

@@ -26,6 +26,7 @@ const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 const CSS = @import("webapi/CSS.zig");
 const Slot = @import("webapi/element/html/Slot.zig");
+const URL = @import("URL.zig");
 
 // C ABI mirrored in rust/render/scene.rs. Parents precede children; 0 is
 // a synthetic document root. kind: 0 element, 1 text, 2 serialized SVG.
@@ -47,15 +48,20 @@ pub const Box = extern struct {
 pub const Snapshot = struct { boxes: []const Box, elements: []const ?*Element };
 
 pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) ![]const Box {
-    return (try snapshot(arena, state, frame)).boxes;
+    return (try snapshotInner(arena, state, frame, true)).boxes;
 }
 
 pub fn snapshot(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) !Snapshot {
+    return snapshotInner(arena, state, frame, false);
+}
+
+fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame, include_frames: bool) !Snapshot {
     const tree: RenderTree = .{ .frame = frame, .state = state, .visual = true };
     var boxes: std.ArrayList(Box) = .empty;
     var elements: std.ArrayList(?*Element) = .empty;
     try elements.append(arena, null);
-    try boxes.append(arena, .{ .parent = 0, .kind = 0, .tag = "document", .tag_len = 8, .text = "", .text_len = 0, .declarations = &.{}, .declarations_len = 0 });
+    const root_tag: []const u8 = if (state.root._type == .document) "document" else "capture";
+    try boxes.append(arena, .{ .parent = 0, .kind = 0, .tag = root_tag.ptr, .tag_len = root_tag.len, .text = "", .text_len = 0, .declarations = &.{}, .declarations_len = 0 });
     const Entry = struct { parent: u32, iter: RenderTree.Slotted };
     var stack: std.ArrayList(Entry) = .empty;
     if (state.root._type == .document or state.root._type == .document_fragment) {
@@ -73,6 +79,7 @@ pub fn snapshot(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame
             continue;
         };
         const parent = entry.parent;
+        const owner_tree = entry.iter.tree;
         if (stack.items.len == 1 and state.root._type != .document and state.root._type != .document_fragment) entry.iter.fallback.next_node = null;
         if (boxes.items.len >= 65536 or stack.items.len >= 256) return error.CaptureTreeLimit;
         switch (child.what) {
@@ -102,14 +109,29 @@ pub fn snapshot(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame
                     text = area.getValue();
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
                     replaced = true;
-                } else if (el.getTag() == .img) {
-                    text = el.getAttributeInterned("alt") orelse "";
+                } else if (el.is(Element.Html.Image)) |image| {
+                    if (owner.page.image_data.get(image)) |data| {
+                        text = data;
+                        kind = 3;
+                    } else text = el.getAttributeInterned("alt") orelse "";
                     replaced = true;
                 }
                 // SVG and replaced-element dimensions often live in attributes.
                 var attrs: std.ArrayList(CaptureStyle.Declaration) = .empty;
                 if (replaced) inline for (.{ "width", "height" }) |name| {
                     if (el.getAttributeInterned(name)) |value| try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+                };
+                if (el.is(Element.Html.Image)) |image| {
+                    if (image._natural_width > 0 and image._natural_height > 0) {
+                        inline for (.{ "-lp-natural-width", "-lp-natural-height" }, .{ image._natural_width, image._natural_height }) |name, size| {
+                            const value = try arena.print("{d}px", .{size});
+                            try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+                        }
+                    }
+                }
+                if (el.getTag() == .a) if (el.getAttributeInterned("href")) |href| {
+                    const absolute = URL.resolve(arena, owner.base(), href, .{ .encoding = owner.charset }) catch href;
+                    try attrs.append(arena, .{ .name = "-lp-href", .name_len = 8, .value = absolute.ptr, .value_len = absolute.len });
                 };
                 try attrs.appendSlice(arena, declarations);
                 const index: u32 = @intCast(boxes.items.len);
@@ -123,8 +145,29 @@ pub fn snapshot(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame
                 }
                 try boxes.append(arena, .{ .parent = parent, .kind = kind, .tag = tag.ptr, .tag_len = tag.len, .text = text.ptr, .text_len = text.len, .declarations = attrs.items.ptr, .declarations_len = attrs.items.len, .scroll_x = if (scroll) |pos| @floatFromInt(pos.x) else 0, .scroll_y = if (scroll) |pos| @floatFromInt(pos.y) else 0, .translate_x = translate_x });
                 try elements.append(arena, el);
+                if (include_frames) if (el.is(Element.Html.IFrame)) |iframe| {
+                    if (iframe._window) |window| {
+                        const child_frame = window._frame;
+                        if (!child_frame.isGoingAway()) {
+                            const rect = @import("screenshot.zig").elementLayout(owner, el) orelse continue;
+                            const child_viewport = child_frame.getViewport();
+                            const child_tree = try arena.create(RenderTree);
+                            child_tree.* = .{ .frame = child_frame, .state = .{ .root = child_frame.document.asNode() }, .visual = true };
+                            const child_root: u32 = @intCast(boxes.items.len);
+                            const viewport = try arena.alloc(CaptureStyle.Declaration, 6);
+                            inline for (.{ "-lp-viewport-width", "-lp-viewport-height", "width", "height", "left", "top" }, .{ child_viewport.width, child_viewport.height, child_viewport.width, child_viewport.height, rect.content_x, rect.content_y }, 0..) |name, size, vi| {
+                                const value = try arena.print("{d}px", .{size});
+                                viewport[vi] = .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len };
+                            }
+                            try boxes.append(arena, .{ .parent = index, .kind = 4, .tag = "document", .tag_len = 8, .text = "", .text_len = 0, .declarations = viewport.ptr, .declarations_len = viewport.len, .scroll_x = @floatFromInt(child_frame.window.getScrollX()), .scroll_y = @floatFromInt(child_frame.window.getScrollY()) });
+                            try elements.append(arena, null);
+                            try stack.append(arena, .{ .parent = child_root, .iter = .init(child_tree.children(child_frame.document.asNode(), false)) });
+                            continue;
+                        }
+                    }
+                };
                 if (!replaced) {
-                    const iter = if (el.is(Slot)) |slot| tree.slotted(slot) else RenderTree.Slotted.init(tree.content(el, display == .flex or display == .grid));
+                    const iter = if (el.is(Slot)) |slot| owner_tree.slotted(slot) else RenderTree.Slotted.init(owner_tree.content(el, display == .flex or display == .grid));
                     try stack.append(arena, .{ .parent = index, .iter = iter });
                 }
             },

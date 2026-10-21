@@ -150,6 +150,12 @@ pub struct LpLayout {
     /// glyphs of a face it can't embed as that font's missing-glyph box.
     pub fonts: *const LpFont,
     pub fonts_len: usize,
+    /// CSS scene sources and ordered non-text paint layers. Empty for the
+    /// semantic layout API; owned by the same layout handle.
+    pub source_blocks: *const LpBlock,
+    pub source_blocks_len: usize,
+    pub paints: *const LpLayoutPaint,
+    pub paints_len: usize,
 }
 
 /// "No index" for `marker_line` and `LpCluster.glyph`.
@@ -172,6 +178,21 @@ pub struct LpLayoutBlock {
     /// BLOCK_* kind.
     pub kind: u8,
     pub quote_bars: u8,
+    pub paint: u32,
+    pub clip_x: f32,
+    pub clip_y: f32,
+    pub clip_w: f32,
+    pub clip_h: f32,
+}
+
+#[repr(C)]
+pub struct LpLayoutPaint {
+    pub x: f32,
+    pub y: f32,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: *const u8,
+    pub alpha: *const u8,
 }
 
 #[repr(C)]
@@ -206,6 +227,7 @@ pub struct LpRun {
     pub glyphs_len: u32,
     pub underline: LpDecoration,
     pub strike: LpDecoration,
+    pub alpha: u8,
 }
 
 /// A line drawn `offset` above the baseline, `size` thick, over the run.
@@ -697,6 +719,11 @@ pub struct LayoutHandle {
     glyphs: Vec<LpGlyph>,
     clusters: Vec<LpCluster>,
     fonts: Vec<LpFont>,
+    source_blocks: Vec<LpBlock>,
+    source_spans: Vec<Vec<LpSpan>>,
+    source_text: Vec<Vec<(String, String)>>,
+    paints: Vec<LpLayoutPaint>,
+    pixels: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl LayoutHandle {
@@ -719,6 +746,10 @@ impl LayoutHandle {
             clusters_len: self.clusters.len(),
             fonts: self.fonts.as_ptr(),
             fonts_len: self.fonts.len(),
+            source_blocks: self.source_blocks.as_ptr(),
+            source_blocks_len: self.source_blocks.len(),
+            paints: self.paints.as_ptr(),
+            paints_len: self.paints.len(),
         }
     }
 
@@ -731,6 +762,11 @@ impl LayoutHandle {
             glyphs: Vec::new(),
             clusters: Vec::new(),
             fonts: Vec::new(),
+            source_blocks: Vec::new(),
+            source_spans: Vec::new(),
+            source_text: Vec::new(),
+            paints: Vec::new(),
+            pixels: Vec::new(),
         };
         let (data, name, mono) = FONTS[0];
         h.fonts.push(LpFont {
@@ -764,6 +800,11 @@ impl LayoutHandle {
                 marker_line,
                 kind: p.kind,
                 quote_bars: p.quote_bars,
+                paint: LAYOUT_NONE,
+                clip_x: 0.0,
+                clip_y: 0.0,
+                clip_w: 0.0,
+                clip_h: 0.0,
             });
         }
         // font_index only knows the bundled faces by name.
@@ -870,6 +911,7 @@ impl LayoutHandle {
                 .map(|deg| deg.to_radians().tan())
                 .unwrap_or(0.0),
             color: style.brush.packed(),
+            alpha: style.brush.3,
             offset: gr.offset(),
             baseline: oy + gr.baseline(),
             advance: gr.advance(),
@@ -995,7 +1037,9 @@ struct Block<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Rgb(u8, u8, u8, u8);
+// The optional scene source keeps differently owned text backgrounds in
+// separate shaping runs. It is private; PDF/FFI colors remain packed RGB.
+struct Rgb(u8, u8, u8, u8, u32);
 
 impl Rgb {
     fn packed(self) -> u32 {
@@ -1008,9 +1052,9 @@ const PAGE_MARGIN: f32 = 16.0;
 const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 20.0;
 const PRE_PAD: f32 = 8.0;
-const TEXT_COLOR: Rgb = Rgb(0x1f, 0x1f, 0x1f, 255);
-const RULE_COLOR: Rgb = Rgb(0xcc, 0xcc, 0xcc, 255);
-const PRE_BG: Rgb = Rgb(0xf4, 0xf4, 0xf4, 255);
+const TEXT_COLOR: Rgb = Rgb(0x1f, 0x1f, 0x1f, 255, 0);
+const RULE_COLOR: Rgb = Rgb(0xcc, 0xcc, 0xcc, 255, 0);
+const PRE_BG: Rgb = Rgb(0xf4, 0xf4, 0xf4, 255, 0);
 /// Device pixels per side. Chrome's own full-page captures top out around here.
 const MAX_RASTER_DIM: u64 = 16384;
 /// Device pixels in total, 4 bytes each: a 256MB ceiling on the pixmap. A 4K
@@ -1290,6 +1334,7 @@ impl Renderer {
                         (span.color >> 8) as u8,
                         span.color as u8,
                         255,
+                        0,
                     );
                     props.push(StyleProperty::Brush(c));
                     props.push(StyleProperty::UnderlineBrush(Some(c)));
@@ -1485,7 +1530,7 @@ impl Renderer {
         for line in layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(gr) = item {
-                    self.draw_glyph_run(pixmap, &gr, ox, oy, None, 1.0);
+                    self.draw_glyph_run(pixmap, &gr, ox, oy, None, 1.0, None);
                 }
             }
         }
@@ -1499,6 +1544,7 @@ impl Renderer {
         oy: f32,
         mask: Option<&tiny_skia::Mask>,
         alpha: f32,
+        background: Option<(&Paint<'_>, Option<&tiny_skia::Mask>)>,
     ) {
         let run = gr.run();
         let font = run.font();
@@ -1560,6 +1606,18 @@ impl Renderer {
                 // Outlines are y-up and in font units; scale and flip them
                 // onto the pixmap.
                 let t = Transform::from_row(scale, 0.0, skew * scale, -scale, gx, gy);
+                if let Some((paint, background_mask)) = background {
+                    // The shader is in CSS/device space, not glyph font units.
+                    if let Some(path) = path.clone().transform(t) {
+                        pixmap.fill_path(
+                            &path,
+                            paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            background_mask,
+                        );
+                    }
+                }
                 pixmap.fill_path(path, &paint, FillRule::Winding, t, mask);
             }
         }
@@ -1586,6 +1644,9 @@ impl Renderer {
             );
             if let Some(r) = Rect::from_xywh(x0, (baseline - off).round(), gr.advance(), sz.round())
             {
+                if let Some((paint, background_mask)) = background {
+                    pixmap.fill_rect(r, paint, Transform::identity(), background_mask);
+                }
                 pixmap.fill_rect(r, &p2, Transform::identity(), mask);
             }
         }

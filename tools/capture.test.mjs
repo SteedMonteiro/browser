@@ -2,13 +2,43 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {performance} from 'node:perf_hooks';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { encodeFrames, recordVideo, screenshot } from './capture.mjs';
+
+for (const mode of ['stdin', 'eval', 'file']) test(`capture module imports from Node ${mode} without running CLI`, async () => {
+  await temporary(async dir => {
+    const source = `const module = await import(${JSON.stringify(new URL('./capture.mjs', import.meta.url).href)}); if (typeof module.encodeFrames !== 'function' || typeof module.recordVideo !== 'function') throw Error('Missing capture exports'); console.log('import-only');`;
+    const file = join(dir, 'import.mjs');
+    if (mode === 'file') await writeFile(file, source);
+    const args = mode === 'file' ? [file] : mode === 'eval' ? ['--input-type=module', '--eval', source] : ['--input-type=module', '-'];
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8', input: mode === 'stdin' ? source : undefined });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, 'import-only\n');
+  });
+});
+
+test('capture CLI help is unchanged through a symlink', async () => {
+  await temporary(async dir => {
+    const target = fileURLToPath(new URL('./capture.mjs', import.meta.url)), alias = join(dir, 'capture-alias.mjs');
+    await symlink(target, alias);
+    const direct = spawnSync(process.execPath, [target, '--help'], { encoding: 'utf8' });
+    const linked = spawnSync(process.execPath, [alias, '--help'], { encoding: 'utf8' });
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.match(direct.stdout, /--screenshot page.png/);
+    assert.equal(linked.status, 0, linked.stderr);
+    assert.equal(linked.stdout, direct.stdout);
+    assert.equal(linked.stderr, direct.stderr);
+  });
+});
 
 const available = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 function png(color, size = '34x26') {
@@ -16,12 +46,21 @@ function png(color, size = '34x26') {
   assert.equal(result.status, 0, result.stderr.toString());
   return result.stdout;
 }
-function session(image) {
-  return { async send(method, params) {
+// Declared CDP double: same-session events and explicit setup, not native browser proof.
+function session(image, {url = 'https://capture.fixture.test/', readyState = 'complete'} = {}) {
+  const cdp = new EventEmitter();
+  cdp.send = async (method, params) => {
+    if (method === 'Page.enable' || method === 'Page.setLifecycleEventsEnabled') return {};
+    if (method === 'Page.getFrameTree') return {frameTree:{frame:{id:'main',loaderId:'loader-1',url}}};
+    if (method === 'Runtime.evaluate') {
+      assert.equal(params.expression, 'document.readyState');
+      return {result:{value:readyState}};
+    }
     assert.equal(method, 'Page.captureScreenshot');
     assert.equal(params.format, 'png');
-    return { data: image.toString('base64') };
-  } };
+    return typeof image === 'function' ? image() : {data:image.toString('base64')};
+  };
+  return cdp;
 }
 async function temporary(run) {
   const dir = await mkdtemp(join(tmpdir(), 'lightpanda-capture-test-'));
@@ -48,13 +87,13 @@ test('MP4 keeps wall-clock duration under slow captures and contains changing fr
   await temporary(async dir => {
     const red = png('red'), blue = png('blue');
     let active = 0, peak = 0, calls = 0;
-    const cdp = { async send() {
+    const cdp = session(async () => {
       peak = Math.max(peak, ++active);
       const image = calls++ === 0 ? red : blue;
       await delay(160);
       active--;
       return { data: image.toString('base64') };
-    } };
+    });
     const path = join(dir, 'page.mp4');
     const result = await recordVideo(cdp, { path, fps: 10, duration: 0.5 });
     assert.equal(peak, 1);
@@ -78,10 +117,10 @@ test('WebM finalizes on abort and preserves an existing destination', { skip: !a
     const image = png('green');
     const stop = new AbortController();
     let calls = 0;
-    const cdp = { async send() {
+    const cdp = session(async () => {
       if (++calls === 3) stop.abort();
       return { data: image.toString('base64') };
-    } };
+    });
     const path = join(dir, 'page.webm');
     const result = await recordVideo(cdp, { path, fps: 10, duration: 5, signal: stop.signal });
     assert.ok(result.frames >= 1 && result.frames < 50);
@@ -97,11 +136,11 @@ test('GIF preserves colors, dimensions and timing, loops and finalizes on abort'
   await temporary(async dir => {
     const red = png('red', '35x27'), blue = png('blue', '35x27');
     let calls = 0;
-    const cdp = { async send() {
+    const cdp = session(async () => {
       const image = calls++ === 0 ? red : blue;
       await delay(160);
       return { data: image.toString('base64') };
-    } };
+    });
     const path = join(dir, 'page.gif');
     const result = await recordVideo(cdp, { path, fps: 10, duration: 0.5 });
     const data = await readFile(path);
@@ -125,10 +164,10 @@ test('GIF preserves colors, dimensions and timing, loops and finalizes on abort'
 
     const stop = new AbortController();
     let samples = 0;
-    const aborted = { async send() {
+    const aborted = session(async () => {
       if (++samples === 3) stop.abort();
       return { data: red.toString('base64') };
-    } };
+    });
     const stoppedPath = join(dir, 'stopped.gif');
     const stopped = await recordVideo(aborted, { path: stoppedPath, duration: 5, signal: stop.signal });
     assert.ok(stopped.frames > 0 && stopped.frames < 50);
@@ -142,13 +181,13 @@ test('abort between sampling ticks captures the final page state once', { skip: 
     const red = png('red'), blue = png('blue');
     const stop = new AbortController();
     let calls = 0;
-    const cdp = { async send() {
+    const cdp = session(async () => {
       if (++calls === 1) {
         setTimeout(() => stop.abort(), 50);
         return { data: red.toString('base64') };
       }
       return { data: blue.toString('base64') };
-    } };
+    });
     const path = join(dir, 'final.gif');
     const result = await recordVideo(cdp, { path, fps: 1, duration: 60, signal: stop.signal });
     assert.equal(calls, 2);
@@ -188,10 +227,10 @@ test('capture/encoder failures leave no video or temporary files', { skip: !avai
     const path = join(dir, 'page.mp4');
     await assert.rejects(recordVideo(session(image), { path, ffmpeg: join(dir, 'missing-ffmpeg') }), /Cannot start FFmpeg/);
     let calls = 0;
-    const cdp = { async send() {
+    const cdp = session(async () => {
       if (++calls > 1) throw new Error('page closed');
       return { data: image.toString('base64') };
-    } };
+    });
     await assert.rejects(recordVideo(cdp, { path }), /page closed/);
     assert.deepEqual(await readdir(dir), []);
   });
@@ -209,7 +248,7 @@ test('odd viewport dimensions encode successfully; a resize aborts cleanly', { s
     assert.equal(info.height, 28);
     const resized = png('red', '40x30');
     let calls = 0;
-    const cdp = { async send() { return { data: (++calls === 1 ? first : resized).toString('base64') }; } };
+    const cdp = session(async () => ({ data: (++calls === 1 ? first : resized).toString('base64') }));
     await assert.rejects(recordVideo(cdp, { path: join(dir, 'resized.mp4'), duration: 1 }), /viewport size changed/);
     assert.deepEqual(await readdir(dir), ['page.mp4']);
   });
@@ -249,4 +288,109 @@ test('checkpoint clips preserve all frames, odd dimensions and existing destinat
     await assert.rejects(encodeFrames({ directory: dir, count: 2, path: join(dir, 'resized.mp4') }), /viewport size changed/);
     assert.deepEqual((await readdir(dir)).sort(), ['000001.png', '000002.png', 'checkpoints.gif', 'checkpoints.mp4', 'checkpoints.webm']);
   });
+});
+
+
+const flushSetup = async () => {for(let n=0;n<12;n++) await Promise.resolve();};
+function accelerateCaptureBounds(t, budgets) {
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    budgets.push(ms);
+    return original(callback, ms >= 29000 || ms === 3000 ? 5 : ms, ...args);
+  });
+}
+
+test('initial blank/replayed/foreign milestones never rearm the absolute deadline and listeners are removed', async t => {
+  await temporary(async dir => {
+    let now=0, captures=0;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({apis:['setTimeout']});
+    const cdp=session(async()=>{captures++;return new Promise(()=>{});},{url:'about:blank',readyState:'complete'});
+    const pending=recordVideo(cdp,{path:join(dir,'never.mp4')});pending.catch(()=>{});
+    await flushSetup(); assert.equal(captures,1);
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-1'});
+    cdp.emit('Page.frameNavigated',{frame:{id:'child',parentId:'main',loaderId:'child-loader',url:'https://child.test/'}});
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'child',loaderId:'child-loader'});
+    now=29000; t.mock.timers.tick(29000);
+    cdp.emit('Page.frameNavigated',{frame:{id:'main',loaderId:'loader-2',url:'https://next.test/'}});
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-1'});
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-2'});
+    now=30000; t.mock.timers.tick(1000);
+    await assert.rejects(pending,/Native frame capture timed out after 30000ms/);
+    assert.equal(captures,1);assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+  });
+});
+
+test('already-loaded document qualifies its first PNG and its second capture keeps the3000ms bound', {skip:!available}, async t => {
+  await temporary(async dir => {
+    const image=png('red'), budgets=[];let captures=0;
+    accelerateCaptureBounds(t,budgets);
+    const cdp=session(async()=>++captures===1?{data:image.toString('base64')}:new Promise(()=>{}));
+    await assert.rejects(recordVideo(cdp,{path:join(dir,'steady.mp4'),fps:10,duration:0.01}),/Native frame capture timed out after 3000ms/);
+    assert.equal(captures,2);assert.ok(budgets.some(ms=>ms>29000));assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+  });
+});
+
+test('navigation during first PNG requires a new qualified capture and never grants the next steady sample30000', {skip:!available}, async t => {
+  await temporary(async dir => {
+    const image=png('blue');let captures=0,cdp;const byCapture=[];
+    t.mock.method(performance,'now',()=>0);
+    const original=globalThis.setTimeout;
+    t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+      if(captures)byCapture.push({capture:captures,ms});
+      return original(fn,ms>=29000||ms===3000?5:ms,...args);
+    });
+    cdp=session(async()=>{
+      captures++;
+      if(captures===1){
+        cdp.emit('Page.frameNavigated',{frame:{id:'main',loaderId:'loader-2',url:'https://next.test/'}});
+        cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'child',loaderId:'loader-2'});
+        cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-1'});
+        cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-2'});
+      }
+      return captures<3?{data:image.toString('base64')}:new Promise(()=>{});
+    });
+    await assert.rejects(recordVideo(cdp,{path:join(dir,'navigation.mp4'),fps:10,duration:0.2}),/Native frame capture timed out after 3000ms/);
+    assert.equal(captures,3);
+    assert.ok(byCapture.some(r=>r.capture===2&&r.ms===30000));
+    assert.ok(byCapture.some(r=>r.capture===3&&r.ms===3000));
+    assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+  });
+});
+
+test('stop and detach during first capture preserve the cause and observe a later rejection without publishing', async()=>{
+  for(const kind of ['stop','detach'])await temporary(async dir=>{
+    let rejectCapture;const stop=new AbortController();
+    const cdp=session(()=>new Promise((_,reject)=>{rejectCapture=reject;}),{url:'about:blank',readyState:'loading'});
+    const pending=recordVideo(cdp,{path:join(dir,'initial.mp4'),signal:stop.signal});pending.catch(()=>{});
+    await flushSetup();assert.equal(typeof rejectCapture,'function');
+    const reason=new Error('owned caller stop');
+    if(kind==='stop')stop.abort(reason);else cdp.emit('Inspector.detached',{});
+    if(kind==='stop')await assert.rejects(pending,error=>error===reason);
+    else await assert.rejects(pending,/Recording CDP session detached/);
+    rejectCapture(new Error('late capture rejection'));await flushSetup();
+    assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+  });
+});
+
+
+test('unqualified blank and foreign lifecycle replays do not turn successful initial PNGs into steady phase', {skip:!available}, async t=>{
+ await temporary(async dir=>{
+  const image=png('red');let captures=0,cdp;const budgets=[];
+  t.mock.method(performance,'now',()=>0);
+  accelerateCaptureBounds(t,budgets);
+  cdp=session(async()=>{
+   captures++;
+   if(captures===1){
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-1'});
+    cdp.emit('Page.frameNavigated',{frame:{id:'child',parentId:'main',loaderId:'child-loader',url:'https://child.test/'}});
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'child',loaderId:'child-loader'});
+    cdp.emit('Page.frameNavigated',{frame:{id:'main',loaderId:'loader-2',url:'https://next.test/'}});
+    cdp.emit('Page.lifecycleEvent',{name:'DOMContentLoaded',frameId:'main',loaderId:'loader-1'});
+   }
+   return captures<3?{data:image.toString('base64')}:new Promise(()=>{});
+  },{url:'about:blank',readyState:'complete'});
+  await assert.rejects(recordVideo(cdp,{path:join(dir,'unqualified.mp4'),fps:10,duration:0.2}),/Native frame capture timed out after 30000ms/);
+  assert.equal(captures,3);assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+ });
 });

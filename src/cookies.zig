@@ -121,6 +121,7 @@ fn writeJson(jar: *const Cookie.Jar, w: *std.Io.Writer) !void {
             // Left out for an unspecified cookie, as Network.getCookies
             // does, so that it's still Lax by default once loaded back.
             .sameSite = if (c.same_site_default) null else @tagName(c.same_site),
+            .partitionKey = c.partition_key,
         }, .{ .emit_null_optional_fields = false }, w);
     }
 
@@ -139,6 +140,7 @@ const JsonCookie = struct {
     secure: ?bool = null,
     httpOnly: ?bool = null,
     sameSite: ?[]const u8 = null,
+    partitionKey: ?Cookie.PartitionKey = null,
 
     fn toCookie(self: JsonCookie, allocator: Allocator) !Cookie {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -154,8 +156,12 @@ const JsonCookie = struct {
         // A missing or unrecognised sameSite leaves the cookie unspecified.
         const same_site = Cookie.SameSite.parse(self.sameSite);
 
+        const partition = if (self.partitionKey) |key| try Cookie.PartitionKey.fromUrl(a, key.topLevelSite, key.hasCrossSiteAncestor) else null;
+        if (partition != null and !(self.secure orelse false)) return error.InvalidCookie;
         return .{
             .arena = arena,
+            .partition_key = partition,
+            .partitioned = partition != null,
             .name = name,
             .value = value,
             .domain = domain,

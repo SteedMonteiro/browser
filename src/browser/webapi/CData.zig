@@ -24,6 +24,7 @@ const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 
 const Node = @import("Node.zig");
+const Style = @import("element/html/Style.zig");
 pub const Text = @import("cdata/Text.zig");
 pub const Comment = @import("cdata/Comment.zig");
 pub const CDATASection = @import("cdata/CDATASection.zig");
@@ -357,6 +358,9 @@ pub fn isEqualNode(self: *const CData, other: *const CData) bool {
 /// Text data can flip `:empty` but never a live collection, so only the style
 /// stamp moves.
 fn dataChanged(self: *CData, old: String, frame: *Frame) void {
+    if (self.asNode()._parent) |parent| {
+        if (parent.is(Style)) |style| style.textChanged(frame);
+    }
     frame.styleChanged();
     Frame.observers.notifyCharacterDataChange(frame, self.asNode(), old);
 }

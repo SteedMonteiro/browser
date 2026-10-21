@@ -94,6 +94,7 @@ factory: Factory,
 // objects allocate out of this.
 _arena: *lp.Arena,
 arena: Allocator,
+_audio_owners: std.ArrayList(*@import("webapi/audio.zig").Owner) = .empty,
 
 // Lazily-created per-node state, kept out of the nodes themselves because
 // few nodes ever need it. Keyed by node pointer and held by the Page, not a
@@ -135,6 +136,7 @@ element_part_lists: Element.PartListLookup = .empty,
 element_token_lists: Element.TokenListLookup = .empty,
 element_shadow_roots: Element.ShadowRootLookup = .empty,
 element_scroll_positions: Element.ScrollPositionLookup = .empty,
+image_data: std.AutoHashMapUnmanaged(*Element.Html.Image, []const u8) = .empty,
 element_namespace_uris: Element.NamespaceUriLookup = .empty,
 svg_animated_enumerations: AnimatedEnumeration.Lookup = .empty,
 svg_animated_lengths: AnimatedLength.Lookup = .empty,
@@ -255,11 +257,11 @@ pub fn getViewport(self: *const Page) Viewport {
     return self.session.browser.getViewport();
 }
 
-pub fn viewportChanged(self: *Page) void {
-    self.frame.viewportChanged();
+pub fn viewportChanged(self: *Page, resized: bool) void {
+    self.frame.viewportChanged(resized);
     var i: usize = 0;
     while (i < self.popups.items.len) : (i += 1) {
-        self.popups.items[i].viewportChanged();
+        self.popups.items[i].viewportChanged(resized);
     }
 }
 
@@ -312,6 +314,10 @@ pub fn deinit(self: *Page) void {
 
     self.frame.deinit();
 
+    var image_data = self.image_data.valueIterator();
+    while (image_data.next()) |data| self.session.browser.allocator.free(data.*);
+    self.image_data.deinit(self.arena);
+
     {
         var svg_point_lists = self._svg_point_lists.valueIterator();
         while (svg_point_lists.next()) |list| {
@@ -363,6 +369,11 @@ pub fn deinit(self: *Page) void {
         }
         self.finalizer_callbacks = .empty;
     }
+
+    // Audio wrappers can outlive a Frame in another realm. Retire their
+    // owner references only after all Page finalizer callbacks above.
+    for (self._audio_owners.items) |audio| audio.deinit();
+    self._audio_owners = .empty;
 
     self.globals.deinit();
 

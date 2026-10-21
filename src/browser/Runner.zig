@@ -226,6 +226,8 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
     const has_runnable_page = hasRunnablePage(session);
 
     if (has_runnable_page) {
+        const trace = log.CaptureSpan.start("macrotasks", null, null);
+        defer log.CaptureSpan.end(trace);
         try browser.runMacrotasks();
     }
 
@@ -250,6 +252,7 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
         // Indexed: notifyNetworkIdle dispatches to listeners.
         const page = session.pages.items[page_index];
         if (page.replacement != null) continue; // frozen; the replacement is live
+        page.frame.checkContentfulPaint();
         page.frame.checkIdleNotifications(total_http_activity);
     }
 

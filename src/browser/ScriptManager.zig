@@ -133,6 +133,7 @@ fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
 // when the fetch settles. false (duplicate hint) = no event will fire.
 // element is null when the hint came from the prescan rather than a <link>.
 pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const u8) !bool {
+    if (self.frame._session.script_execution_disabled) return false;
     if (self.preloaded_scripts.contains(url)) {
         return false;
     }
@@ -210,6 +211,7 @@ fn waitForPreload(self: *ScriptManager, url: [:0]const u8) ?*Script {
 }
 
 pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_element: *Element.Html.Script, comptime ctx: []const u8) !void {
+    if (self.frame._session.script_execution_disabled) return;
     if (script_element._executed) {
         // If a script tag gets dynamically created and added to the dom:
         //    document.getElementsByTagName('head')[0].appendChild(script)

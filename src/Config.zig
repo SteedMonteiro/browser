@@ -276,6 +276,7 @@ const CommonOptions = .{
     .{ .name = "http_cache_dir", .type = ?[]const u8, .path = true },
     .{ .name = "http_cache_entry_limit", .type = ?u32, .default = 1000 },
     .{ .name = "http_debug", .type = bool },
+    .{ .name = "tls_spki_pins", .type = ?[:0]const u8, .validator = spkiPinsValidator },
     .{ .name = "http_curves", .type = ?[:0]const u8, .validator = httpCurvesValidator },
     .{ .name = "render_font", .type = []const u8, .multiple = true, .path = true },
     .{ .name = "web_bot_auth_key_file", .type = ?[]const u8, .path = true },
@@ -285,6 +286,7 @@ const CommonOptions = .{
     .{ .name = "locale", .type = [:0]const u8, .default = HttpHeaders.default_locale, .validator = localeValidator },
     .{ .name = "timezone", .type = ?[:0]const u8, .validator = timezoneValidator },
     .{ .name = "block_private_networks", .type = bool },
+    .{ .name = "require_network_interception", .type = bool },
     .{ .name = "block_cidrs", .type = ?[]const u8, .validator = accumulateValidator },
     .{ .name = "block_urls", .type = ?[]const u8, .validator = accumulateValidator },
     .{ .name = "adblock_lists", .type = ?[]const u8, .validator = accumulateValidator, .path = true },
@@ -578,9 +580,16 @@ pub fn interactive(self: *const Config) bool {
     };
 }
 
+pub fn tlsSpkiPins(self: *const Config) ?[:0]const u8 {
+    return switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.tls_spki_pins,
+        else => null,
+    };
+}
+
 pub fn tlsVerifyHost(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| !opts.insecure_disable_tls_host_verification,
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.tls_spki_pins != null or !opts.insecure_disable_tls_host_verification,
         // `version --check` talks to the release endpoint; always verify.
         .version => true,
         else => unreachable,
@@ -911,6 +920,14 @@ pub fn webBotAuth(self: *const Config) ?WebBotAuthConfig {
             .domain = opts.web_bot_auth_domain orelse return null,
         },
         else => null,
+    };
+}
+
+/// Public-browser hosts require an address-pinned CDP decision before every send.
+pub fn requireNetworkInterception(self: *const Config) bool {
+    return switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.require_network_interception,
+        else => false,
     };
 }
 
@@ -1741,6 +1758,28 @@ fn timezoneValidator(allocator: Allocator, args: *std.process.Args.Iterator, fie
 
 // libcurl only stores the string; BoringSSL parses it at handshake time, so
 // a bad name would fail every request with a misleading SslCipher error.
+fn spkiPinsValidator(allocator: Allocator, args: *std.process.Args.Iterator, field: *?[:0]const u8) !void {
+    const raw = args.next() orelse return error.MissingArgument;
+    var list = std.mem.splitScalar(u8, raw, ';');
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var count: usize = 0;
+    while (list.next()) |pin| {
+        if (pin.len != 44 or pin[43] != '=' or count == 16) return error.InvalidArgument;
+        var bytes: [32]u8 = undefined;
+        std.base64.standard.Decoder.decode(&bytes, pin) catch return error.InvalidArgument;
+        var encoded: [44]u8 = undefined;
+        if (!std.mem.eql(u8, std.base64.standard.Encoder.encode(&encoded, &bytes), pin)) return error.InvalidArgument;
+        if (count > 0) try out.writer.writeByte(';');
+        try out.writer.writeAll("sha256//");
+        try out.writer.writeAll(pin);
+        count += 1;
+    }
+    if (count == 0) return error.InvalidArgument;
+    try out.writer.writeByte(0);
+    const bytes = out.written();
+    field.* = bytes[0 .. bytes.len - 1 :0];
+}
+
 fn httpCurvesValidator(allocator: Allocator, args: *std.process.Args.Iterator, field: *?[:0]const u8) !void {
     const str = args.next() orelse return error.MissingArgument;
 

@@ -226,8 +226,9 @@ fn parsePart(self: *Parser, arena: Allocator) !Part {
         },
         '[' => .{ .attribute = try self.attribute(arena) },
         ':' => if (self.isPseudoElementStart()) blk: {
+            const before = self.input;
             try self.pseudoElement();
-            break :blk .pseudo_element;
+            break :blk .{ .pseudo_element = try arena.dupe(u8, before[0 .. before.len - self.input.len]) };
         } else .{ .pseudo_class = try self.pseudoClass(arena) },
         'a'...'z', 'A'...'Z', '_', '\\', 0x80...0xFF => blk: {
             // Use parseIdentifier for full escape support

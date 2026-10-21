@@ -28,10 +28,13 @@ const lp = @import("lightpanda");
 const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
 const js = @import("../js/js.zig");
+const screenshot = @import("../screenshot.zig");
 
 const Node = @import("../webapi/Node.zig");
 const Event = @import("../webapi/Event.zig");
 const Element = @import("../webapi/Element.zig");
+const Range = @import("../webapi/Range.zig");
+const StaticRange = @import("../webapi/StaticRange.zig");
 const TreeWalker = @import("../webapi/TreeWalker.zig");
 const TextEvent = @import("../webapi/event/TextEvent.zig");
 const InputEvent = @import("../webapi/event/InputEvent.zig");
@@ -54,9 +57,57 @@ pub const mouse_button = struct {
     pub const fifth: i32 = 4; // forward
 };
 
+const Point = struct { x: f64, y: f64 };
+
+fn frameOrigin(frame: *Frame) Point {
+    var origin: Point = .{ .x = 0, .y = 0 };
+    var current = frame;
+    while (current.parent) |parent| : (current = parent) {
+        const rect = screenshot.frameRect(current) orelse break;
+        origin.x += rect.x;
+        origin.y += rect.y;
+    }
+    return origin;
+}
+
+fn eventCoordinates(from: *Frame, owner: *Frame, x: f64, y: f64, screen_point: ?Point) struct { client: Point, screen: Point } {
+    const origin = frameOrigin(from);
+    const screen = screen_point orelse Point{ .x = origin.x + x, .y = origin.y + y };
+    const target_origin = if (from == owner) origin else frameOrigin(owner);
+    return .{ .client = .{ .x = screen.x - target_origin.x, .y = screen.y - target_origin.y }, .screen = screen };
+}
+
+const MouseHit = struct { frame: *Frame, target: *Element, x: f64, y: f64 };
+
+fn mouseTarget(frame: *Frame, x: f64, y: f64) !?MouseHit {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    var current = frame;
+    var point: Point = .{ .x = x, .y = y };
+    var fallback: ?MouseHit = null;
+    while (true) {
+        var target = (try current.document.elementFromPoint(point.x, point.y, current)) orelse return fallback;
+        if (target.is(Element.Html.Option)) |option| {
+            if (option.ownerSelect()) |select| {
+                if (select.isMenuList()) target = select.asElement();
+            }
+        }
+        const hit: MouseHit = .{ .frame = current, .target = target, .x = point.x, .y = point.y };
+        const iframe = target.is(Element.Html.IFrame) orelse return hit;
+        const child = (iframe._window orelse return hit)._frame;
+        if (child.isGoingAway()) return hit;
+        const rect = screenshot.frameRect(child) orelse return hit;
+        if (point.x < rect.x or point.x >= rect.x + rect.width or point.y < rect.y or point.y >= rect.y + rect.height) return hit;
+        fallback = hit;
+        current = child;
+        point.x -= rect.x;
+        point.y -= rect.y;
+    }
+}
+
 const HoverContext = struct {
     x: f64 = 0,
     y: f64 = 0,
+    screen: ?Point = null,
     buttons: u16 = 0,
     modifiers: Modifiers = .{},
 
@@ -87,7 +138,87 @@ pub fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
         return;
     }
     page.input_hover_target = to;
-    dispatchBoundaryEvents(frame, from, to, emitter);
+    invalidateHover(frame, from, to);
+    dispatchHoverBoundaryEvents(frame, from, to, emitter);
+}
+
+fn hoverRoot(frame: *Frame) *Frame {
+    var root = frame;
+    while (root.parent) |parent| root = parent;
+    return root;
+}
+
+fn invalidateHover(frame: *Frame, from: ?*Element, to: ?*Element) void {
+    const old = hoverRoot(if (from) |el| el.ownerFrame(frame) orelse frame else frame);
+    const new = hoverRoot(if (to) |el| el.ownerFrame(frame) orelse frame else frame);
+    if (!old.isGoingAway()) old.renderingChanged();
+    if (new != old and !new.isGoingAway()) new.renderingChanged();
+}
+
+pub fn isHovered(element: *Element, frame: *Frame) bool {
+    const owner = element.ownerFrame(frame) orelse return false;
+    if (owner.isGoingAway()) return false;
+    const hovered = owner.page.input_hover_target orelse return false;
+    _ = connectedHoverOwner(hovered, owner) orelse return false;
+    const target = hoverTargetInFrame(hovered, owner, owner) orelse return false;
+    var current: ?*Node = target.asNode();
+    while (current) |node| : (current = node.flatTreeParent(owner)) {
+        if (node == element.asNode()) return true;
+    }
+    return false;
+}
+
+pub fn forgetDisconnectedHover(frame: *Frame) void {
+    const hovered = frame.page.input_hover_target orelse return;
+    if (connectedHoverOwner(hovered, frame) != null) return;
+    // shortcut: removal clears hover until the next native move; track pointer position if automatic retargeting is required.
+    frame.page.input_hover_target = null;
+    invalidateHover(frame, hovered, null);
+}
+
+fn connectedHoverOwner(target: *Element, frame: *Frame) ?*Frame {
+    if (!target.asNode().isConnected()) return null;
+    const owner = target.ownerFrame(frame) orelse return null;
+    var current = owner;
+    while (!current.isGoingAway()) {
+        const parent = current.parent orelse return owner;
+        const container = current.iframe orelse return null;
+        if (!container.asNode().isConnected()) return null;
+        current = parent;
+    }
+    return null;
+}
+
+fn hoverTargetInFrame(target: ?*Element, owner: *Frame, frame: *Frame) ?*Element {
+    var element = target orelse return null;
+    var current = element.ownerFrame(frame) orelse return null;
+    while (current != owner) {
+        element = (current.iframe orelse return null).asElement();
+        current = current.parent orelse return null;
+    }
+    return element;
+}
+
+fn dispatchHoverBoundaryEvents(frame: *Frame, from: ?*Element, to: ?*Element, emitter: anytype) void {
+    var current = if (from) |old| old.ownerFrame(frame) else null;
+    while (current) |owner| : (current = owner.parent) {
+        const old = hoverTargetInFrame(from, owner, frame);
+        const new = hoverTargetInFrame(to, owner, frame);
+        if (old != new) dispatchBoundaryEvents(frame, old, new, emitter);
+    }
+    // Enter new documents outermost first; shared ancestors were handled above.
+    const destination = if (to) |target| target.ownerFrame(frame) else null;
+    current = destination;
+    var count: usize = 0;
+    while (current) |owner| : (current = owner.parent) {
+        if (hoverTargetInFrame(from, owner, frame) != null) break;
+        count += 1;
+    }
+    while (count > 0) : (count -= 1) {
+        var owner = destination orelse break;
+        for (1..count) |_| owner = owner.parent orelse break;
+        dispatchBoundaryEvents(frame, null, hoverTargetInFrame(to, owner, frame), emitter);
+    }
 }
 
 /// `emitter.emit` fires one boundary event, named by its suffix ("out",
@@ -144,14 +275,19 @@ fn dispatchBoundaryEvents(frame: *Frame, from: ?*Element, to: ?*Element, emitter
 }
 
 fn dispatchPointerBoundary(frame: *Frame, target: *Element, comptime pointer_typ: []const u8, related: ?*Element, bubbling: bool, ctx: HoverContext) void {
+    const owner = target.ownerFrame(frame) orelse return;
+    const coords = eventCoordinates(frame, owner, ctx.x, ctx.y, ctx.screen);
     const modifiers = ctx.modifiers;
-    const related_target = if (related) |r| r.asEventTarget() else null;
+    const related_target = if (related) |r| (if (r.ownerFrame(owner) == owner) r.asEventTarget() else null) else null;
     const pointer_event = PointerEvent.initTrusted(pointer_typ, .{
         .bubbles = bubbling,
         .cancelable = bubbling,
         .composed = bubbling,
-        .clientX = ctx.x,
-        .clientY = ctx.y,
+        .view = owner.window,
+        .clientX = coords.client.x,
+        .clientY = coords.client.y,
+        .screenX = coords.screen.x,
+        .screenY = coords.screen.y,
         // No button changed state: https://www.w3.org/TR/pointerevents3/#the-button-property
         .button = -1,
         .buttons = ctx.buttons,
@@ -163,35 +299,40 @@ fn dispatchPointerBoundary(frame: *Frame, target: *Element, comptime pointer_typ
         .shiftKey = modifiers.shift,
         .altKey = modifiers.alt,
         .metaKey = modifiers.meta,
-    }, frame) catch |err| {
+    }, owner) catch |err| {
         log.debug(.frame, "boundary pointer event", .{ .err = err, .type = pointer_typ });
         return;
     };
-    frame._event_manager.dispatch(target.asEventTarget(), pointer_event.asEvent()) catch |err| {
+    owner._event_manager.dispatch(target.asEventTarget(), pointer_event.asEvent()) catch |err| {
         log.debug(.frame, "boundary pointer dispatch", .{ .err = err, .type = pointer_typ });
     };
 }
 
 fn dispatchMouseBoundary(frame: *Frame, target: *Element, comptime mouse_typ: []const u8, related: ?*Element, bubbling: bool, ctx: HoverContext) void {
+    const owner = target.ownerFrame(frame) orelse return;
+    const coords = eventCoordinates(frame, owner, ctx.x, ctx.y, ctx.screen);
     const modifiers = ctx.modifiers;
-    const related_target = if (related) |r| r.asEventTarget() else null;
+    const related_target = if (related) |r| (if (r.ownerFrame(owner) == owner) r.asEventTarget() else null) else null;
     const mouse_event = MouseEvent.initTrusted(comptime .wrap(mouse_typ), .{
         .bubbles = bubbling,
         .cancelable = bubbling,
         .composed = bubbling,
-        .clientX = ctx.x,
-        .clientY = ctx.y,
+        .view = owner.window,
+        .clientX = coords.client.x,
+        .clientY = coords.client.y,
+        .screenX = coords.screen.x,
+        .screenY = coords.screen.y,
         .buttons = ctx.buttons,
         .relatedTarget = related_target,
         .ctrlKey = modifiers.ctrl,
         .shiftKey = modifiers.shift,
         .altKey = modifiers.alt,
         .metaKey = modifiers.meta,
-    }, frame) catch |err| {
+    }, owner) catch |err| {
         log.debug(.frame, "boundary mouse event", .{ .err = err, .type = mouse_typ });
         return;
     };
-    frame._event_manager.dispatch(target.asEventTarget(), mouse_event.asEvent()) catch |err| {
+    owner._event_manager.dispatch(target.asEventTarget(), mouse_event.asEvent()) catch |err| {
         log.debug(.frame, "boundary mouse dispatch", .{ .err = err, .type = mouse_typ });
     };
 }
@@ -202,6 +343,7 @@ const Gesture = struct {
     click_count: u32 = 0,
     x: f64 = 0,
     y: f64 = 0,
+    screen: ?Point = null,
     modifiers: Modifiers = .{},
     pointer_type: []const u8 = "mouse",
     pointer_id: i32 = 1,
@@ -219,13 +361,17 @@ fn emitPointer(
     detail: u32,
 ) !bool {
     const owner = target.ownerFrame(frame) orelse frame;
+    const coords = eventCoordinates(frame, owner, g.x, g.y, g.screen);
     const boundary = comptime std.mem.eql(u8, typ, "pointerenter") or std.mem.eql(u8, typ, "pointerleave");
     const event: *PointerEvent = try .initTrusted(typ, .{
         .bubbles = !boundary,
         .cancelable = !boundary and comptime !std.mem.eql(u8, typ, "pointercancel"),
         .composed = !boundary,
-        .clientX = g.x,
-        .clientY = g.y,
+        .view = owner.window,
+        .clientX = coords.client.x,
+        .clientY = coords.client.y,
+        .screenX = coords.screen.x,
+        .screenY = coords.screen.y,
         .button = g.button,
         .buttons = g.buttons_down,
         .detail = detail,
@@ -252,12 +398,16 @@ fn emitMouse(
     detail: u32,
 ) !bool {
     const owner = target.ownerFrame(frame) orelse frame;
+    const coords = eventCoordinates(frame, owner, g.x, g.y, g.screen);
     const event: *MouseEvent = try .initTrusted(comptime .wrap(typ), .{
         .bubbles = true,
         .cancelable = true,
         .composed = true,
-        .clientX = g.x,
-        .clientY = g.y,
+        .view = owner.window,
+        .clientX = coords.client.x,
+        .clientY = coords.client.y,
+        .screenX = coords.screen.x,
+        .screenY = coords.screen.y,
         .button = g.button,
         .buttons = g.buttons_down,
         .detail = detail,
@@ -357,16 +507,16 @@ fn commonAncestor(a: *Node, b: *Node) ?*Node {
 
 /// A click whose mousedown and mouseup landed on different elements fires at
 /// their nearest common inclusive ancestor element.
-fn commonClickTarget(down: *Element, up: *Element) *Element {
+fn commonClickTarget(down: *Element, up: *Element) ?*Element {
     if (down == up) {
         return up;
     }
-    const ancestor = commonAncestor(down.asNode(), up.asNode()) orelse return up;
-    return ancestor.is(Element) orelse up;
+    const ancestor = commonAncestor(down.asNode(), up.asNode()) orelse return null;
+    return ancestor.is(Element);
 }
 
 pub fn moveSequence(frame: *Frame, target: *Element, g: Gesture) !void {
-    updateHoverTarget(frame, target, HoverContext{ .x = g.x, .y = g.y, .buttons = g.buttons_down, .modifiers = g.modifiers });
+    updateHoverTarget(frame, target, HoverContext{ .x = g.x, .y = g.y, .screen = g.screen, .buttons = g.buttons_down, .modifiers = g.modifiers });
     // A move changes no button: https://www.w3.org/TR/pointerevents3/#the-button-property
     var pg = g;
     pg.button = -1;
@@ -377,6 +527,7 @@ pub fn moveSequence(frame: *Frame, target: *Element, g: Gesture) !void {
 /// Returns whether the gesture's compat mouse events are suppressed: by the
 /// opening pointerdown, or for a chorded press, `chord_suppressed` carried over.
 fn pressSequence(frame: *Frame, target: *Element, g: Gesture, chord_suppressed: bool) !bool {
+    frame.document.setKeyboardFocus(false, frame);
     const starts_gesture = (g.buttons_down & ~buttonsBitmask(g.button)) == 0;
     // A chorded press is a buttons-mask change (pointermove), not a second
     // pointerdown: https://www.w3.org/TR/pointerevents3/#chorded-button-interactions
@@ -455,11 +606,12 @@ pub fn triggerClick(frame: *Frame, target: *Element, modifiers: Modifiers) !void
 }
 
 pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32) !void {
-    const target = (try frame.window._document.elementFromPoint(x, y, frame)) orelse {
+    const hit = (try mouseTarget(frame, x, y)) orelse {
         // Don't leave a prior gesture's state for the next message to misread.
         frame.page.input_pointer.reset();
         return;
     };
+    const target = hit.target;
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse press", .{
             .url = frame.url,
@@ -471,18 +623,23 @@ pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count
         });
     }
 
-    try frame.page.input_pointer.press(frame, target, .{
+    try frame.page.input_pointer.press(hit.frame, target, .{
         .button = button,
         // clickCount 0 (omitted) stays 0, not forced to 1: Chrome and Firefox
         // both fire mousedown with detail 0 in that case.
         .click_count = if (click_count > 0) @intCast(click_count) else 0,
-        .x = x,
-        .y = y,
+        .x = hit.x,
+        .y = hit.y,
+        .screen = eventCoordinates(frame, frame, x, y, null).screen,
     });
 }
 
 pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64) !void {
-    const target = (try frame.window._document.elementFromPoint(x, y, frame)) orelse return;
+    const hit = (try mouseTarget(frame, x, y)) orelse {
+        updateHoverTarget(frame, null, HoverContext{ .x = x, .y = y, .buttons = frame.page.input_pointer.held });
+        return;
+    };
+    const target = hit.target;
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse move", .{
             .url = frame.url,
@@ -493,21 +650,22 @@ pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64) !void {
         });
     }
 
-    try moveSequence(frame, target, .{ .buttons_down = frame.page.input_pointer.held, .x = x, .y = y });
+    try moveSequence(hit.frame, target, .{ .buttons_down = frame.page.input_pointer.held, .x = hit.x, .y = hit.y, .screen = eventCoordinates(frame, frame, x, y, null).screen });
 }
 
 pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32) !void {
     const pointer = &frame.page.input_pointer;
     // A release that misses every element still lets go of the button, so
     // the next message doesn't read it as held.
-    const hit = frame.window._document.elementFromPoint(x, y, frame) catch |err| {
+    const maybe_hit = mouseTarget(frame, x, y) catch |err| {
         pointer.releaseButton(button);
         return err;
     };
-    const target = hit orelse {
+    const hit = maybe_hit orelse {
         pointer.releaseButton(button);
         return;
     };
+    const target = hit.target;
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse release", .{
             .url = frame.url,
@@ -519,18 +677,23 @@ pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_cou
         });
     }
 
-    _ = try pointer.release(frame, target, .{
+    _ = try pointer.release(hit.frame, target, .{
         .button = button,
         .click_count = if (click_count > 0) @intCast(click_count) else 0,
-        .x = x,
-        .y = y,
+        .x = hit.x,
+        .y = hit.y,
+        .screen = eventCoordinates(frame, frame, x, y, null).screen,
     });
 }
 
 pub fn triggerMouseWheel(frame: *Frame, x: f64, y: f64, delta_x: f64, delta_y: f64) !void {
-    const document = frame.window._document;
-    const target = (try document.elementFromPoint(x, y, frame)) orelse
-        document.getDocumentElement() orelse return;
+    const hit = (try mouseTarget(frame, x, y)) orelse MouseHit{
+        .frame = frame,
+        .target = frame.document.getDocumentElement() orelse return,
+        .x = x,
+        .y = y,
+    };
+    const target = hit.target;
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame mouse wheel", .{
             .url = frame.url,
@@ -543,7 +706,7 @@ pub fn triggerMouseWheel(frame: *Frame, x: f64, y: f64, delta_x: f64, delta_y: f
         });
     }
 
-    try wheel(frame, target, x, y, delta_x, delta_y);
+    try wheel(hit.frame, target, hit.x, hit.y, delta_x, delta_y);
 }
 
 /// A wheel over `target`: a trusted `wheel`, then the scroll unless it was
@@ -554,12 +717,16 @@ pub fn wheel(frame: *Frame, target: *Element, x: f64, y: f64, delta_x: f64, delt
     // Listeners live in the event manager of the element's own frame, which
     // is not the caller's when the element belongs to an iframe's document.
     const owner = target.ownerFrame(frame) orelse return;
+    const coords = eventCoordinates(frame, owner, x, y, null);
 
     const event: *WheelEvent = try .initTrusted("wheel", .{
         .bubbles = true,
         .composed = true,
-        .clientX = x,
-        .clientY = y,
+        .view = owner.window,
+        .clientX = coords.client.x,
+        .clientY = coords.client.y,
+        .screenX = coords.screen.x,
+        .screenY = coords.screen.y,
         .deltaX = delta_x,
         .deltaY = delta_y,
     }, owner);
@@ -918,6 +1085,7 @@ pub fn forgetFrame(frame: *Frame) void {
     if (page.input_hover_target) |el| {
         if (el.ownerFrame(frame) == frame) {
             page.input_hover_target = null;
+            invalidateHover(frame, el, null);
         }
     }
     if (page.input_pointer.down_target) |el| {
@@ -948,7 +1116,7 @@ fn hasClickActivationBehavior(node: *Node) bool {
     return switch (html_element._type) {
         .anchor => element.getAttributeInterned("href") != null,
         .input, .button, .select, .textarea, .label => true,
-        .generic => html_element.subtype(Element.Html.Generic)._tag == .summary,
+        .generic => Element.Html.Details.fromSummary(element) != null,
         else => false,
     };
 }
@@ -961,16 +1129,11 @@ fn isEditingHost(node: *Node) bool {
 }
 
 fn outermostEditingHost(target: *Element) ?*Element {
-    var host: ?*Element = null;
-    var current: ?*Element = target;
-    while (current) |el| : (current = el.parentElement()) {
-        if (el.getAttributeInterned("contenteditable") == null) {
-            continue;
-        }
-        if (el.isEditingHost() == false) {
-            break;
-        }
-        host = el;
+    if (!target.isEditable()) return null;
+    var host = target;
+    while (host.parentElement()) |parent| {
+        if (!parent.isEditable()) break;
+        host = parent;
     }
     return host;
 }
@@ -994,9 +1157,12 @@ pub fn focusForMouseDown(frame: *Frame, target: *Element) !void {
         }
     }
 
-    const doc = target.asNode().ownerDocument(frame) orelse frame.document;
+    const owner = target.ownerFrame(frame) orelse return;
+    try Element.focusDocument(owner);
+    if (owner.isGoingAway() or !target.asNode().isConnected()) return;
+    const doc = owner.document;
     if (doc._active_element) |active| {
-        try active.blur(frame);
+        try active.blur(owner);
     }
 }
 
@@ -1028,6 +1194,7 @@ pub fn findClickActivationTarget(target: *Node, bubbles: bool) ?*Node {
 // Runs a javascript: URL's script, `source` being the URL without its scheme.
 // It is percent-decoded first, as the "evaluate a javascript: URL" steps do.
 pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
+    if (frame._session.script_execution_disabled) return;
     const arena = try frame.getArena(.tiny, "javascript-url");
     errdefer arena.release();
 
@@ -1052,6 +1219,8 @@ const JavascriptUrlTask = struct {
         const self: *JavascriptUrlTask = @ptrCast(@alignCast(ptr));
         const frame = self.frame;
         defer self.deinit();
+
+        if (frame._session.script_execution_disabled) return null;
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
@@ -1138,6 +1307,13 @@ pub fn handleClick(frame: *Frame, target: *Node, event_target: *Node) !void {
                 return form.reset(frame);
             }
         },
+        .select => {
+            const option = event_target.is(Element.Html.Option) orelse return;
+            const event = frame.window._current_event orelse return;
+            const click = event.is(MouseEvent) orelse return;
+            if (click.getButton() != mouse_button.main or click.getCtrlKey() or click.getMetaKey() or click.getAltKey() or click.getShiftKey()) return;
+            return html_element.subtype(Element.Html.Select).pickClickedOption(option, frame);
+        },
         .label => {
             const label = html_element.subtype(Element.Html.Label);
             // Per HTML §4.10.4 "The label element", a label's activation
@@ -1157,16 +1333,7 @@ pub fn handleClick(frame: *Frame, target: *Node, event_target: *Node) !void {
         .generic => {
             switch (html_element.subtype(Element.Html.Generic)._tag) {
                 .summary => {
-                    const parent_el = target.parentElement() orelse return;
-                    const details = parent_el.is(Element.Html.Details) orelse return;
-                    var maybe_prev = element.previousElementSibling();
-                    while (maybe_prev) |prev| {
-                        if (prev.getTag() == .summary) {
-                            // we found a summary element before the clicked one
-                            return;
-                        }
-                        maybe_prev = prev.previousElementSibling();
-                    }
+                    const details = Element.Html.Details.fromSummary(element) orelse return;
                     try details.setOpen(!details.getOpen(), frame);
                 },
                 else => {},
@@ -1250,6 +1417,7 @@ pub fn focusedFrame(frame: *Frame) *Frame {
 /// char as its own event, as chromedp does). Returns whether the keydown was
 /// cancelled.
 pub fn pressKey(frame: *Frame, target: *Element, keydown: *KeyboardEvent, text: ?[]const u8) !bool {
+    if (!keydown.getCtrlKey() and !keydown.getMetaKey() and !keydown.getAltKey()) frame.document.setKeyboardFocus(true, frame);
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame keydown", .{
             .url = frame.url,
@@ -1308,6 +1476,8 @@ pub fn typeChar(frame: *Frame, target: *Element, keypress: *KeyboardEvent, text:
         _ = try applyEdit(frame, input, .{ .insert = text });
     } else if (target.is(Element.Html.TextArea)) |textarea| {
         _ = try applyEdit(frame, textarea, if (is_enter) .line_break else .{ .insert = text });
+    } else {
+        _ = try editContent(frame, target, text, is_enter);
     }
 }
 
@@ -1375,6 +1545,17 @@ pub fn handleKeydown(frame: *Frame, target: *Node, event: *Event) !void {
     if (target.is(Element.Html.TextArea)) |textarea| {
         return editKey(frame, keyboard_event, textarea, key);
     }
+    if (target.is(Element.Html.Select)) |select| {
+        if (keyboard_event.getCtrlKey() or keyboard_event.getMetaKey() or keyboard_event.getAltKey() or keyboard_event.getShiftKey()) return;
+        const move: Element.Html.Select.UserMove = switch (key) {
+            .Home => .first,
+            .End => .last,
+            .ArrowUp => .previous,
+            .ArrowDown => .next,
+            else => return,
+        };
+        return select.moveSelection(move, frame);
+    }
 }
 
 // edit keys other than text insertion (typeChar's) are handled by Input and
@@ -1423,7 +1604,7 @@ pub fn applyEdit(frame: *Frame, ctl: anytype, edit: Edit) !bool {
         .line_break => .{ null, "\n", "insertLineBreak" },
         .delete => |dir| .{ null, null, if (dir == .forward) "deleteContentForward" else "deleteContentBackward" },
     };
-    if (!try allowEdit(frame, el, data, text, input_type)) {
+    if (!try allowEdit(frame, el, data, text, input_type, &.{})) {
         return false;
     }
     if (!editable) {
@@ -1479,7 +1660,7 @@ fn isSelectAll(keyboard_event: *KeyboardEvent, key: KeyboardEvent.Key) bool {
 
 // pre-edit events for a trusted key's default action, can cancel the edit
 // (i.e. by returning false)
-fn allowEdit(frame: *Frame, target: *Element, before_data: ?[]const u8, text_data: ?[]const u8, input_type: []const u8) !bool {
+fn allowEdit(frame: *Frame, target: *Element, before_data: ?[]const u8, text_data: ?[]const u8, input_type: []const u8, target_ranges: []const *StaticRange) !bool {
     {
         const before = (try InputEvent.initTrusted(comptime .wrap("beforeinput"), .{
             .bubbles = true,
@@ -1487,6 +1668,7 @@ fn allowEdit(frame: *Frame, target: *Element, before_data: ?[]const u8, text_dat
             .composed = true,
             .data = before_data,
             .inputType = input_type,
+            .targetRanges = target_ranges,
         }, frame)).asEvent();
         if (try frame._event_manager.dispatchCancelable(target.asEventTarget(), before)) {
             return false;
@@ -1545,7 +1727,7 @@ fn enterFollowsLink(element: *Element) bool {
 
 fn isButton(element: *Element) bool {
     const html_element = element.is(Element.Html) orelse return false;
-    if (html_element._type == .button) {
+    if (html_element._type == .button or Element.Html.Details.fromSummary(element) != null) {
         return true;
     }
     if (element.is(Element.Html.Input)) |input| {
@@ -1568,7 +1750,7 @@ fn spaceActivates(element: *Element) bool {
 // Sequential focus navigation: move `document.activeElement` to the next (Tab)
 // or previous (Shift+Tab) focusable element, firing the usual blur/focus events
 // via `Element.focus`. The order is fully determined by tabindex + document
-// position, so no layout is needed:
+// position; visibility determines whether a candidate can currently take focus:
 //   1. elements with a positive tabindex, in ascending tabindex order;
 //   2. then elements with tabindex 0 (or a natively-focusable default), in
 //      document order.
@@ -1599,7 +1781,7 @@ fn moveFocus(frame: *Frame, forward: bool) !void {
     var tw = TreeWalker.Full.Elements.init(document.asNode(), .{});
     while (tw.next()) |candidate| {
         const candidate_tab_index = candidate.focusTabIndex() orelse continue;
-        if (candidate_tab_index < 0) {
+        if (candidate_tab_index < 0 or !candidate.isFocusable(frame)) {
             continue;
         }
 
@@ -1626,6 +1808,10 @@ fn moveFocus(frame: *Frame, forward: bool) !void {
 
     const next = chosen orelse edge orelse return;
     try next.focus(frame);
+    // Focus handlers can remove, hide or redirect the destination.
+    if (document._active_element == next and next.isFocusable(frame)) {
+        next.scrollIntoViewIfNeeded(false, frame);
+    }
 }
 
 // Orders two focusable elements by sequential focus navigation order: positive
@@ -1654,7 +1840,90 @@ pub fn insertText(frame: *Frame, v: []const u8) !void {
         _ = try applyEdit(frame, input, .{ .insert = v });
     } else if (html_element.is(Element.Html.TextArea)) |textarea| {
         _ = try applyEdit(frame, textarea, .{ .insert = v });
+    } else {
+        _ = try editContent(frame, html_element, v, false);
     }
+}
+
+fn editableRange(frame: *Frame, host: *Element) ?*Range {
+    const range = frame.document._selection._range orelse return null;
+    const bounds = range.asAbstractRange();
+    for ([_]*Node{ bounds.getStartContainer(), bounds.getEndContainer() }) |node| {
+        if (!host.asNode().contains(node)) return null;
+        const element = node.is(Element) orelse node.parentElement() orelse return null;
+        if (outermostEditingHost(element) != host) return null;
+    }
+    return range;
+}
+
+fn canEditContent(frame: *Frame, target: *Element, host: *Element) bool {
+    return !frame.isGoingAway() and target.ownerFrame(frame) == frame and
+        frame.document._active_element == target and target.asNode().isConnected() and
+        !target.asNode().isInert(frame) and target.isVisible(frame) and
+        outermostEditingHost(target) == host;
+}
+
+// Native text insertion uses the shared Range mutations and live selection.
+fn editContent(frame: *Frame, target: *Element, text: []const u8, line_break: bool) !bool {
+    const host = outermostEditingHost(target) orelse return false;
+    if (!canEditContent(frame, target, host)) return false;
+    const selection = &frame.document._selection;
+    if (selection._range == null) {
+        try selection.collapse(host.asNode(), host.asNode().getLength(), frame);
+    }
+    if (!canEditContent(frame, target, host)) return false;
+    const intended = (editableRange(frame, host) orelse return false).asAbstractRange();
+    const before_range = try StaticRange.init(.{
+        .startContainer = intended.getStartContainer(),
+        .startOffset = intended.getStartOffset(),
+        .endContainer = intended.getEndContainer(),
+        .endOffset = intended.getEndOffset(),
+    }, frame);
+    before_range.asAbstractRange().acquireRef();
+    defer before_range.asAbstractRange().releaseRef(frame.page);
+    const data: ?[]const u8 = if (line_break) null else text;
+    const inserted = if (line_break) "\n" else text;
+    const input_type = if (line_break) "insertLineBreak" else "insertText";
+    if (!try allowEdit(frame, host, data, inserted, input_type, &.{before_range})) return false;
+    // Listeners can navigate, move focus or replace the selection before the default edit.
+    if (!canEditContent(frame, target, host)) return false;
+    const range = editableRange(frame, host) orelse return false;
+    range.asAbstractRange().acquireRef();
+    defer range.asAbstractRange().releaseRef(frame.page);
+    try range.deleteContents(frame);
+    if (!canEditContent(frame, target, host) or selection._range != range or editableRange(frame, host) == null) return false;
+    const container = range.asAbstractRange().getStartContainer();
+    const offset = range.asAbstractRange().getStartOffset();
+    var caret = container;
+    var end = offset;
+    if (inserted.len != 0) {
+        if (container.is(Node.CData.Text)) |txt| {
+            try txt.asCData().replaceData(offset, 0, inserted, frame);
+            end += @intCast(Node.CData.utf16Len(inserted));
+        } else {
+            caret = try frame.document.createTextNode(inserted);
+            try range.insertNode(caret, frame);
+            end = caret.getLength();
+        }
+    }
+    try selection.collapse(caret, end, frame);
+    if (frame.isGoingAway() or host.ownerFrame(frame) != frame) return true;
+    // Snapshot the inserted content, independent of the live selection/caret.
+    const input_range = try StaticRange.init(.{
+        .startContainer = caret,
+        .startOffset = if (caret == container) offset else 0,
+        .endContainer = caret,
+        .endOffset = end,
+    }, frame);
+    input_range.asAbstractRange().acquireRef();
+    defer input_range.asAbstractRange().releaseRef(frame.page);
+    const input = try InputEvent.initTrusted(comptime .wrap("input"), .{
+        .data = data,
+        .inputType = input_type,
+        .targetRanges = &.{input_range},
+    }, frame);
+    try frame._event_manager.dispatch(host.asEventTarget(), input.asEvent());
+    return true;
 }
 
 pub const Modifiers = struct {

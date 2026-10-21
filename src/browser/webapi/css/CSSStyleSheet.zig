@@ -168,7 +168,7 @@ fn deleteRule(self: *CSSStyleSheet, index: u32, frame: *Frame) !void {
     }
 }
 
-pub fn replace(self: *CSSStyleSheet, text: []const u8, frame: *Frame) CSSError!js.Promise {
+pub fn replace(self: *CSSStyleSheet, text: []const u8, frame: *Frame) !js.Promise {
     try self.replaceSync(text, frame);
     return frame.js.local.?.resolvePromise(self);
 }

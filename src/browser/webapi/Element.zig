@@ -67,6 +67,7 @@ pub const PseudoElement = enum {
     none,
     before,
     after,
+    placeholder,
     other,
 
     pub fn parse(pseudo: []const u8) PseudoElement {
@@ -76,6 +77,7 @@ pub const PseudoElement = enum {
         const name = if (std.mem.startsWith(u8, pseudo, "::")) pseudo[2..] else pseudo[1..];
         if (std.ascii.eqlIgnoreCase(name, "before")) return .before;
         if (std.ascii.eqlIgnoreCase(name, "after")) return .after;
+        if (std.ascii.eqlIgnoreCase(name, "placeholder")) return .placeholder;
         return .other;
     }
 };
@@ -1236,8 +1238,9 @@ pub fn isSvgLink(self: *Element) bool {
 
 // An editing host takes focus like a form control does.
 pub fn isEditingHost(self: *Element) bool {
-    const value = self.getAttributeInterned("contenteditable") orelse return false;
-    return std.ascii.eqlIgnoreCase(value, "false") == false;
+    if (!self.isEditable()) return false;
+    const parent = self.parentElement() orelse return true;
+    return !parent.isEditable();
 }
 
 // An editing host or a descendant of one: the nearest contenteditable
@@ -1245,8 +1248,9 @@ pub fn isEditingHost(self: *Element) bool {
 pub fn isEditable(self: *Element) bool {
     var current: ?*Element = self;
     while (current) |el| : (current = el.parentElement()) {
-        if (el.getAttributeInterned("contenteditable") != null) {
-            return el.isEditingHost();
+        if (el.getAttributeInterned("contenteditable")) |value| {
+            if (std.ascii.eqlIgnoreCase(value, "false")) return false;
+            if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "plaintext-only")) return true;
         }
     }
     return false;
@@ -1262,6 +1266,7 @@ fn isNativelyFocusable(self: *Element) bool {
         .button, .select, .textarea, .iframe => true,
         .input => self.as(Html.Input)._input_type != .hidden,
         .a, .area => self.getAttributeInterned("href") != null,
+        .summary => Html.Details.fromSummary(self) != null,
         else => false,
     };
 }
@@ -1305,18 +1310,8 @@ pub fn isFocusable(self: *Element, frame: *Frame) bool {
     return self.isVisible(frame);
 }
 
-pub fn focus(self: *Element, frame: *Frame) !void {
-    if (self.asNode().isConnected() == false) {
-        // a disconnected node cannot take focus
-        return;
-    }
-
-    const owner = self.ownerFrame(frame) orelse return;
-    const already_active = owner.document._active_element == self;
-    if (already_active == false and self.isFocusable(owner) == false) {
-        return;
-    }
-
+pub fn focusDocument(owner: *Frame) !void {
+    if (owner.isGoingAway()) return;
     // The focus chain runs through navigable containers: each <iframe> holding
     // the focused document is the focused area of its parent document, so the
     // parent's activeElement is that <iframe>. Like Chrome, ancestors blur
@@ -1324,7 +1319,9 @@ pub fn focus(self: *Element, frame: *Frame) !void {
     // https://html.spec.whatwg.org/multipage/interaction.html#focus-chain
     var child = owner;
     while (child.iframe) |container| {
+        if (child.isGoingAway() or !container.asNode().isConnected()) return;
         const parent = child.parent orelse break;
+        if (parent.isGoingAway()) return;
         const parent_doc = parent.document;
         const old = parent_doc._active_element;
         if (old == container.asElement()) {
@@ -1336,6 +1333,21 @@ pub fn focus(self: *Element, frame: *Frame) !void {
         }
         child = parent;
     }
+}
+
+pub fn focus(self: *Element, frame: *Frame) !void {
+    if (self.asNode().isConnected() == false) {
+        // a disconnected node cannot take focus
+        return;
+    }
+
+    const owner = self.ownerFrame(frame) orelse return;
+    const already_active = owner.document._active_element == self;
+    if (already_active == false and self.isFocusable(owner) == false) {
+        return;
+    }
+    try focusDocument(owner);
+    if (owner.isGoingAway() or !self.asNode().isConnected()) return;
 
     if (already_active) {
         return;
@@ -1672,7 +1684,7 @@ fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
     // clientWidth and clientHeight rather than its own MASSIVE box. This
     // fixes jstracker's uiContourMap which attempts to tile the clientHeight
     // of the body. (https://github.com/lightpanda-io/browser/issues/3251)
-    const viewport = frame.page.getViewport();
+    const viewport = (self.ownerFrame(frame) orelse frame).getViewport();
     return @floatFromInt(if (axis == .width) viewport.width else viewport.height);
 }
 
@@ -1893,6 +1905,7 @@ pub fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
 
     var child = self.asNode().firstChild();
     while (child) |node| : (child = node.nextSibling()) {
+        if (Html.Details.isHiddenChild(node)) continue;
         if (node.is(Element)) |el| {
             if (!style_manager.hasDisplayNone(el)) {
                 total += el.getElementAxis(frame, axis).value;
@@ -2100,6 +2113,7 @@ pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
         var sibling = parent.firstChild();
         while (sibling) |s| : (sibling = s.nextSibling()) {
             if (s == current) break;
+            if (Html.Details.isHiddenChild(s)) continue;
             if (s.is(Element)) |el| {
                 if (!style_manager.hasDisplayNone(el)) {
                     x += el.getElementAxis(frame, .width).value;
@@ -2200,27 +2214,35 @@ fn scrollDelta(start: f64, size: f64, viewport: f64, alignment: ScrollAlignment,
         .end => start + size - viewport,
         .nearest => if (start < 0) start else start + size - viewport,
     };
-    return @intFromFloat(std.math.clamp(@round(delta), std.math.minInt(i32), std.math.maxInt(i32)));
+    // Nearest must clear a fractional clipped edge despite integer scroll offsets.
+    const rounded = if (alignment == .nearest) (if (delta < 0) @floor(delta) else @ceil(delta)) else @round(delta);
+    return @intFromFloat(std.math.clamp(rounded, std.math.minInt(i32), std.math.maxInt(i32)));
 }
 
 fn scrollIntoViewAligned(self: *Element, block: ScrollAlignment, horizontal: ScrollAlignment, only_if_needed: bool, frame: *Frame) void {
     const owner = self.ownerFrame(frame) orelse return;
     if (!self.asNode().isConnected()) return;
+    const cache = screenshot.geometryFor(owner) catch return;
     var ancestor = self.parentElement();
     while (ancestor) |container| : (ancestor = container.parentElement()) {
         if (container.isRootContainer()) break;
         const axes = owner._style_manager.overflowAxes(container);
         if (!axes.x and !axes.y) continue;
         const rect = self.boundingClientRectValues(owner);
-        const clip = container.boundingClientRectValues(owner);
-        const dx = if (axes.x) scrollDelta(rect.x - clip.x, rect.width, container.getClientWidth(owner), horizontal, only_if_needed) else 0;
-        const dy = if (axes.y) scrollDelta(rect.y - clip.y, rect.height, container.getClientHeight(owner), block, only_if_needed) else 0;
+        var clip = container.boundingClientRectValues(owner);
+        if (cache.indices.get(container)) |index| {
+            clip = cache.paddingRect(index, owner);
+        } else {
+            clip.width = container.getClientWidth(owner);
+            clip.height = container.getClientHeight(owner);
+        }
+        const dx = if (axes.x) scrollDelta(rect.x - clip.x, rect.width, clip.width, horizontal, only_if_needed) else 0;
+        const dy = if (axes.y) scrollDelta(rect.y - clip.y, rect.height, clip.height, block, only_if_needed) else 0;
         container.scrollBy(.{ .opts = .{ .left = dx, .top = dy } }, null, owner) catch return;
     }
-    const cache = screenshot.geometryFor(owner) catch return;
     if (cache.indices.get(self)) |index| if (cache.rects[index].flags & 2 != 0) return;
     const rect = self.boundingClientRectValues(owner);
-    const viewport = owner.page.getViewport();
+    const viewport = owner.getViewport();
     owner.window.scrollBy(.{ .opts = .{
         .left = scrollDelta(rect.x, rect.width, @floatFromInt(viewport.width), horizontal, only_if_needed),
         .top = scrollDelta(rect.y, rect.height, @floatFromInt(viewport.height), block, only_if_needed),
@@ -2624,6 +2646,7 @@ pub const Tag = enum {
     section,
     select,
     slot,
+    small,
     source,
     span,
     strong,

@@ -269,6 +269,31 @@ pub const Session = struct {
         return TaggedOpaque.fromJS(*Node, @ptrCast(js_val)) catch return error.ObjectIdIsNotANode;
     }
 
+    pub fn getEventTarget(self: *const Session, allocator: Allocator, object_id: []const u8) !struct {
+        target: ?*@import("../webapi/EventTarget.zig"),
+        context: *js.Context,
+        group: []const u8,
+    } {
+        var handles: v8.HandleScope = undefined;
+        v8.v8__HandleScope__CONSTRUCT(&handles, self.inspector.isolate);
+        defer v8.v8__HandleScope__DESTRUCT(&handles);
+        const unwrapped = try self.unwrapObject(allocator, object_id);
+        const context = js.Context.fromC(unwrapped.context) orelse return error.ContextDestroyed;
+        const EventTarget = @import("../webapi/EventTarget.zig");
+        const target: ?*EventTarget = if (v8.v8__Value__IsObject(unwrapped.value)) blk: {
+            if (TaggedOpaque.fromJS(*EventTarget, @ptrCast(unwrapped.value))) |target| break :blk target else |_| {}
+            const global = v8.v8__Context__Global(unwrapped.context).?;
+            if (v8.v8__Value__StrictEquals(unwrapped.value, @ptrCast(global))) {
+                switch (context.global) {
+                    .frame => |frame| break :blk frame.window.asEventTarget(),
+                    else => {},
+                }
+            }
+            break :blk null;
+        } else null;
+        return .{ .target = target, .context = context, .group = unwrapped.object_group orelse "" };
+    }
+
     // Retrieves the RemoteObject for a given value.
     // The value is loaded through the ExecutionWorld's mapZigInstanceToJs function,
     // just like a method return value. Therefore, if we've mapped this

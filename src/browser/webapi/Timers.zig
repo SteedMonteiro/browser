@@ -147,6 +147,7 @@ pub fn schedule(
         .name = opts.name,
         .blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING,
         .finalizer = ScheduleCallback.cancelled,
+        .timer = opts.mode == .normal,
     });
 
     if (opts.repeat) {

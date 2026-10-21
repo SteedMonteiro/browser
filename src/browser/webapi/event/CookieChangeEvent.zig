@@ -96,7 +96,7 @@ pub fn initSingle(
             .lax => "lax",
             .none => "none",
         },
-        .partitioned = false,
+        .partitioned = snapshot.partition_key != null,
     };
 
     const event = try exec._factory.event(

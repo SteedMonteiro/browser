@@ -105,6 +105,8 @@ identity_arena: Allocator,
 // across origins.
 global_modules: std.ArrayList(v8.Global) = .empty,
 
+deferred_promises: std.ArrayList(js.PromiseResolver.Deferred) = .empty,
+
 // WebAssembly streaming compilations still waiting on their Response.
 wasm_streams: std.ArrayList(*WasmStreaming) = .empty,
 
@@ -149,7 +151,7 @@ const ModuleEntry = struct {
     resolver_promise: ?js.Promise.Global = null,
 };
 
-fn fromC(c_context: *const v8.Context) ?*Context {
+pub fn fromC(c_context: *const v8.Context) ?*Context {
     return @ptrCast(@alignCast(v8.v8__Context__GetAlignedPointerFromEmbedderData(c_context, 1)));
 }
 
@@ -199,8 +201,16 @@ pub fn deinit(self: *Context) void {
     const entered = self.enter(&hs);
     defer entered.exit();
 
+    // Detach audio realms before scheduler finalizers or GC can release them.
+    if (self.global == .frame) {
+        if (self.global.frame._audio) |audio| audio.detachContext(self);
+    }
+
     // this can release objects
     self.scheduler.deinit();
+
+    for (self.deferred_promises.items) |pending| pending.deinit();
+    self.deferred_promises.clearRetainingCapacity();
 
     for (self.global_modules.items) |*global| {
         v8.v8__Global__Reset(global);
@@ -231,6 +241,16 @@ pub fn deinit(self: *Context) void {
     // purge while the context is still alive.
     env.pumpMessageLoop();
     v8.v8__MicrotaskQueue__DELETE(self.microtask_queue);
+}
+
+pub fn settleDeferredPromises(self: *Context) void {
+    if (self.deferred_promises.items.len == 0) return;
+    var ls: js.Local.Scope = undefined;
+    self.localScope(&ls);
+    defer ls.deinit();
+    const pending = self.deferred_promises.items;
+    self.deferred_promises.clearRetainingCapacity();
+    for (pending) |result| result.settle(&ls.local);
 }
 
 // setOrigin is called at navigation (opaque -> real origin) and again when a
@@ -332,6 +352,9 @@ pub fn stringToPersistedFunction(
 }
 
 pub fn module(self: *Context, comptime want_result: bool, local: *const js.Local, src: []const u8, url: []const u8, cacheable: bool) !(if (want_result) ModuleEntry else void) {
+    const trace = log.CaptureSpan.start("module", self.global.frameId(), self.id);
+    defer log.CaptureSpan.end(trace);
+    if (self.global.session().script_execution_disabled) return error.ScriptExecutionDisabled;
     const mod, const owned_url = blk: {
         const arena = self.arena;
 
@@ -801,6 +824,7 @@ const DynamicModuleResolveState = struct {
 };
 
 fn _dynamicModuleCallback(self: *Context, specifier: [:0]const u8, referrer: []const u8, local: *const js.Local) !js.Promise {
+    if (self.global.session().script_execution_disabled) return error.ScriptExecutionDisabled;
     const gop = try self.module_cache.getOrPut(self.arena.allocator(), specifier);
     if (gop.found_existing) {
         if (gop.value_ptr.resolver_promise) |rp| {
@@ -1202,6 +1226,7 @@ fn enqueueMicrotask(self: *Context, callback: anytype) void {
 // wrapper for these callbacks which references a js.Function, on callback
 // it executes the function and then releases the global.
 pub fn queueMicrotaskFunc(self: *Context, cb: js.Function) void {
+    if (self.global.session().script_execution_disabled and self.env.inspector_control_session != self.global.session()) return;
     // Use context-specific microtask queue instead of isolate queue
     v8.v8__MicrotaskQueue__EnqueueMicrotaskFunc(self.microtask_queue, self.isolate.handle, cb.handle);
 }

@@ -84,6 +84,7 @@ const AddOpts = struct {
     front: bool = false, // run before any other tasks, multi-fronts are FIFO amongst themselves
     blocks_done: bool = true,
     finalizer: ?Finalizer = null,
+    timer: bool = false,
 };
 pub fn add(self: *Scheduler, ctx: *anyopaque, cb: Callback, run_in_ms: u32, opts: AddOpts) !void {
     if (comptime lp.IS_DEBUG) {
@@ -102,6 +103,7 @@ pub fn add(self: *Scheduler, ctx: *anyopaque, cb: Callback, run_in_ms: u32, opts
         .name = opts.name,
         .key = self.nextKey(run_at),
         .finalizer = opts.finalizer,
+        .timer = opts.timer,
         .blocks_done = opts.blocks_done,
     };
 
@@ -116,6 +118,26 @@ pub fn add(self: *Scheduler, ctx: *anyopaque, cb: Callback, run_in_ms: u32, opts
     if (opts.blocks_done) {
         self.blocking += 1;
     }
+}
+
+/// Move only existing JS timers forward. Native I/O/tasks retain their real clock.
+/// No callback runs here: the owning Runner drains them at its next safe boundary.
+pub fn fastForwardTimers(self: *Scheduler, milliseconds: u32) !void {
+    const now = lp.datetime.milliTimestamp(.boot);
+    const tasks = try self.allocator.dupe(Task, self.timed.items);
+    std.mem.sort(Task, tasks, {}, struct {
+        fn less(_: void, a: Task, b: Task) bool {
+            return a.key < b.key;
+        }
+    }.less);
+    for (tasks) |*task| {
+        if (!task.timer or task.runAt() <= now) continue;
+        const at = @max(now, task.runAt() -| milliseconds);
+        // Expired timers retain their old deadline order, then FIFO tie order.
+        task.key = if (at == now) self.nextKey(now) else (at << SEQ_BITS) | (task.key & SEQ_MASK);
+    }
+    self.timed.deinit(self.allocator);
+    self.timed = Queue.fromOwnedSlice(tasks, {});
 }
 
 pub fn run(self: *Scheduler) !void {
@@ -133,6 +155,7 @@ pub fn run(self: *Scheduler) !void {
         const resets = self.resets;
         const repeat_in_ms = task.callback(task.ctx) catch |err| {
             log.debug(.scheduler, "task.callback", .{ .name = task.name, .err = err });
+            if (resets != self.resets) return;
             continue;
         };
 
@@ -158,6 +181,8 @@ pub fn run(self: *Scheduler) !void {
             }
         }
 
+        // A reset ends this drain even if the callback queued new work after it.
+        if (resets != self.resets) return;
         now = lp.datetime.milliTimestamp(.boot);
         if (now - start > 500) {
             return;
@@ -252,6 +277,7 @@ const Task = struct {
     blocks_done: bool,
     callback: Callback,
     finalizer: ?Finalizer,
+    timer: bool = false,
 
     fn runAt(self: Task) u64 {
         return self.key >> SEQ_BITS;

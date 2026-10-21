@@ -46,6 +46,7 @@ const Viewport = @import("../Viewport.zig");
 
 pub const Preferences = struct {
     reduced_motion: bool = false,
+    color_scheme: enum { light, dark } = .light,
 };
 
 /// Returns true if `query` matches the given viewport. Comma-separated
@@ -335,6 +336,11 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport, prefer
         if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
         return false;
     }
+    if (std.mem.eql(u8, lname, "prefers-color-scheme")) {
+        if (std.ascii.eqlIgnoreCase(value, "dark")) return preferences.color_scheme == .dark;
+        if (std.ascii.eqlIgnoreCase(value, "light")) return preferences.color_scheme == .light;
+        return false;
+    }
     if (std.mem.eql(u8, lname, "prefers-reduced-motion")) {
         if (std.ascii.eqlIgnoreCase(value, "reduce")) return preferences.reduced_motion;
         if (std.ascii.eqlIgnoreCase(value, "no-preference")) return !preferences.reduced_motion;
@@ -353,6 +359,7 @@ fn evalBoolean(name: []const u8, viewport: Viewport, preferences: Preferences) b
     if (std.mem.eql(u8, lname, "width")) return viewport.width > 0;
     if (std.mem.eql(u8, lname, "height")) return viewport.height > 0;
     if (std.mem.eql(u8, lname, "orientation")) return true;
+    if (std.mem.eql(u8, lname, "prefers-color-scheme")) return true;
     if (std.mem.eql(u8, lname, "prefers-reduced-motion")) return preferences.reduced_motion;
     return false;
 }

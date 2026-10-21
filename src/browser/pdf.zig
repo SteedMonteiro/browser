@@ -31,6 +31,7 @@ const Base64Writer = @import("../Base64Writer.zig");
 
 const Frame = @import("Frame.zig");
 const screenshot = @import("screenshot.zig");
+const capture = @import("capture.zig");
 const RenderTree = @import("RenderTree.zig");
 
 const Node = @import("webapi/Node.zig");
@@ -122,7 +123,7 @@ pub fn prepare(arena: Allocator, state: RenderTree.State, opts: Opts, frame: *Fr
     const prepared: Prepared = .{
         .arena = arena,
         .opts = opts,
-        .blocks = try screenshot.collect(arena, state, frame),
+        .nodes = try capture.collect(arena, state, frame),
         .renderer = try screenshot.rendererFor(frame),
     };
     if (opts.page_ranges.len > 0) {
@@ -137,7 +138,7 @@ pub fn prepare(arena: Allocator, state: RenderTree.State, opts: Opts, frame: *Fr
 pub const Prepared = struct {
     arena: Allocator,
     opts: Opts,
-    blocks: []const screenshot.LpBlock,
+    nodes: []const capture.Box,
     renderer: *screenshot.Renderer,
 
     pub fn write(self: *const Prepared, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -181,10 +182,10 @@ pub const Prepared = struct {
         // Layout in content px: CSS px over the print scale, so the page
         // transform is one uniform scale and the text metrics stay the
         // screenshot's.
-        var layout = try screenshot.layout(self.renderer, self.blocks, content_w / opts.scale, 0);
+        var layout = try screenshot.scenePdfLayout(self.renderer, self.nodes, content_w / opts.scale, content_h / opts.scale, opts.print_background);
         defer layout.deinit();
 
-        var doc: Document = try .init(self.arena, &layout, self.blocks, opts, content_h / opts.scale);
+        var doc: Document = try .init(self.arena, &layout, layout.sourceBlocks(), opts, content_h / opts.scale);
         const page_count: u32 = @intCast(doc.breaks.len);
         if (measure_only) {
             return page_count;
@@ -226,6 +227,7 @@ const Document = struct {
     fonts: []?FontUse,
     /// Per block: its span texts concatenated (what the clusters index).
     texts: [][]const u8,
+    alphas: [256]bool = @splat(false),
 
     const Link = struct {
         start: u32,
@@ -302,6 +304,17 @@ const Document = struct {
         const layout = self.layout;
         const lines = layout.lines();
         for (layout.blocks(), 0..) |b, bi| {
+            if (b.paint != screenshot.LAYOUT_NONE) {
+                const paint = layout.paints()[b.paint];
+                for (self.pages, self.breaks, self.selected) |*page, shift, selected| {
+                    if (!selected or paint.y + @as(f32, @floatFromInt(paint.height)) <= shift or
+                        paint.y >= shift + (self.opts.paper_height - self.opts.margin_top - self.opts.margin_bottom) / self.opts.scale) continue;
+                    try page.writer.print("q {d} 0 0 {d} {d} {d} cm /I{d} Do Q\n", .{
+                        paint.width,                                             -@as(f32, @floatFromInt(paint.height)), paint.x,
+                        paint.y + @as(f32, @floatFromInt(paint.height)) - shift, b.paint,
+                    });
+                }
+            }
             if (b.kind == @backingInt(screenshot.LpBlock.Kind.rule)) {
                 const pg, const py = self.pageOf(b.y);
                 if (self.selected[pg]) {
@@ -340,14 +353,19 @@ const Document = struct {
                 if (!self.selected[pg]) continue;
                 const shift = self.breaks[pg];
                 const w = &self.pages[pg].writer;
+                if (b.clip_w > 0 and b.clip_h > 0) {
+                    if (line.bottom <= b.clip_y or line.top >= b.clip_y + b.clip_h) continue;
+                    try w.print("q {d} {d} {d} {d} re W n\n", .{ b.clip_x, b.clip_y - shift, b.clip_w, b.clip_h });
+                }
                 if (li == 0 and b.marker_line != screenshot.LAYOUT_NONE) {
                     const block = self.blocks[bi];
                     try self.drawLine(w, lines[b.marker_line], block.marker[0..block.marker_len], shift);
                 }
                 try self.drawLine(w, line, self.texts[bi], shift);
                 if (links.len > 0) {
-                    try self.linkAnnotations(pg, line, shift, links);
+                    try self.linkAnnotations(pg, line, shift, links, b);
                 }
+                if (b.clip_w > 0 and b.clip_h > 0) try w.writeAll("Q\n");
                 try self.mapUnicode(line, self.texts[bi]);
             }
             if (b.marker_line != screenshot.LAYOUT_NONE) {
@@ -436,6 +454,11 @@ const Document = struct {
     /// and an adjustment wherever the layout's pen differs from the font's
     /// advance (kerning, marks, visual order). Same transform as the raster.
     fn drawRun(self: *Document, w: *std.Io.Writer, run: screenshot.LpRun, line_x: f32, shift: f32) !void {
+        if (run.alpha == 0) return;
+        if (run.alpha < 255) {
+            self.alphas[run.alpha] = true;
+            try w.print("q /GS{d} gs\n", .{run.alpha});
+        }
         const size = run.size;
         const baseline = run.baseline - shift;
         const tofu = self.fonts[run.font] == null;
@@ -474,6 +497,7 @@ const Document = struct {
             if (d.enabled == 0) continue;
             try rect(w, d.color, x0, baseline - d.offset, run.advance, d.size);
         }
+        if (run.alpha < 255) try w.writeAll("Q\n");
     }
 
     /// The text behind [x0, x1) of a line (x from the line origin), in
@@ -499,7 +523,7 @@ const Document = struct {
 
     /// One URI annotation per line per link: clusters in visual order,
     /// contiguous runs of the same link merged into a box.
-    fn linkAnnotations(self: *Document, pg: usize, line: screenshot.LpLine, shift: f32, links: []const Link) !void {
+    fn linkAnnotations(self: *Document, pg: usize, line: screenshot.LpLine, shift: f32, links: []const Link, clip: screenshot.LpLayoutBlock) !void {
         const top = line.top - shift;
         const bottom = line.bottom - shift;
         var open: ?struct { link: usize, x0: f32, x1: f32 } = null;
@@ -513,10 +537,18 @@ const Document = struct {
                 open.?.x1 = x + c.advance;
                 continue;
             }
-            if (open) |o| try self.annotate(pg, o.x0, top, o.x1, bottom, links[o.link].href);
+            if (open) |o| try self.annotateClipped(pg, o.x0, top, o.x1, bottom, links[o.link].href, clip, shift);
             open = if (hit) |i| .{ .link = i, .x0 = x, .x1 = x + c.advance } else null;
         }
-        if (open) |o| try self.annotate(pg, o.x0, top, o.x1, bottom, links[o.link].href);
+        if (open) |o| try self.annotateClipped(pg, o.x0, top, o.x1, bottom, links[o.link].href, clip, shift);
+    }
+
+    fn annotateClipped(self: *Document, pg: usize, x0: f32, top: f32, x1: f32, bottom: f32, url: []const u8, clip: screenshot.LpLayoutBlock, shift: f32) !void {
+        const left = if (clip.clip_w > 0) @max(x0, clip.clip_x) else x0;
+        const right = if (clip.clip_w > 0) @min(x1, clip.clip_x + clip.clip_w) else x1;
+        const y0 = if (clip.clip_h > 0) @max(top, clip.clip_y - shift) else top;
+        const y1 = if (clip.clip_h > 0) @min(bottom, clip.clip_y + clip.clip_h - shift) else bottom;
+        if (right > left and y1 > y0) try self.annotate(pg, left, y0, right, y1, url);
     }
 
     /// A URI link annotation over a page-relative box (layout px, y down).
@@ -582,6 +614,24 @@ const Document = struct {
         try out.write("<< /Type /Catalog /Pages 2 0 R >>\n");
         try out.end();
 
+        var image_refs: std.Io.Writer.Allocating = .init(self.arena);
+        for (self.layout.paints(), 0..) |paint, i| {
+            const pixels = @as(usize, paint.width) * paint.height;
+            const mask_extra = try std.fmt.allocPrint(self.arena, "/Type /XObject /Subtype /Image /Width {d} /Height {d} /ColorSpace /DeviceGray /BitsPerComponent 8", .{ paint.width, paint.height });
+            const mask_id = try out.stream(mask_extra, paint.alpha[0..pixels]);
+            const extra = try std.fmt.allocPrint(self.arena, "/Type /XObject /Subtype /Image /Width {d} /Height {d} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {d} 0 R", .{ paint.width, paint.height, mask_id });
+            const id = try out.stream(extra, paint.rgb[0 .. pixels * 3]);
+            try image_refs.writer.print("/I{d} {d} 0 R ", .{ i, id });
+        }
+        var alpha_refs: std.Io.Writer.Allocating = .init(self.arena);
+        for (self.alphas, 0..) |used, i| {
+            if (!used) continue;
+            const id = try out.alloc();
+            try out.begin(id);
+            try out.print("<< /Type /ExtGState /ca {d:.5} /CA {d:.5} >>\n", .{ @as(f32, @floatFromInt(i)) / 255, @as(f32, @floatFromInt(i)) / 255 });
+            try out.end();
+            try alpha_refs.writer.print("/GS{d} {d} 0 R ", .{ i, id });
+        }
         var kids: std.Io.Writer.Allocating = .init(self.arena);
         var count: usize = 0;
         for (self.pages, self.annots, 0..) |*page, annots, i| {
@@ -593,6 +643,7 @@ const Document = struct {
                 opts.margin_left * PT,
                 (opts.paper_height - opts.margin_top) * PT,
             });
+            try content.writer.print("0 0 {d} {d} re W n\n", .{ self.column_w, (opts.paper_height - opts.margin_top - opts.margin_bottom) / opts.scale });
             try content.writer.writeAll(page.written());
             try content.writer.writeAll("Q\n");
             const contents = try out.stream("", content.written());
@@ -629,7 +680,7 @@ const Document = struct {
             try font_refs.writer.print("/F{d} {d} 0 R ", .{ i, id });
         }
         try out.begin(resources);
-        try out.print("<< /Font << {s}>> >>\n", .{font_refs.written()});
+        try out.print("<< /Font << {s}>> /XObject << {s}>> /ExtGState << {s}>> >>\n", .{ font_refs.written(), image_refs.written(), alpha_refs.written() });
         try out.end();
         try out.begin(pages_id);
         try out.print("<< /Type /Pages /Count {d} /Kids [ {s}] >>\n", .{ count, kids.written() });
@@ -652,6 +703,19 @@ fn paginate(arena: Allocator, layout: *const screenshot.Layout, page_h: f32) ![]
     var breaks: std.ArrayList(f32) = .empty;
     try breaks.append(arena, 0);
     const lines = layout.lines();
+    if (layout.sourceBlocks().len > 0) {
+        const ordered = try arena.dupe(screenshot.LpLine, lines);
+        std.mem.sort(screenshot.LpLine, ordered, {}, struct {
+            fn lt(_: void, a: screenshot.LpLine, b: screenshot.LpLine) bool {
+                return a.top < b.top;
+            }
+        }.lt);
+        for (ordered) |line| try fit(arena, &breaks, line.top, line.bottom, page_h);
+        while (layout.raw.height > breaks.items[breaks.items.len - 1] + page_h + 0.01) {
+            try breaks.append(arena, breaks.items[breaks.items.len - 1] + page_h);
+        }
+        return breaks.items;
+    }
     for (layout.blocks()) |b| {
         if (b.kind == @backingInt(screenshot.LpBlock.Kind.rule)) {
             try fit(arena, &breaks, b.y, b.y + 1, page_h);

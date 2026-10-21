@@ -46,9 +46,38 @@ pub const Scope = enum {
     watchdog,
     websocket,
     cors,
+    capture,
 };
 
 const num_scopes = @typeInfo(Scope).@"enum".field_names.len;
+
+var capture_span_sequence: std.atomic.Value(u64) = .init(0);
+
+pub const CaptureSpan = struct {
+    id: u64,
+    started: u64,
+    kind: []const u8,
+    frame: ?u32,
+    context: ?usize,
+
+    pub fn start(comptime kind: []const u8, frame: ?u32, context: ?usize) ?CaptureSpan {
+        if (!enabled(.capture, .debug)) return null;
+        const id = capture_span_sequence.fetchAdd(1, .monotonic);
+        if (id >= 8192) {
+            if (id == 8192) debug(.capture, "capture diagnostic INCOMPLETE", .{ .span_limit = 8192 });
+            return null;
+        }
+        const started = lp.datetime.microTimestamp(.boot);
+        debug(.capture, "native work span", .{ .phase = "enter", .span_id = id, .monotonic_us = started, .kind = kind, .frame = frame, .context = context });
+        return .{ .id = id, .started = started, .kind = kind, .frame = frame, .context = context };
+    }
+
+    pub fn end(span: ?CaptureSpan) void {
+        const value = span orelse return;
+        const now = lp.datetime.microTimestamp(.boot);
+        debug(.capture, "native work span", .{ .phase = "exit", .span_id = value.id, .monotonic_us = now, .elapsed_us = now -| value.started, .kind = value.kind, .frame = value.frame, .context = value.context });
+    }
+};
 
 /// A single `--log-filter-scopes` directive. `scope == null` targets every
 /// scope (the `all` keyword). `enable` is true for `+X` (filter in), false

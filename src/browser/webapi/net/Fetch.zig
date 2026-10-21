@@ -107,7 +107,15 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
         else => return err,
     };
 
-    try submit(request, body, .{ .promise = try resolver.persist() }, exec);
+    const global = try resolver.persist();
+    submit(request, body, .{ .promise = global }, exec) catch |err| {
+        global.deinit();
+        if (err == error.KeepaliveQuotaExceeded) {
+            resolver.rejectError("fetch keepalive quota", .{ .type_error = "Keepalive body quota exceeded" });
+            return resolver.promise();
+        }
+        return err;
+    };
     return resolver.promise();
 }
 
@@ -144,6 +152,7 @@ fn submit(request: *Request, body: ?[]const u8, sink: Sink, exec: *const Executi
         .method = request._method,
         .body = body,
         .resource_type = .fetch,
+        .keepalive = request._keepalive,
         .credentials_mode = switch (request._credentials) {
             .omit => .omit,
             .@"same-origin" => .same_origin,
@@ -333,6 +342,7 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
 
     response._signal = signal;
     const js_val = try ls.local.zigValueToJs(self._response, .{});
+    defer resolver.deinit();
     self._owns_response = false;
     response._arena.report();
     return ls.toLocal(resolver).resolve("fetch done", js_val);
@@ -369,6 +379,7 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
         .promise => |resolver| resolver,
         .completion => |completion| return completion.callback(completion.ctx, .err),
     };
+    defer resolver.deinit();
 
     var ls: js.Local.Scope = undefined;
     self._exec.js.localScope(&ls);
@@ -423,6 +434,10 @@ fn httpShutdownCallback(ctx: *anyopaque) void {
         const sink = self._sink;
         var response = self._response;
         response._http_transfer = null;
+        switch (sink) {
+            .promise => |resolver| resolver.deinit(),
+            .completion => {},
+        }
         response.deinit(self._exec.page);
         // Do not access `self` after this point: the Fetch struct was
         // allocated from response._arena which has been released.

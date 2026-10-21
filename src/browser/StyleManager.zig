@@ -64,6 +64,7 @@ touch_action: Group(TouchAction) = .{},
 flow: Group(Flow) = .{},
 paint: Group(Paint) = .{},
 capture: Group(CaptureStyle) = .{},
+pseudo_capture: [3]Group(CaptureStyle) = .{ .{}, .{}, .{} },
 // Painting is opt-in: ordinary DOM automation never buckets visual rules.
 paint_enabled: bool = false,
 
@@ -174,7 +175,7 @@ fn applyMediaAtRule(self: *StyleManager, build_arena: Allocator, text: []const u
     const block = atRuleBlock(text, "@media") orelse return;
     const query = std.mem.trim(u8, block.prelude, &std.ascii.whitespace);
 
-    if (MediaQuery.matchesWithPreferences(query, self.frame.page.getViewport(), self.frame.page.session.browser.emulated_media_preferences) == false) {
+    if (MediaQuery.matchesWithPreferences(query, self.frame.getViewport(), self.frame.page.session.browser.emulated_media_preferences) == false) {
         return;
     }
 
@@ -450,6 +451,8 @@ fn finalizeLayerRanks(self: *StyleManager, build_arena: Allocator) Allocator.Err
         @field(self, field).stampRules(self);
     }
 
+    for (&self.pseudo_capture) |*group| group.stampRules(self);
+
     // Custom rules parse their selectors lazily, but the layer ranks are only
     // known now that every sheet has been read
     var custom_it = self.custom_rules.valueIterator();
@@ -540,6 +543,26 @@ fn addSelectorRules(
 // indexes rule_layers. The !important declarations become a second rule in
 // the tier above every normal one, where an unlayered rule packs rank 0.
 fn addTrackedRule(self: *StyleManager, selector: Selector.Selector, props: Declarations, important: Declarations, layer: u16) !void {
+    const parts = selector.rightmost().parts;
+    if (parts.len > 0 and parts[parts.len - 1] == .pseudo_element) {
+        const index = pseudoIndex(Element.PseudoElement.parse(parts[parts.len - 1].pseudo_element)) orelse return;
+        var origin = selector;
+        const rightmost = if (origin.segments.len == 0) &origin.first else blk: {
+            origin.segments = try self.arena.allocator().dupe(Selector.Segment, origin.segments);
+            break :blk &@constCast(origin.segments)[origin.segments.len - 1].compound;
+        };
+        rightmost.parts = parts[0 .. parts.len - 1];
+        const key = getBucketKey(rightmost.*) orelse return;
+        const priority = (try self.nextPriority(layer)) | (@as(u64, computeSpecificity(selector)) << SPEC_SHIFT);
+        inline for (.{ props.capture, important.capture }, .{ priority, IMPORTANT_BIT | (priority & ~RANK_MASK) }) |declared, p| {
+            if (declaresAny(declared)) try self.pseudo_capture[index].bucket(self.arena.allocator(), key, .{
+                .props = declared,
+                .selector = origin,
+                .priority = p,
+            });
+        }
+        return;
+    }
     const key = getBucketKey(selector.rightmost()) orelse return;
     const rank_and_order = try self.nextPriority(layer);
     const priority = rank_and_order | (@as(u64, computeSpecificity(selector)) << SPEC_SHIFT);
@@ -585,6 +608,7 @@ fn cascadeChanged(self: *StyleManager) void {
 /// Rebuilds the rule list from all document stylesheets.
 /// Called lazily when dirty flag is set and rules are needed.
 fn rebuildIfDirty(self: *StyleManager) !void {
+    _ = self.frame.getViewport();
     if (!self.dirty) {
         return;
     }
@@ -606,6 +630,8 @@ fn rebuildIfDirty(self: *StyleManager) !void {
     inline for (group_fields, &caps) |field, *c| {
         c.* = @field(self, field).capacities();
     }
+    var pseudo_caps: [3]Capacities = undefined;
+    for (&self.pseudo_capture, &pseudo_caps) |*group, *c| c.* = group.capacities();
     const custom_rules_count = self.custom_rules.count();
 
     self.arena.resetRetain();
@@ -617,6 +643,8 @@ fn rebuildIfDirty(self: *StyleManager) !void {
     inline for (group_fields, caps) |field, c| {
         try @field(self, field).reset(self.arena.allocator(), c);
     }
+
+    for (&self.pseudo_capture, pseudo_caps) |*group, c| try group.reset(self.arena.allocator(), c);
 
     self.custom_rules = .empty;
     try self.custom_rules.ensureTotalCapacity(self.arena.allocator(), custom_rules_count);
@@ -760,14 +788,14 @@ pub fn declaredSize(self: *StyleManager, el: *Element, comptime axis: Element.Ax
     self.assertOwns(el);
     self.rebuildIfDirty() catch return null;
     const length = @field(self.geometryProps(el), @tagName(axis));
-    return length.resolve(self.frame.page.getViewport());
+    return length.resolve(self.frame.getViewport());
 }
 
 /// Like declaredSize, but only the inline style counts.
 pub fn inlineSize(self: *StyleManager, el: *Element, comptime axis: Element.Axis) ?f64 {
     self.assertOwns(el);
     const length = @field(inlineDeclared(Geometry.Declared, el, self.frame).props(.any), @tagName(axis)) orelse return null;
-    return length.resolve(self.frame.page.getViewport());
+    return length.resolve(self.frame.getViewport());
 }
 
 /// A block-level flex or grid container in normal flow, with an auto width,
@@ -949,18 +977,27 @@ fn Group(comptime Spec: type) type {
                 self.path.append(allocator, .{ .el = elem, .own = self.compute(elem, frame) }) catch |err| {
                     log.warn(.browser, "StyleManager path", .{ .err = err });
                     // Degrades to the element's own values, without its ancestors
-                    return .resolve(self.compute(el, frame), .{});
+                    return resolveInherited(self.compute(el, frame), .{}, el);
                 };
             }
 
             var it = std.mem.reverseIterator(self.path.items);
             while (it.next()) |step| {
-                above = .resolve(step.own, above);
+                above = resolveInherited(step.own, above, step.el);
                 memo.put(allocator, step.el, above) catch |err| {
                     log.warn(.browser, "StyleManager memo", .{ .err = err });
                 };
             }
             return above;
+        }
+
+        fn resolveInherited(own: Cascaded, parent: Computed, el: *Element) Computed {
+            if (comptime Spec == Visibility) {
+                var props: Computed = .resolve(own, parent);
+                props.in_display_none = props.in_display_none or Element.Html.Details.isHiddenChild(el.asNode());
+                return props;
+            }
+            return .resolve(own, parent);
         }
 
         fn freshMemo(self: *Self, frame: *Frame) *std.AutoHashMapUnmanaged(*Element, Computed) {
@@ -1098,15 +1135,6 @@ fn matchesUaDisplayNoneRule(el: *Element, frame: *Frame) bool {
         return true;
     }
 
-    // details:not([open]) > *:not(summary) { display: none }
-    if (tag != .summary) {
-        if (el.parentElement()) |parent| {
-            if (parent.getTag() == .details and !parent.hasAttributeSafe(comptime .wrap("open"))) {
-                return true;
-            }
-        }
-    }
-
     return false;
 }
 
@@ -1208,7 +1236,7 @@ const BucketKey = union(enum) {
 };
 
 /// Returns the best bucket key for a compound selector, or null if it contains
-/// a dynamic pseudo-class we should skip (hover, active, focus, etc.)
+/// a dynamic pseudo-class whose state is not tracked (active, visited, etc.).
 /// Priority: id > class > tag > other
 fn getBucketKey(compound: Selector.Compound) ?BucketKey {
     var best_key: BucketKey = .other;
@@ -1233,9 +1261,9 @@ fn getBucketKey(compound: Selector.Compound) ?BucketKey {
                 // Keep current best_key if we have something better
             },
             .pseudo_class => |pc| {
-                // Skip dynamic pseudo-classes - they depend on interaction state
+                // Focus and hover stamp Page.style_version and use the normal memo.
                 switch (pc) {
-                    .hover, .active, .focus, .focus_within, .focus_visible, .visited, .target => {
+                    .active, .visited, .target => {
                         return null; // Skip this selector entirely
                     },
                     else => {},
@@ -1484,7 +1512,7 @@ const Visibility = struct {
         author_display: bool = false,
         visibility_hidden: bool = false, // inherited
         pointer_events_none: bool = false, // inherited
-        in_display_none: bool = false, // This element or an ancestor
+        in_display_none: bool = false, // Display:none or closed disclosure content, here or above
         in_opacity_zero: bool = false, // This element or an ancestor
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
@@ -2258,14 +2286,71 @@ pub fn renderStyle(self: *StyleManager, el: *Element) (Allocator.Error || std.Io
 
 /// Capture values use the same selector, media, layer and !important cascade.
 /// Resolving var() here keeps theme tokens out of the rasterizer ABI.
+fn pseudoIndex(pseudo: Element.PseudoElement) ?usize {
+    return switch (pseudo) {
+        .before => 0,
+        .after => 1,
+        .placeholder => 2,
+        else => null,
+    };
+}
+
+pub fn computedCaptureValue(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, name: []const u8, arena: Allocator) (Allocator.Error || std.Io.Writer.Error)!?[]const u8 {
+    _ = try self.renderStyle(el);
+    const inherited = std.mem.eql(u8, name, "color") or std.mem.eql(u8, name, "font-size") or std.mem.eql(u8, name, "font-family");
+    const border_color = std.mem.startsWith(u8, name, "border-") and std.mem.endsWith(u8, name, "-color");
+    var current = el;
+    var current_pseudo = pseudo;
+    while (true) {
+        const own = if (pseudoIndex(current_pseudo)) |index| blk: {
+            var values: CaptureStyle.Computed = .{};
+            var priorities: Priorities(CaptureStyle.Declared) = .initFill(0);
+            self.pseudo_capture[index].applyRules(&values, &priorities, current, self.frame);
+            break :blk values;
+        } else self.capture.ownProps(self.arena.allocator(), current, self.frame);
+        var inherit = inherited;
+        inline for (CaptureStyle.Declared.names) |field| {
+            if (std.mem.eql(u8, name, field)) {
+                if (@field(own, field)) |raw| {
+                    const value = (try self.resolveCaptureValue(arena, current, raw, 0)) orelse return null;
+                    if (std.ascii.eqlIgnoreCase(value, "currentcolor")) {
+                        if (!std.mem.eql(u8, name, "color")) return (try self.computedCaptureValue(current, current_pseudo, "color", arena)) orelse "currentcolor";
+                    } else if (std.ascii.eqlIgnoreCase(value, "inherit")) {
+                        inherit = true;
+                    } else if (std.ascii.eqlIgnoreCase(value, "initial")) {
+                        inherit = false;
+                    } else if (!std.ascii.eqlIgnoreCase(value, "unset")) return CaptureStyle.resolvedBackground(name, value);
+                }
+                break;
+            }
+        }
+        if (!inherit) break;
+        if (current_pseudo != .none) {
+            current_pseudo = .none;
+        } else current = current.asNode().flatTreeParentElement(self.frame) orelse break;
+    }
+    if (border_color) return (try self.computedCaptureValue(el, pseudo, "color", arena)) orelse "currentcolor";
+    return null;
+}
+
 pub fn captureDeclarations(self: *StyleManager, arena: Allocator, el: *Element) ![]const CaptureStyle.Declaration {
     _ = try self.renderStyle(el);
     const own = self.capture.ownProps(self.arena.allocator(), el, self.frame);
     var declarations: std.ArrayList(CaptureStyle.Declaration) = .empty;
     inline for (CaptureStyle.Declared.names) |name| {
         if (@field(own, name)) |raw| {
-            if (try self.resolveCaptureValue(arena, el, raw, 0)) |value| {
-                try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+            if (try self.resolveCaptureValue(arena, el, raw, 0)) |resolved| {
+                if (CaptureStyle.resolvedBackground(name, resolved)) |value| {
+                    var captured = value;
+                    if (std.mem.eql(u8, name, "background-color") and std.ascii.startsWithIgnoreCase(value, "color(display-p3")) {
+                        if (color.RGBA.parse(value)) |parsed| {
+                            var formatted: std.Io.Writer.Allocating = .init(arena);
+                            try parsed.format(&formatted.writer);
+                            captured = formatted.written();
+                        } else |_| {}
+                    }
+                    try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = captured.ptr, .value_len = captured.len });
+                }
             }
         }
     }
@@ -2386,6 +2471,21 @@ fn parseFontSize(self: *StyleManager, raw: []const u8, parent: ?*Element, depth:
 }
 
 const testing = @import("../testing.zig");
+test "StyleManager: invalid gradient colors cannot win the capture cascade" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const card = try doc.createElement("div", null, frame);
+    _ = try html.appendChild(card.asNode(), frame);
+    const good = "linear-gradient(red,blue)";
+    try card.setStyle("background-image:linear-gradient(red,blue);background-image:linear-gradient(color-mix(nope),blue)!important", frame);
+    try testing.expectEqual(good, (try frame._style_manager.computedCaptureValue(card, .none, "background-image", frame.local_arena)).?);
+    try card.setStyle("--g:linear-gradient(color-mix(nope),blue);background-image:linear-gradient(red,blue);background-image:var(--g)!important", frame);
+    try testing.expect((try frame._style_manager.computedCaptureValue(card, .none, "background-image", frame.local_arena)) == null);
+}
+
 test "StyleManager: painting is lazy and follows stylesheet mutations" {
     const frame = try testing.createFrame();
     defer testing.test_session.closeAllPages();
@@ -3032,4 +3132,7 @@ test "StyleManager: capture layout cascade resolves theme variables and mutation
     try testing.expectEqual("20px", S.value(changed, "padding-top").?);
     try testing.expectEqual("4px", S.value(changed, "padding-left").?);
     try testing.expectEqual("#ff5500", S.value(changed, "background-color").?);
+    try card.setAttribute(.wrap("style"), .wrap("background-color: color(display-p3 0.8 0.1 0.2)"), frame);
+    const p3 = try sm.captureDeclarations(testing.arena_allocator, card);
+    try testing.expectEqual("#df002b", S.value(p3, "background-color").?);
 }

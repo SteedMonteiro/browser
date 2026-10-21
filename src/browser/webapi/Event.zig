@@ -105,6 +105,7 @@ pub const Type = union(enum) {
     idb_version_change_event: *@import("storage/idb/IDBVersionChangeEvent.zig"),
     toggle_event: *@import("event/ToggleEvent.zig"),
     task_priority_change_event: *@import("event/TaskPriorityChangeEvent.zig"),
+    blob_event: *@import("event/BlobEvent.zig"),
 };
 
 pub const Options = struct {
@@ -175,6 +176,10 @@ pub fn deinit(self: *Event, _: *Page) void {
 }
 
 pub fn releaseRef(self: *Event, page: *Page) void {
+    // InputEvent owns ranges even when no JS wrapper retains the event.
+    if (self.is(@import("event/InputEvent.zig"))) |input| {
+        return input.releaseRef(page);
+    }
     self._rc.release(self, page);
 }
 
@@ -212,6 +217,7 @@ pub fn is(self: *Event, comptime T: type) ?*T {
         .generic => return if (T == Event) self else null,
         .error_event => |e| return if (T == @import("event/ErrorEvent.zig")) e else null,
         .custom_event => |e| return if (T == @import("event/CustomEvent.zig")) e else null,
+        .blob_event => |e| return if (T == @import("event/BlobEvent.zig")) e else null,
         .message_event => |e| return if (T == @import("event/MessageEvent.zig")) e else null,
         .progress_event => |e| return if (T == @import("event/ProgressEvent.zig")) e else null,
         .navigation_current_entry_change_event => |e| return if (T == @import("event/NavigationCurrentEntryChangeEvent.zig")) e else null,

@@ -101,6 +101,12 @@ pub const Type = enum(u8) {
     worker,
     worker_global_scope,
     xhr,
+    audio_context,
+    audio_node,
+    media_devices,
+    media_recorder,
+    media_stream,
+    media_stream_track,
 };
 
 // `.generic` maps to EventTarget itself: a standalone `new EventTarget()` has
@@ -138,6 +144,12 @@ pub fn Subtype(comptime tag: Type) type {
         .worker => Worker,
         .worker_global_scope => WorkerGlobalScope,
         .xhr => XMLHttpRequestEventTarget,
+        .audio_context => @import("audio.zig").AudioContext,
+        .audio_node => @import("audio.zig").AudioNode,
+        .media_devices => @import("audio.zig").MediaDevices,
+        .media_recorder => @import("audio.zig").MediaRecorder,
+        .media_stream => @import("audio.zig").MediaStream,
+        .media_stream_track => @import("audio.zig").MediaStreamTrack,
     };
 }
 
@@ -391,6 +403,8 @@ pub fn toString(self: *EventTarget) []const u8 {
     return switch (self._type) {
         .abort_signal => return "[object AbortSignal]",
         .animation => return "[object Animation]",
+        .audio_context => return "[object AudioContext]",
+        .audio_node => return "[object AudioNode]",
         .broadcast_channel => return "[object BroadcastChannel]",
         .cookie_store => return "[object CookieStore]",
         .event_source => return "[object EventSource]",
@@ -400,8 +414,12 @@ pub fn toString(self: *EventTarget) []const u8 {
         .idb_database => return "[object IDBDatabase]",
         .idb_request => return "[object IDBRequest]",
         .idb_transaction => return "[object IDBTransaction]",
+        .media_devices => return "[object MediaDevices]",
         .media_query_list => return "[object MediaQueryList]",
+        .media_recorder => return "[object MediaRecorder]",
         .message_port => return "[object MessagePort]",
+        .media_stream => return "[object MediaStream]",
+        .media_stream_track => return "[object MediaStreamTrack]",
         .navigation => return "[object Navigation]",
         .navigation_history_entry => return "[object NavigationHistoryEntry]",
         .node => return "[object Node]",

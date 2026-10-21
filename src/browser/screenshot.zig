@@ -36,7 +36,15 @@ const Slot = @import("webapi/element/html/Slot.zig");
 const log = lp.log;
 const Allocator = std.mem.Allocator;
 
+pub const CaptureTrace = struct { request: ?i64, channel: ?[]const u8, connection: i64 };
+pub fn traceCapture(trace: ?CaptureTrace, phase: []const u8) void {
+    const value = trace orelse return;
+    log.debug(.capture, "native capture phase", .{ .phase = phase, .monotonic_us = lp.datetime.microTimestamp(.boot), .request = value.request, .channel = value.channel, .connection = value.connection });
+}
+
 pub const Opts = struct {
+    trace: ?CaptureTrace = null,
+    format: enum { png, webp } = .png,
     width: u32,
     height: u32 = 0,
     clip: ?Clip = null,
@@ -152,6 +160,12 @@ pub const Layout = struct {
     pub fn clusters(self: *const Layout) []const LpCluster {
         return self.raw.clusters[0..self.raw.clusters_len];
     }
+    pub fn sourceBlocks(self: *const Layout) []const LpBlock {
+        return self.raw.source_blocks[0..self.raw.source_blocks_len];
+    }
+    pub fn paints(self: *const Layout) []const LpLayoutPaint {
+        return self.raw.paints[0..self.raw.paints_len];
+    }
     pub fn fonts(self: *const Layout) []const LpFont {
         return self.raw.fonts[0..self.raw.fonts_len];
     }
@@ -167,6 +181,13 @@ pub fn layout(renderer: *Renderer, blocks: []const LpBlock, width: f32, margin: 
     return .{ .handle = handle, .raw = raw };
 }
 
+/// CSS layout shared with native PNG, including frame and image paint layers.
+pub fn scenePdfLayout(renderer: *Renderer, nodes: []const capture.Box, width: f32, height: f32, print_background: bool) error{LayoutFailed}!Layout {
+    var raw: LpLayout = undefined;
+    const handle = lp_scene_pdf_layout(renderer, nodes.ptr, nodes.len, width, height, print_background, &raw) orelse return error.LayoutFailed;
+    return .{ .handle = handle, .raw = raw };
+}
+
 pub fn rendererFor(frame: *Frame) !*Renderer {
     const browser = frame._session.browser;
     if (browser.renderer) |r| {
@@ -177,9 +198,21 @@ pub fn rendererFor(frame: *Frame) !*Renderer {
     return r;
 }
 
+extern "c" fn lp_scene_contentful_paint(renderer: *Renderer, boxes: [*]const capture.Box, len: usize, width: u32, height: u32, scroll_x: f32, scroll_y: f32) i32;
+
+pub fn contentfulPaint(frame: *Frame) !bool {
+    const arena = try frame.getArena(.large, "contentful-paint");
+    defer arena.release();
+    const nodes = try capture.collect(arena.allocator(), .{ .root = frame.document.asNode() }, frame);
+    const viewport = frame.getViewport();
+    const rc = lp_scene_contentful_paint(try rendererFor(frame), nodes.ptr, nodes.len, viewport.width, viewport.height, @floatFromInt(frame.window.getScrollX()), @floatFromInt(frame.window.getScrollY()));
+    if (rc == 0 or rc == 1) return rc == 1;
+    return error.ContentfulPaintFailed;
+}
+
 const DOMRect = @import("webapi/DOMRect.zig");
 
-const SceneRect = extern struct {
+pub const SceneRect = extern struct {
     x: f32 = 0,
     y: f32 = 0,
     width: f32 = 0,
@@ -194,8 +227,14 @@ const SceneRect = extern struct {
     css_height: f32 = 0,
     flags: u32 = 0,
     order: u32 = 0,
+    content_x: f32 = 0,
+    content_y: f32 = 0,
+    content_width: f32 = 0,
+    content_height: f32 = 0,
 };
 extern "c" fn lp_scene_layout(renderer: *Renderer, boxes: [*]const capture.Box, len: usize, width: u32, height: u32, out: [*]SceneRect) i32;
+const GridSink = *const fn (*GeometryCache, usize, bool, [*]const u8, usize) callconv(.c) bool;
+extern "c" fn lp_scene_layout_grid(renderer: *Renderer, boxes: [*]const capture.Box, len: usize, width: u32, height: u32, out: [*]SceneRect, cache: *GeometryCache, sink: GridSink) i32;
 extern "c" fn lp_scene_rect_abi(out: [*]u32) void;
 
 test "screenshot geometry: rust ABI" {
@@ -219,6 +258,7 @@ pub const GeometryCache = struct {
     elements: []const ?*Element = &.{},
     rects: []SceneRect = &.{},
     indices: std.AutoHashMapUnmanaged(*Element, usize) = .empty,
+    grids: std.AutoHashMapUnmanaged(usize, struct { columns: []const u8 = "none", rows: []const u8 = "none" }) = .{},
     extent_width: f64 = 0,
     extent_height: f64 = 0,
 
@@ -229,6 +269,7 @@ pub const GeometryCache = struct {
 
     pub fn clientRect(self: *const GeometryCache, index: usize, frame: *Frame) DOMRect.Data {
         const raw = self.rects[index];
+        if (raw.flags & 1 == 0) return .{};
         var rect: DOMRect.Data = .{ .x = raw.x + self.boxes[index].translate_x, .y = raw.y, .width = raw.width, .height = raw.height };
         if (raw.flags & 16 != 0) return rect;
         if (raw.flags & 2 == 0) {
@@ -237,6 +278,9 @@ pub const GeometryCache = struct {
         }
         var parent = self.boxes[index].parent;
         while (parent != 0) : (parent = self.boxes[parent].parent) {
+            // Walk through boxless DOM ancestors without applying offsets the
+            // scene's flattened box tree did not paint.
+            if (self.rects[parent].flags & 1 == 0) continue;
             rect.x += self.boxes[parent].translate_x;
             if (self.elements[parent]) |element| {
                 if (frame.page.element_scroll_positions.get(element)) |pos| {
@@ -291,7 +335,7 @@ pub const GeometryCache = struct {
 
 pub fn geometryFor(frame: *Frame) !*GeometryCache {
     const cache = &frame._geometry;
-    const viewport = frame.page.getViewport();
+    const viewport = frame.getViewport();
     if (cache.version == frame.page.style_version and cache.width == viewport.width and cache.height == viewport.height) return cache;
     cache.deinit();
     cache.arena = .init(frame._session.browser.allocator);
@@ -299,7 +343,7 @@ pub fn geometryFor(frame: *Frame) !*GeometryCache {
     const arena = cache.arena.?.allocator();
     const snapshot = try capture.snapshot(arena, .{ .root = frame.document.asNode() }, frame);
     const rects = try arena.alloc(SceneRect, snapshot.boxes.len);
-    const rc = lp_scene_layout(try rendererFor(frame), snapshot.boxes.ptr, snapshot.boxes.len, viewport.width, viewport.height, rects.ptr);
+    const rc = lp_scene_layout_grid(try rendererFor(frame), snapshot.boxes.ptr, snapshot.boxes.len, viewport.width, viewport.height, rects.ptr, cache, saveGridTracks);
     if (rc != RC_OK) return error.LayoutFailed;
     cache.boxes = snapshot.boxes;
     cache.elements = snapshot.elements;
@@ -313,6 +357,23 @@ pub fn geometryFor(frame: *Frame) !*GeometryCache {
     cache.width = viewport.width;
     cache.height = viewport.height;
     return cache;
+}
+
+fn saveGridTracks(cache: *GeometryCache, index: usize, rows: bool, bytes: [*]const u8, len: usize) callconv(.c) bool {
+    const arena = cache.arena.?.allocator();
+    const entry = cache.grids.getOrPut(arena, index) catch return false;
+    if (!entry.found_existing) entry.value_ptr.* = .{};
+    const text = arena.dupe(u8, bytes[0..len]) catch return false;
+    if (rows) entry.value_ptr.rows = text else entry.value_ptr.columns = text;
+    return true;
+}
+
+pub fn gridTracks(frame: *Frame, element: *Element, rows: bool) ?[]const u8 {
+    if (!element.asNode().isConnected()) return null;
+    const cache = geometryFor(frame) catch return null;
+    const index = cache.indices.get(element) orelse return null;
+    const tracks = cache.grids.get(index) orelse return null;
+    return if (rows) tracks.rows else tracks.columns;
 }
 
 pub fn elementRect(frame: *Frame, element: *Element) ?DOMRect.Data {
@@ -332,6 +393,24 @@ pub fn elementLayout(frame: *Frame, element: *Element) ?SceneRect {
     const cache = geometryFor(frame) catch return .{};
     const index = cache.indices.get(element) orelse return .{};
     return cache.rects[index];
+}
+
+/// The iframe content box in its parent's viewport coordinates.
+pub fn frameRect(frame: *Frame) ?DOMRect.Data {
+    const parent = frame.parent orelse return null;
+    const iframe = frame.iframe orelse return null;
+    if (!iframe.asNode().isConnected()) return null;
+    const cache = geometryFor(parent) catch return null;
+    const index = cache.indices.get(iframe.asElement()) orelse return null;
+    const raw = cache.rects[index];
+    if (raw.flags & 1 == 0) return .{};
+    const rect = cache.clientRect(index, parent);
+    return .{
+        .x = rect.x + raw.client_left + raw.content_x,
+        .y = rect.y + raw.client_top + raw.content_y,
+        .width = raw.content_width,
+        .height = raw.content_height,
+    };
 }
 
 pub fn png(arena: Allocator, state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: *Frame) !u32 {
@@ -355,7 +434,7 @@ pub fn preparePng(arena: Allocator, state: RenderTree.State, opts: Opts, frame: 
     return .{
         .opts = opts,
         .nodes = try capture.collect(arena, state, frame),
-        .viewport_height = frame.page.getViewport().height,
+        .viewport_height = frame.getViewport().height,
         .scroll_x = if (opts.height != 0 and opts.clip == null) @floatFromInt(frame.window.getScrollX()) else 0,
         .scroll_y = if (opts.height != 0 and opts.clip == null) @floatFromInt(frame.window.getScrollY()) else 0,
         .renderer = try rendererFor(frame),
@@ -421,6 +500,8 @@ pub const Prepared = struct {
         const clip = opts.clip orelse Opts.Clip{ .x = 0, .y = 0, .width = 0, .height = 0 };
         var content_height: u32 = 0;
         var sink: Sink = .{ .writer = writer };
+        traceCapture(opts.trace, "raster-start");
+        defer traceCapture(opts.trace, "raster-end");
         const rc = lp_render_scene_png(self.renderer, self.nodes.ptr, self.nodes.len, .{
             .width = opts.width,
             .height = opts.height,
@@ -429,7 +510,7 @@ pub const Prepared = struct {
             .clip_w = clip.width,
             .clip_h = clip.height,
             .scale = opts.scale,
-            .flags = flags,
+            .flags = flags | (if (opts.format == .webp) RENDER_WEBP else @as(u32, 0)),
         }, self.viewport_height, self.scroll_x, self.scroll_y, &content_height, &sink, Sink.write);
 
         if (rc == RC_OK) {
@@ -525,6 +606,7 @@ const SPAN_HAS_COLOR: u32 = 1 << 5;
 const BLOCK_TIGHT: u8 = 1 << 0;
 
 const RENDER_MEASURE_ONLY: u32 = 1 << 0;
+const RENDER_WEBP: u32 = 1 << 1;
 
 // The laid-out document `lp_layout_new` exports, in layout px: blocks own a
 // range of lines, lines a range of runs and clusters, runs a range of
@@ -547,6 +629,10 @@ const LpLayout = extern struct {
     clusters_len: usize,
     fonts: [*]const LpFont,
     fonts_len: usize,
+    source_blocks: [*]const LpBlock,
+    source_blocks_len: usize,
+    paints: [*]const LpLayoutPaint,
+    paints_len: usize,
 };
 
 pub const LAYOUT_NONE: u32 = std.math.maxInt(u32);
@@ -560,6 +646,20 @@ pub const LpLayoutBlock = extern struct {
     marker_line: u32,
     kind: u8,
     quote_bars: u8,
+    paint: u32 = LAYOUT_NONE,
+    clip_x: f32 = 0,
+    clip_y: f32 = 0,
+    clip_w: f32 = 0,
+    clip_h: f32 = 0,
+};
+
+pub const LpLayoutPaint = extern struct {
+    x: f32,
+    y: f32,
+    width: u32,
+    height: u32,
+    rgb: [*]const u8,
+    alpha: [*]const u8,
 };
 
 pub const LpLine = extern struct {
@@ -584,6 +684,7 @@ pub const LpRun = extern struct {
     glyphs_len: u32,
     underline: LpDecoration,
     strike: LpDecoration,
+    alpha: u8 = 255,
 };
 
 pub const LpDecoration = extern struct {
@@ -815,6 +916,7 @@ extern "c" fn lp_layout_new(
     margin: f32,
     out: *LpLayout,
 ) ?*LayoutHandle;
+extern "c" fn lp_scene_pdf_layout(renderer: *Renderer, nodes: [*]const capture.Box, len: usize, width: f32, height: f32, print_background: bool, out: *LpLayout) ?*LayoutHandle;
 extern "c" fn lp_layout_free(h: *LayoutHandle) void;
 extern "c" fn lp_render_abi(out: *LpAbi) void;
 

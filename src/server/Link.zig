@@ -331,6 +331,9 @@ fn pushCdp(self: *Link, bytes: []const u8, pushed: *bool) !bool {
         return false;
     };
 
+    if (std.mem.eql(u8, input.method, "Page.captureScreenshot")) {
+        lp.screenshot.traceCapture(.{ .request = input.id, .channel = input.sessionId, .connection = @intCast(self.socket) }, "received");
+    }
     self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input } });
     pushed.* = true;
     return true;

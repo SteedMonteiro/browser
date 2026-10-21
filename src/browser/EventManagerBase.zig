@@ -151,7 +151,7 @@ pub fn setHandlerSource(self: *EventManagerBase, target: *EventTarget, typ: []co
 pub fn getHandler(self: *EventManagerBase, ctx: *js.Context, target: *EventTarget, typ: []const u8) ?js.Function.Global {
     const list = self.getListeners(target, .wrap(typ)) orelse return null;
     const listener = findHandler(list) orelse return null;
-    return listener.compileHandler(ctx, target);
+    return listener.compileHandler(ctx, target, true);
 }
 
 fn setHandlerFunction(self: *EventManagerBase, target: *EventTarget, typ: []const u8, function: ?Function) !?*Listener {
@@ -330,6 +330,7 @@ pub fn dispatchDirect(
     page: *Page,
     comptime opts: DispatchDirectOptions,
 ) DispatchError!void {
+    if (ctx.global.session().script_execution_disabled) return;
     if (comptime lp.IS_DEBUG) {
         log.debug(.event, "dispatchDirect", .{ .type = event._type_string, .context = opts.context });
     }
@@ -501,7 +502,7 @@ pub const Listener = struct {
                 };
             },
             .handler, .handler_source => {
-                const handler = self.compileHandler(local.ctx, event._current_target.?) orelse return;
+                const handler = self.compileHandler(local.ctx, event._current_target.?, true) orelse return;
                 try runHandler(local.toLocal(handler), local, event, context);
             },
             .object => |obj_global| {
@@ -550,7 +551,7 @@ pub const Listener = struct {
         }
     }
 
-    fn compileHandler(self: *Listener, ctx: *js.Context, target: *EventTarget) ?js.Function.Global {
+    pub fn compileHandler(self: *Listener, ctx: *js.Context, target: *EventTarget, comptime report_errors: bool) ?js.Function.Global {
         switch (self.function) {
             .handler => |h| return h,
             .handler_source => |source| {
@@ -575,7 +576,7 @@ pub const Listener = struct {
                 const handler: ?js.Function.Global = blk: {
                     const func = compiled catch |err| {
                         log.debug(.js, "event handler source", .{ .source = source, .err = err });
-                        reportException(&try_catch, &ls.local);
+                        if (report_errors) reportException(&try_catch, &ls.local);
                         break :blk null;
                     };
                     break :blk func.persist() catch null;

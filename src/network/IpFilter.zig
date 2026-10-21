@@ -346,6 +346,56 @@ pub fn isBlockedSockaddr(self: *const IpFilter, sa: *const libcurl.CurlSockAddr)
     }
 }
 
+/// Strict public-host policy, matching the consumer guard's special ranges.
+/// Kept separate from the existing opt-in RFC1918 CLI filter.
+pub fn isPublicAddress(text: []const u8) bool {
+    if (std.mem.findAny(u8, text, "[],%") != null) return false;
+    if (parseIpv4(text)) |address| return publicV4(address);
+    const address = parseIpv6(text) orelse return false;
+    if (isIpv4Mapped(address)) |v4| return publicV4(v4);
+    const nat64 = [_]u8{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (std.mem.eql(u8, address[0..12], &nat64)) return publicV4(address[12..16].*);
+    if (address[0] == 0x20 and address[1] == 0x02) return publicV4(address[2..6].*);
+    const extra = [_]CidrV6{
+        makeCidrV6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 96),
+        makeCidrV6(.{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 64),
+        makeCidrV6(.{ 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 32),
+        makeCidrV6(.{ 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 8),
+    };
+    for (PRIVATE_V6 ++ extra) |range| if (matchesCidrV6(address, range)) return false;
+    return true;
+}
+
+fn publicV4(address: Ipv4Addr) bool {
+    const extra = [_]CidrV4{
+        makeCidrV4("100.64.0.0", 10),  makeCidrV4("192.0.0.0", 24),  makeCidrV4("192.0.2.0", 24),
+        makeCidrV4("192.88.99.0", 24), makeCidrV4("198.18.0.0", 15), makeCidrV4("198.51.100.0", 24),
+        makeCidrV4("203.0.113.0", 24), makeCidrV4("224.0.0.0", 4),   makeCidrV4("240.0.0.0", 4),
+    };
+    for (PRIVATE_V4 ++ extra) |range| if (matchesCidrV4(address, range)) return false;
+    return true;
+}
+
+pub fn validatePublicAddresses(addresses: []const []const u8) !void {
+    if (addresses.len == 0 or addresses.len > 64) return error.InvalidNetworkDecision;
+    for (addresses) |address| if (!isPublicAddress(address)) return error.InvalidNetworkDecision;
+}
+
+pub fn sockaddrMatches(sa: *const libcurl.CurlSockAddr, text: []const u8) bool {
+    if (sa.family == posix.AF.INET) {
+        const expected = parseIpv4(text) orelse return false;
+        const actual: *const posix.sockaddr.in = @ptrCast(&sa.addr);
+        const bytes: [4]u8 = @bitCast(actual.addr);
+        return std.mem.eql(u8, &bytes, &expected);
+    }
+    if (sa.family == posix.AF.INET6) {
+        const expected = parseIpv6(text) orelse return false;
+        const actual: *const posix.sockaddr.in6 = @ptrCast(&sa.addr);
+        return std.mem.eql(u8, &actual.addr, &expected);
+    }
+    return false;
+}
+
 const testing = @import("../testing.zig");
 test "IpFilter: IPv4 CIDR matching: private group boundaries" {
     const filter = IpFilter.init(true, null);

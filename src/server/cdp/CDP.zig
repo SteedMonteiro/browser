@@ -204,6 +204,9 @@ pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, str: []con
 // alive for the duration of the call.
 fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8, input: InputMessage) !void {
     lp.metrics.serve_commands.incr(.cdp);
+    if (std.mem.eql(u8, input.method, "Page.captureScreenshot")) {
+        lp.screenshot.traceCapture(.{ .request = input.id, .channel = input.sessionId, .connection = @intCast(self.link.socket) }, "dispatched");
+    }
 
     var command = Command{
         .input = .{
@@ -331,6 +334,7 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
             else => {},
         },
         11 => switch (@as(u88, @bitCast(domain[0..11].*))) {
+            asUint(u88, "DOMDebugger") => return @import("domains/dom_debugger.zig").processMessage(command),
             asUint(u88, "Performance") => return @import("domains/performance.zig").processMessage(command),
             else => {},
         },
@@ -384,11 +388,30 @@ const SendEventOpts = struct {
     session_id: ?[]const u8 = null,
 };
 pub fn sendEvent(self: *CDP, method: []const u8, p: anytype, opts: SendEventOpts) !void {
+    if (std.mem.startsWith(u8, method, "Page.") or std.mem.eql(u8, method, "Runtime.executionContextsCleared")) {
+        const bc = if (self.browser_context) |*context| context else return;
+        const attached = bc.attached_sessions.get(opts.session_id orelse bc.session_id orelse return) orelse return;
+        if (std.mem.startsWith(u8, method, "Page.")) {
+            if (!attached.page_enabled) return;
+            if (std.mem.eql(u8, method, "Page.lifecycleEvent") and !attached.lifecycle_enabled) return;
+        } else if (!attached.runtime_enabled) return;
+    }
     return self.sendJSON(.{
         .method = method,
         .params = if (comptime @typeInfo(@TypeOf(p)) == .null) struct {}{} else p,
         .sessionId = opts.session_id,
     }, .{});
+}
+
+// Only target-wide page/network notifications use this path. Interception,
+// parent/child attachment events and Inspector handles keep their own receiver.
+pub fn sendTargetEvent(self: *CDP, method: []const u8, p: anytype, opts: SendEventOpts) !void {
+    const session_id = opts.session_id orelse return;
+    const bc = if (self.browser_context) |*context| context else return;
+    if (!bc.attached_sessions.contains(session_id)) return;
+    for (bc.attached_sessions.values()) |attached| {
+        try self.sendEvent(method, p, .{ .session_id = attached.id });
+    }
 }
 
 pub const BrowserContext = struct {
@@ -424,6 +447,9 @@ pub const BrowserContext = struct {
         parent_id: ?[]const u8,
         bc: *BrowserContext,
         inspector_session: js.Inspector.Session,
+        page_enabled: bool = false,
+        lifecycle_enabled: bool = false,
+        runtime_enabled: bool = false,
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
@@ -631,6 +657,7 @@ pub const BrowserContext = struct {
         // since some of these might callback into the page/scriptmanager.
         // intercept_state stores ids.
         const http_client = &browser.http_client;
+        self.notification.unregister(.http_request_fail, &self.intercept_state);
         for (self.intercept_state.pendingIntercepts()) |transfer_id| {
             if (http_client.findTransfer(transfer_id)) |transfer| {
                 transfer.abortParked(error.ClientDisconnect);
@@ -872,7 +899,10 @@ pub const BrowserContext = struct {
         errdefer self.fetchDisable();
         try self.intercept_state.setPatterns(patterns);
         self.fetch_session_id = session_id;
+        // Fetch cleanup has its own receiver, independent of Network.enable/disable.
+        try self.notification.register(.http_request_fail, &self.intercept_state, InterceptState.onRequestFail);
         try self.notification.register(.http_request_intercept, self, onHttpRequestIntercept);
+        try self.notification.register(.websocket_request_intercept, self, onWebSocketRequestIntercept);
         try self.notification.register(.http_response_intercept, self, onHttpResponseIntercept);
         if (authRequests) {
             try self.notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
@@ -909,6 +939,7 @@ pub const BrowserContext = struct {
         }
         self.isolated_worlds.clearRetainingCapacity();
         self.target_id = null;
+        self.session.script_execution_disabled = false;
     }
 
     pub fn fetchDisableForSession(self: *BrowserContext, session_id: []const u8) void {
@@ -919,21 +950,49 @@ pub const BrowserContext = struct {
     }
 
     fn fetchDisable(self: *BrowserContext) void {
+        // Stop cleanup before iterating the paused-transfer values below.
+        self.notification.unregister(.http_request_fail, &self.intercept_state);
         self.notification.unregister(.http_request_intercept, self);
+        self.notification.unregister(.websocket_request_intercept, self);
+        self.intercept_state.cancelWebSockets();
+        for (self.intercept_state.pendingIntercepts()) |transfer_id| {
+            if (self.cdp.browser.http_client.findTransfer(transfer_id)) |transfer| transfer.abortParked(error.ClientDisconnect);
+        }
+        self.intercept_state.waiting.clearRetainingCapacity();
         self.notification.unregister(.http_response_intercept, self);
         self.notification.unregister(.http_request_auth_required, self);
         self.intercept_state.clearPatterns();
         self.fetch_session_id = null;
     }
 
-    pub fn lifecycleEventsEnable(self: *BrowserContext) !void {
-        self.page_life_cycle_events = true;
-        try self.notification.register(.frame_network_idle, self, onFrameNetworkIdle);
-        try self.notification.register(.frame_network_almost_idle, self, onFrameNetworkAlmostIdle);
+    pub fn attachedSession(self: *BrowserContext, session_id: ?[]const u8) !*AttachedSession {
+        return self.attached_sessions.get(session_id orelse self.session_id orelse return error.SessionNotAttached) orelse error.SessionNotAttached;
     }
 
-    pub fn lifecycleEventsDisable(self: *BrowserContext) void {
+    pub fn pageEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
+        (try self.attachedSession(session_id)).page_enabled = enabled;
+        try self.updateLifecycleEvents();
+    }
+
+    pub fn lifecycleEventsEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
+        (try self.attachedSession(session_id)).lifecycle_enabled = enabled;
+        try self.updateLifecycleEvents();
+    }
+
+    fn updateLifecycleEvents(self: *BrowserContext) !void {
+        for (self.attached_sessions.values()) |attached| {
+            if (attached.page_enabled and attached.lifecycle_enabled) {
+                self.page_life_cycle_events = true;
+                self.session.track_contentful_paint = true;
+                try self.notification.register(.frame_contentful_paint, self, onFrameContentfulPaint);
+                try self.notification.register(.frame_network_idle, self, onFrameNetworkIdle);
+                try self.notification.register(.frame_network_almost_idle, self, onFrameNetworkAlmostIdle);
+                return;
+            }
+        }
         self.page_life_cycle_events = false;
+        self.session.track_contentful_paint = false;
+        self.notification.unregister(.frame_contentful_paint, self);
         self.notification.unregister(.frame_network_idle, self);
         self.notification.unregister(.frame_network_almost_idle, self);
     }
@@ -946,12 +1005,19 @@ pub const BrowserContext = struct {
         self.notification.unregister(.console_message, self);
     }
 
-    pub fn runtimeEnable(self: *BrowserContext) !void {
-        try self.notification.register(.runtime_console_message, self, onRuntimeConsoleMessage);
-        try self.notification.register(.exception_thrown, self, onExceptionThrown);
+    pub fn runtimeEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
+        (try self.attachedSession(session_id)).runtime_enabled = enabled;
+        try self.updateRuntimeEvents();
     }
 
-    pub fn runtimeDisable(self: *BrowserContext) void {
+    fn updateRuntimeEvents(self: *BrowserContext) !void {
+        for (self.attached_sessions.values()) |attached| {
+            if (attached.runtime_enabled) {
+                try self.notification.register(.runtime_console_message, self, onRuntimeConsoleMessage);
+                try self.notification.register(.exception_thrown, self, onExceptionThrown);
+                return;
+            }
+        }
         self.notification.unregister(.runtime_console_message, self);
         self.notification.unregister(.exception_thrown, self);
     }
@@ -1081,6 +1147,13 @@ pub const BrowserContext = struct {
         try @import("domains/fetch.zig").requestIntercept(arena, self, msg);
     }
 
+    fn onWebSocketRequestIntercept(ctx: *anyopaque, msg: *const Notification.WebSocketRequestIntercept) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const arena = self.acquireNotificationArena();
+        defer self.releaseNotificationArena();
+        try @import("domains/fetch.zig").websocketIntercept(arena, self, msg);
+    }
+
     fn onHttpResponseIntercept(ctx: *anyopaque, msg: *const Notification.ResponseIntercept) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const arena = self.acquireNotificationArena();
@@ -1096,6 +1169,11 @@ pub const BrowserContext = struct {
     fn onFrameDOMContentLoaded(ctx: *anyopaque, msg: *const Notification.FrameDOMContentLoaded) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         return @import("domains/page.zig").frameDOMContentLoaded(self, msg);
+    }
+
+    fn onFrameContentfulPaint(ctx: *anyopaque, msg: *const Notification.FrameContentfulPaint) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        return @import("domains/page.zig").frameContentfulPaint(self, msg);
     }
 
     fn onFrameLoaded(ctx: *anyopaque, msg: *const Notification.FrameLoaded) !void {
@@ -1266,10 +1344,12 @@ pub const BrowserContext = struct {
         const kv = self.attached_sessions.fetchOrderedRemove(session_id) orelse return false;
         if (self.session_id) |primary| {
             if (std.mem.eql(u8, primary, session_id)) {
-                self.session_id = null;
+                self.session_id = if (self.attached_sessions.count() > 0) self.attached_sessions.values()[0].id else null;
             }
         }
         self.destroySession(kv.value);
+        self.updateLifecycleEvents() catch |err| log.warn(.cdp, "detach lifecycle subscriptions", .{ .err = err });
+        self.updateRuntimeEvents() catch |err| log.warn(.cdp, "detach runtime subscriptions", .{ .err = err });
         return true;
     }
 
@@ -1279,6 +1359,8 @@ pub const BrowserContext = struct {
         }
         self.attached_sessions.clearRetainingCapacity();
         self.session_id = null;
+        self.updateLifecycleEvents() catch |err| log.warn(.cdp, "detach all lifecycle subs", .{ .err = err });
+        self.updateRuntimeEvents() catch |err| log.warn(.cdp, "detach all runtime subs", .{ .err = err });
     }
 
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
@@ -1295,8 +1377,12 @@ pub const BrowserContext = struct {
     /// Forwards `cmd`'s raw JSON to the inspector session of the session it was sent through.
     pub fn callInspector(self: *BrowserContext, cmd: *const Command) !void {
         const inspector_session = try self.inspectorSession(cmd.input.session_id);
+        const env = &self.session.browser.env;
+        const previous = env.inspector_control_session;
+        env.inspector_control_session = self.session;
+        defer env.inspector_control_session = previous;
         inspector_session.send(cmd.input.json);
-        self.session.browser.env.runMicrotasks();
+        env.runMicrotasks();
     }
 
     // This is hacky x 2. First, we create the JSON payload by gluing the

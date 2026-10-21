@@ -234,6 +234,18 @@ pub fn deinit(self: *WorkerGlobalScope) void {
     self._local_arena.release();
 }
 
+pub fn isClosedDedicated(self: *const WorkerGlobalScope) bool {
+    return switch (self._type) {
+        .dedicated => |scope| scope._closed,
+        else => false,
+    };
+}
+
+pub fn discardTasks(self: *WorkerGlobalScope) void {
+    self.js.scheduler.reset();
+    self._timers.reset();
+}
+
 pub fn base(self: *const WorkerGlobalScope) [:0]const u8 {
     return self.url;
 }
@@ -268,7 +280,7 @@ pub fn isSameOrigin(self: *const WorkerGlobalScope, url: [:0]const u8) bool {
 }
 
 pub fn makeRequest(self: *WorkerGlobalScope, req: HttpClient.Request) !void {
-    const transfer = try self._session.browser.http_client.newRequest(req, &self._http_owner);
+    const transfer = try self.newRequest(req);
     {
         errdefer transfer.deinit();
         try self.headersForRequest(transfer, .{});
@@ -278,6 +290,7 @@ pub fn makeRequest(self: *WorkerGlobalScope, req: HttpClient.Request) !void {
 
 // Two-phase variant; see HttpClient.newRequest for the ownership contract.
 pub fn newRequest(self: *WorkerGlobalScope, req: HttpClient.Request) !*HttpClient.Transfer {
+    if (self.isClosedDedicated()) return error.InvalidStateError;
     return self._session.browser.http_client.newRequest(req, &self._http_owner);
 }
 
@@ -380,13 +393,9 @@ fn importScripts(self: *WorkerGlobalScope, urls: []const [:0]const u8) !void {
 }
 
 fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !void {
-    const session = self._session;
-
     const resolved_url = try URL.resolve(arena, self.url, url, .{});
 
-    const http_client = &session.browser.http_client;
-
-    const transfer = http_client.newRequest(.{
+    const transfer = self.newRequest(.{
         .url = resolved_url,
         .method = .GET,
         .resource_type = .worker,
@@ -394,7 +403,7 @@ fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !
         .request_mode = .no_cors,
         .credentials_mode = .same_origin,
         .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
-    }, &self._http_owner) catch |err| {
+    }) catch |err| {
         log.debug(.http, "importScript", .{ .url = resolved_url, .err = err });
         return error.NetworkError;
     };
@@ -433,6 +442,7 @@ fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !
 }
 
 pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
+    if (self.isClosedDedicated()) return;
     // See Window.reportError: an exception thrown while reporting isn't reported.
     if (self._reporting_error) {
         return;

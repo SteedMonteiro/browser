@@ -42,8 +42,8 @@ pub fn TextEntry(comptime T: type) type {
         }
 
         /// Whether the control keeps a text selection/caret internally. Wider
-        /// than selectionAvailable(): email and number have selectable text
-        /// (and a caret) even though the selection APIs don't apply to them.
+        /// than selectionAvailable(): email, number and the headless datetime-local
+        /// editor keep a caret even though the selection APIs do not apply.
         pub fn tracksSelection(self: *const T) bool {
             if (self.selectionAvailable()) {
                 return true;
@@ -52,7 +52,7 @@ pub fn TextEntry(comptime T: type) type {
                 return false;
             }
             return switch (self._input_type) {
-                .email, .number => true,
+                .email, .number, .@"datetime-local" => true,
                 else => false,
             };
         }

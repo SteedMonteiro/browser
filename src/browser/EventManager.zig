@@ -29,6 +29,7 @@ const Window = @import("webapi/Window.zig");
 const Element = @import("webapi/Element.zig");
 const ShadowRoot = @import("webapi/ShadowRoot.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
+const KeyboardEvent = @import("webapi/event/KeyboardEvent.zig");
 
 const log = lp.log;
 const Allocator = std.mem.Allocator;
@@ -49,6 +50,9 @@ base: *EventManagerBase,
 // 'load' listeners in the document, we can skip dispatching the per-resource
 // 'load' event (e.g. amazon product page has no listener and ~350 resources)
 has_dom_load_listener: bool,
+
+// Space activates on keyup, but cancellation belongs to the whole key press.
+_space_keydown_prevented: bool = false,
 
 pub fn init(base: *EventManagerBase, frame: *Frame) EventManager {
     return .{
@@ -189,6 +193,22 @@ pub fn hasHandler(self: *EventManager, target: *EventTarget, typ: []const u8) bo
     return self.base.hasHandler(target, typ);
 }
 
+fn suppressSpaceActivation(self: *EventManager, event: *Event) bool {
+    if (!event.getIsTrusted()) return false;
+    const down = event._type_string.eql(comptime .wrap("keydown"));
+    if (!down and !event._type_string.eql(comptime .wrap("keyup"))) return false;
+    const keyboard = event.is(KeyboardEvent) orelse return false;
+    const key = keyboard.getKey();
+    if (!key.isPrintable() or !std.mem.eql(u8, key.asString(), " ")) return false;
+    if (down) {
+        self._space_keydown_prevented = event.getDefaultPrevented();
+        return false;
+    }
+    const prevented = self._space_keydown_prevented;
+    self._space_keydown_prevented = false;
+    return prevented;
+}
+
 fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
     const target_et = target.asEventTarget();
     event._target = target_et;
@@ -279,8 +299,11 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
             state.restore(event, frame);
         }
 
+        // Consume the paired Space state even when keyup itself was cancelled.
+        const suppress_space_activation = self.suppressSpaceActivation(event);
+
         // Execute default action if not prevented
-        if (event._prevent_default) {
+        if (event._prevent_default or suppress_space_activation) {
             // can't return in a defer (╯°□°)╯︵ ┻━┻
         } else if (event._type_string.eql(comptime .wrap("click"))) {
             // Per spec, only a MouseEvent "click" is an activation event, and
@@ -453,6 +476,7 @@ fn currentEventForTarget(target: *EventTarget, event: *Event) ?*Event {
 
 fn dispatchPhase(self: *EventManager, listeners: TargetListeners, current_target: *EventTarget, event: *Event, was_handled: *bool, local: *const js.Local, comptime capture_only: ?bool) !void {
     const frame = self.frame;
+    if (frame._session.script_execution_disabled) return;
     const base = self.base;
     const list = listeners.list;
 

@@ -25,25 +25,26 @@ const VisualViewport = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
+_frame: *Frame,
 
 pub fn asEventTarget(self: *VisualViewport) *EventTarget {
     return self._proto;
 }
 
-fn getPageLeft(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.window.getScrollX();
+fn getPageLeft(self: *const VisualViewport, _: *Frame) u32 {
+    return self._frame.window.getScrollX();
 }
 
-fn getPageTop(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.window.getScrollY();
+fn getPageTop(self: *const VisualViewport, _: *Frame) u32 {
+    return self._frame.window.getScrollY();
 }
 
-pub fn getWidth(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.page.getViewport().width;
+pub fn getWidth(self: *const VisualViewport, _: *Frame) u32 {
+    return self._frame.getViewport().width;
 }
 
-pub fn getHeight(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.page.getViewport().height;
+pub fn getHeight(self: *const VisualViewport, _: *Frame) u32 {
+    return self._frame.getViewport().height;
 }
 
 pub const JsApi = struct {

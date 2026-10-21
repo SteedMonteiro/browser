@@ -226,11 +226,18 @@ fn setCacheDisabled(cmd: *CDP.Command) !void {
 
 fn setBlockedURLs(cmd: *CDP.Command) !void {
     const params = (try cmd.params(struct {
-        urlPatterns: []const HttpClient.BlockPattern,
+        urlPatterns: ?[]const HttpClient.BlockPattern = null,
+        urls: ?[]const []const u8 = null,
     })) orelse return error.InvalidParams;
+    if (params.urlPatterns == null and params.urls == null) return error.MissingField;
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    try bc.cdp.browser.http_client.setBlockedUrlPatterns(params.urlPatterns);
+    const explicit = params.urlPatterns orelse &.{};
+    const legacy = params.urls orelse &.{};
+    const patterns = try cmd.arena.alloc(HttpClient.BlockPattern, explicit.len + legacy.len);
+    @memcpy(patterns[0..explicit.len], explicit);
+    for (legacy, patterns[explicit.len..]) |url, *pattern| pattern.* = .{ .urlPattern = url, .block = true };
+    try bc.cdp.browser.http_client.setBlockedUrlPatterns(patterns);
     return cmd.sendResult(null, .{});
 }
 
@@ -303,13 +310,6 @@ fn deleteCookies(cmd: *CDP.Command) !void {
         path: ?[]const u8 = null,
         partitionKey: ?CdpStorage.CookiePartitionKey = null,
     })) orelse return error.InvalidParams;
-    // Silently ignore partitionKey since we don't support partitioned cookies (CHIPS).
-    // This allows Puppeteer's frame.setCookie() to work, which sends deleteCookies
-    // with partitionKey as part of its cookie-setting workflow.
-    if (params.partitionKey != null) {
-        log.debug(.not_implemented, "partition key", .{ .src = "deleteCookies" });
-    }
-
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
     const cookies = &bc.session.cookie_jar.cookies;
 
@@ -322,7 +322,7 @@ fn deleteCookies(cmd: *CDP.Command) !void {
 
         // We do not want to use Cookie.appliesTo here. As a Cookie with a shorter path would match.
         // Similar to deduplicating with areCookiesEqual, except domain and path are optional.
-        if (cookieMatches(cookie, params.name, domain, path)) {
+        if (Cookie.partitionsEqual(cookie.partition_key, params.partitionKey) and cookieMatches(cookie, params.name, domain, path)) {
             cookies.swapRemove(index).deinit();
         }
     }
@@ -485,7 +485,7 @@ pub fn httpRequestFail(bc: *CDP.BrowserContext, msg: *const Notification.Request
     const canceled = msg.err == error.TransferCanceled;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try bc.cdp.sendEvent("Network.loadingFailed", .{
+    try bc.cdp.sendTargetEvent("Network.loadingFailed", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         // Seems to be what chrome answers with. I assume it depends on the type of error?
@@ -514,7 +514,7 @@ pub fn httpRequestStart(arena: Allocator, bc: *CDP.BrowserContext, msg: *const N
     }
 
     // We're missing a bunch of fields, but, for now, this eems like enough
-    try bc.cdp.sendEvent("Network.requestWillBeSent", .{
+    try bc.cdp.sendTargetEvent("Network.requestWillBeSent", .{
         .frameId = &id.toFrameId(frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -542,7 +542,7 @@ pub fn httpResponseHeaderDone(arena: Allocator, bc: *CDP.BrowserContext, msg: *c
     const req = &transfer.req;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try bc.cdp.sendEvent("Network.responseReceived", .{
+    try bc.cdp.sendTargetEvent("Network.responseReceived", .{
         .frameId = &id.toFrameId(req.document_frame_id orelse req.frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -557,7 +557,7 @@ pub fn httpRequestDone(bc: *CDP.BrowserContext, msg: *const Notification.Request
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
     const session_id = bc.session_id orelse return;
-    try bc.cdp.sendEvent("Network.loadingFinished", .{
+    try bc.cdp.sendTargetEvent("Network.loadingFinished", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         .encodedDataLength = msg.content_length,
@@ -568,7 +568,7 @@ pub fn httpServedFromCache(bc: *CDP.BrowserContext, msg: *const Notification.Req
     const session_id = bc.session_id orelse return;
     const transfer = msg.transfer;
 
-    try bc.cdp.sendEvent("Network.requestServedFromCache", .{
+    try bc.cdp.sendTargetEvent("Network.requestServedFromCache", .{
         .requestId = &id.toRequestId(transfer),
     }, .{ .session_id = session_id });
 }
@@ -654,7 +654,7 @@ pub const RequestWriter = struct {
             }
             if (try transfer.getCookieString(transfer.arena.allocator())) |cookies| {
                 try jws.objectField("Cookie");
-                try jws.write(cookies[0 .. cookies.len - 1]);
+                try jws.write(cookies);
             }
             try jws.endObject();
         }

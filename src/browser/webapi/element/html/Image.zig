@@ -138,6 +138,7 @@ fn imageAddedCallback(self: *Image, frame: *Frame) !void {
     self._complete = true;
     self._natural_width = 0;
     self._natural_height = 0;
+    if (frame.page.image_data.fetchRemove(self)) |old| frame._session.browser.allocator.free(old.value);
 
     const src = self.selectSource(frame);
     self._selected_hash = std.hash.Wyhash.hash(0, src);
@@ -168,7 +169,7 @@ pub fn sourceChanged(self: *Image, frame: *Frame) !void {
 
 fn selectSource(self: *Image, frame: *Frame) []const u8 {
     const node = self.asNode();
-    const viewport_width = frame.page.getViewport().width;
+    const viewport_width = (node.ownerFrame(frame) orelse frame).getViewport().width;
 
     if (node._parent) |parent| {
         if (parent.is(Picture) != null) {

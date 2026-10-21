@@ -5,12 +5,42 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { before, after } from 'node:test';
 import { assessReport, runScenarios } from './scenario.mjs';
+
+for (const mode of ['stdin', 'eval', 'file']) test(`scenario module imports from Node ${mode} without running CLI`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'scenario-import-'));
+  try {
+    const source = `const module = await import(${JSON.stringify(new URL('./scenario.mjs', import.meta.url).href)}); if (typeof module.runScenarios !== 'function' || typeof module.assessReport !== 'function') throw Error('Missing scenario exports'); console.log('import-only');`;
+    const file = join(dir, 'import.mjs');
+    if (mode === 'file') await writeFile(file, source);
+    const args = mode === 'file' ? [file] : mode === 'eval' ? ['--input-type=module', '--eval', source] : ['--input-type=module', '-'];
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8', input: mode === 'stdin' ? source : undefined });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, 'import-only\n');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('scenario CLI help is unchanged through a symlink', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'scenario-symlink-'));
+  try {
+    const target = fileURLToPath(new URL('./scenario.mjs', import.meta.url)), alias = join(dir, 'scenario-alias.mjs');
+    await symlink(target, alias);
+    const direct = spawnSync(process.execPath, [target, '--help'], { encoding: 'utf8' });
+    const linked = spawnSync(process.execPath, [alias, '--help'], { encoding: 'utf8' });
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.match(direct.stdout, /Native scripts:/);
+    assert.equal(linked.status, 0, linked.stderr);
+    assert.equal(linked.stdout, direct.stdout);
+    assert.equal(linked.stderr, direct.stderr);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const qaRoot = resolve(process.env.LP_TEST_QA_ROOT ?? join(root, '..', 'qa'));
@@ -28,9 +58,16 @@ before(async () => {
   executable = join(bundle, 'lightpanda');
   await link(binary, executable);
   await copyFile(join(root, 'tools/capture.mjs'), join(bundle, 'lightpanda-capture.mjs'));
+  await copyFile(join(root, 'tools/scenario.mjs'), join(bundle, 'lightpanda-scenario.mjs'));
+  await copyFile(join(root, 'tools/native-scenario.mjs'), join(bundle, 'native-scenario.mjs'));
   const hash = async path => createHash('sha256').update(await readFile(path)).digest('hex');
   await writeFile(join(bundle, 'lightpanda-build.json'), JSON.stringify({ schemaVersion: 1, engine: 'lightpanda', platform: process.platform, arch: process.arch, rendering: 'native-css',
-    version: spawnSync(binary, ['version'], { encoding: 'utf8' }).stdout.trim(), files: { lightpanda: await hash(executable), 'lightpanda-capture.mjs': await hash(join(bundle, 'lightpanda-capture.mjs')) } }));
+    version: spawnSync(binary, ['version'], { encoding: 'utf8' }).stdout.trim(), files: {
+      lightpanda: await hash(executable),
+      'lightpanda-capture.mjs': await hash(join(bundle, 'lightpanda-capture.mjs')),
+      'lightpanda-scenario.mjs': await hash(join(bundle, 'lightpanda-scenario.mjs')),
+      'native-scenario.mjs': await hash(join(bundle, 'native-scenario.mjs')),
+    } }));
 });
 after(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
 

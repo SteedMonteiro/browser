@@ -216,15 +216,9 @@ pub fn performScheduledResizeChecks(frame: *Frame) void {
         return;
     }
 
-    // Check if we should schedule a delivery. If you're wondering why we're
-    // scheduling within a schedule, it's because this can be expensive and we
-    // want to coalesce as many of these into a single call as possible.
-    for (frame._resize.observers.items) |observer| {
-        if (observer.connectivityChanged()) {
-            scheduleResizeDelivery(frame);
-            return;
-        }
-    }
+    // Text and sibling mutations can resize a connected target. Measure once
+    // after coalescing DOM changes; deliverEntries suppresses unchanged boxes.
+    scheduleResizeDelivery(frame);
 }
 
 // Only these attributes can change an element's size or visibility in our
@@ -273,7 +267,7 @@ pub fn deliverResizes(frame: *Frame) void {
     // guard against a callback that keeps mutating the layout, and thus causes
     // an endless stram of deliveries.
     frame._resize.delivery_depth += 1;
-    defer if (!frame._resize.delivery_scheduled) {
+    defer if (!frame._resize.delivery_scheduled and !frame._resize.check_scheduled) {
         frame._resize.delivery_depth = 0;
     };
     if (frame._resize.delivery_depth > 16) {

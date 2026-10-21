@@ -17,12 +17,14 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const CaptureStyle = @import("../../CaptureStyle.zig");
 const lp = @import("lightpanda");
 
 const CssParser = @import("../../css/Parser.zig");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
+const color = @import("../../color.zig");
 const Element = @import("../Element.zig");
 
 const log = lp.log;
@@ -34,6 +36,7 @@ const CSSStyleDeclaration = @This();
 _element: ?*Element = null,
 _properties: std.DoublyLinkedList = .{},
 _is_computed: bool = false,
+_pseudo: Element.PseudoElement = .none,
 _syncing: bool = false,
 
 // Parse the element's existing style attribute into _properties so that
@@ -82,12 +85,38 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     if (self._is_computed) {
         if (self._element) |element| {
             // Resolved dimensions use layout even when CSS declares auto, %, or max-content.
-            if (element.asNode().isConnected() and element.isVisible(frame)) {
+            if (self._pseudo == .none and element.asNode().isConnected() and element.isVisible(frame)) {
+                if (wrapped.eqlSlice("grid-template-columns") or wrapped.eqlSlice("grid-template-rows")) {
+                    if (element.ownerFrame(frame)) |owner| {
+                        if (owner._style_manager.display(element) == .grid) {
+                            if (lp.screenshot.gridTracks(owner, element, wrapped.eqlSlice("grid-template-rows"))) |tracks| return tracks;
+                        }
+                    }
+                }
                 if (wrapped.eql(comptime .wrap("width"))) return resolvedDimension(element, .width, frame);
                 if (wrapped.eql(comptime .wrap("height"))) return resolvedDimension(element, .height, frame);
             }
+            if (self._pseudo != .none) {
+                if (element.ownerFrame(frame)) |owner| {
+                    if (owner._style_manager.computedCaptureValue(element, self._pseudo, normalized, frame.local_arena) catch null) |value| {
+                        if (wrapped.eqlSlice("color") or std.mem.endsWith(u8, normalized, "-color")) {
+                            if (!wrapped.eqlSlice("color") and std.ascii.eqlIgnoreCase(value, "currentcolor")) return self.getPropertyValue("color", frame);
+                            return computedColor(value, frame);
+                        }
+                        if (wrapped.eqlSlice("background-image")) return computedImage(value, frame);
+                        return value;
+                    }
+                }
+                return getDefaultPropertyValue(self, wrapped, frame);
+            }
             if (element.ownerFrame(frame)) |owner| {
                 const style_manager = &owner._style_manager;
+                if (wrapped.eqlSlice("background-image") or wrapped.eqlSlice("background-clip") or wrapped.eqlSlice("background-color")) {
+                    const value = (style_manager.computedCaptureValue(element, self._pseudo, normalized, frame.local_arena) catch null) orelse return getDefaultPropertyValue(self, wrapped, frame);
+                    if (wrapped.eqlSlice("background-image")) return computedImage(value, frame);
+                    if (wrapped.eqlSlice("background-color")) return computedColor(value, frame);
+                    return value;
+                }
                 if (wrapped.eql(comptime .wrap("white-space"))) {
                     return style_manager.whiteSpace(element);
                 } else if (wrapped.eql(comptime .wrap("display"))) {
@@ -131,6 +160,14 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
                 return frame.local_arena.print("{d}px", .{style_manager.computedFontSize(element)}) catch "16px";
             }
 
+            if (style_manager.computedCaptureValue(element, .none, normalized, frame.local_arena) catch null) |value| {
+                if (wrapped.eqlSlice("color") or std.mem.endsWith(u8, normalized, "-color")) {
+                    if (!wrapped.eqlSlice("color") and std.ascii.eqlIgnoreCase(value, "currentcolor")) return self.getPropertyValue("color", frame);
+                    return computedColor(value, frame);
+                }
+                return value;
+            }
+
             // Resolve inline `style=` declarations through the element's
             // parsed inline style, so computed values match `el.style`. One
             // an !important rule beats falls through to the values below.
@@ -147,13 +184,19 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
             }
         }
     }
-    return getDefaultPropertyValue(self, wrapped);
+    return getDefaultPropertyValue(self, wrapped, frame);
 }
 
 /// The value of a declared property, or null when it isn't declared. An axis
 /// shorthand reads as its longhands when both are present with the same
 /// priority, the way the CSSOM serializes a shorthand.
 pub fn declaredValue(self: *const CSSStyleDeclaration, name: String, frame: *Frame) ?[]const u8 {
+    if (name.eqlSlice("background")) {
+        const group = self.backgroundGroup() orelse return null;
+        var out: std.Io.Writer.Allocating = .init(frame.local_arena);
+        group.formatValue(&out.writer) catch return null;
+        return out.written();
+    }
     if (CssParser.axisShorthand(name.str())) |shorthand| {
         const x = self.findProperty(.wrap(shorthand.x)) orelse return null;
         const pair = self.axisPair(x) orelse return null;
@@ -163,6 +206,48 @@ pub fn declaredValue(self: *const CSSStyleDeclaration, name: String, frame: *Fra
     }
     const prop = self.findProperty(name) orelse return null;
     return prop._value.str();
+}
+
+const BackgroundGroup = struct {
+    properties: [3]*const Property,
+
+    fn formatValue(self: BackgroundGroup, writer: *std.Io.Writer) !void {
+        const image = self.properties[0]._value.str();
+        if (CaptureStyle.deferred(image)) return writer.writeAll(image);
+        var any = false;
+        for (self.properties, [_][]const u8{ "none", "transparent", "border-box" }) |property, initial| {
+            const value = property._value.str();
+            if (std.ascii.eqlIgnoreCase(value, initial)) continue;
+            if (any) try writer.writeByte(' ');
+            try writer.writeAll(value);
+            any = true;
+        }
+        if (!any) try writer.writeAll("none");
+    }
+};
+
+fn backgroundGroup(self: *const CSSStyleDeclaration) ?BackgroundGroup {
+    var properties: [3]*const Property = undefined;
+    inline for (CaptureStyle.background_names, 0..) |name, i| {
+        properties[i] = self.findProperty(.wrap(name)) orelse return null;
+        if (properties[i]._important != properties[0]._important) return null;
+    }
+    const same = properties[0]._value.eql(properties[1]._value) and properties[0]._value.eql(properties[2]._value);
+    if (!same) {
+        for (properties) |property| {
+            // Only a pending shorthand shares its substitution across all slots.
+            // Serializing an image-only var() as a shorthand would change color.
+            if (CaptureStyle.deferred(property._value.str())) return null;
+        }
+    }
+    return .{ .properties = properties };
+}
+
+fn backgroundLonghand(name: String) bool {
+    inline for (CaptureStyle.background_names) |longhand| {
+        if (name.eqlSlice(longhand)) return true;
+    }
+    return false;
 }
 
 /// Both longhands of an axis shorthand, declared with the same priority: the
@@ -200,6 +285,35 @@ fn axisPair(self: *const CSSStyleDeclaration, prop: *const Property) ?AxisPair {
     return if (longhand.is_x) .{ .name = name, .x = prop, .y = partner } else .{ .name = name, .x = partner, .y = prop };
 }
 
+fn computedColor(value: []const u8, frame: *Frame) []const u8 {
+    if (color.RGBA.parse(value)) |c| {
+        if (c.a == 255) return frame.local_arena.print("rgb({d}, {d}, {d})", .{ c.r, c.g, c.b }) catch value;
+        return frame.local_arena.print("rgba({d}, {d}, {d}, {d})", .{ c.r, c.g, c.b, @as(f32, @floatFromInt(c.a)) / 255 }) catch value;
+    } else |_| {}
+    if (std.mem.startsWith(u8, value, "rgb(") or std.mem.startsWith(u8, value, "rgba(")) {
+        var out: std.Io.Writer.Allocating = .init(frame.local_arena);
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |part| {
+            if (out.written().len > 0) out.writer.writeAll(", ") catch return value;
+            out.writer.writeAll(std.mem.trim(u8, part, &std.ascii.whitespace)) catch return value;
+        }
+        return out.written();
+    }
+    return value;
+}
+
+fn computedImage(value: []const u8, frame: *Frame) []const u8 {
+    const gradient = CaptureStyle.gradient(value) orelse return value;
+    var out: std.Io.Writer.Allocating = .init(frame.local_arena);
+    out.writer.print("linear-gradient({s}", .{gradient.angle}) catch return value;
+    for (gradient.stops[0..gradient.len]) |stop| {
+        out.writer.print(", {s}", .{computedColor(stop.color, frame)}) catch return value;
+        if (stop.position) |position| out.writer.print(" {s}", .{position}) catch return value;
+    }
+    out.writer.writeByte(')') catch return value;
+    return out.written();
+}
+
 fn resolvedDimension(element: *Element, dimension: enum { width, height }, frame: *Frame) []const u8 {
     if (!element.isVisible(frame)) {
         return "auto";
@@ -218,6 +332,7 @@ pub fn getPropertyPriority(self: *const CSSStyleDeclaration, property_name: []co
 
 /// Whether a declared property is !important; false when it isn't declared.
 pub fn declaredImportant(self: *const CSSStyleDeclaration, name: String) bool {
+    if (name.eqlSlice("background")) return if (self.backgroundGroup()) |group| group.properties[0]._important else false;
     if (CssParser.axisShorthand(name.str())) |shorthand| {
         const x = self.findProperty(.wrap(shorthand.x)) orelse return false;
         const pair = self.axisPair(x) orelse return false;
@@ -251,6 +366,13 @@ pub fn setProperty(self: *CSSStyleDeclaration, property_name: []const u8, value:
 /// not override an earlier !important one (CSS cascade precedence).
 fn applyParsedDeclaration(self: *CSSStyleDeclaration, declaration: CssParser.Declaration, frame: *Frame) !void {
     const normalized = normalizePropertyName(declaration.name, &frame.buf);
+    if (std.mem.eql(u8, normalized, "background")) {
+        const bg = CaptureStyle.backgroundLonghands(declaration.value) orelse return;
+        inline for (CaptureStyle.background_names, .{ bg.image, bg.color, bg.clip }) |name, value| {
+            try self.applyParsedDeclaration(.{ .name = name, .value = value, .important = declaration.important }, frame);
+        }
+        return;
+    }
     if (CssParser.axisShorthand(normalized)) |shorthand| {
         const values = CssParser.splitAxisPair(declaration.value) orelse return;
         try self.applyParsedDeclaration(.{ .name = shorthand.x, .value = values.x, .important = declaration.important }, frame);
@@ -277,6 +399,15 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, value:
     }
 
     const normalized = normalizePropertyName(property_name, &frame.buf);
+    if (!CaptureStyle.validBackgroundDeclaration(normalized, value)) return false;
+    if (std.mem.eql(u8, normalized, "background")) {
+        const bg = CaptureStyle.backgroundLonghands(value) orelse return false;
+        var changed = false;
+        inline for (CaptureStyle.background_names, .{ bg.image, bg.color, bg.clip }) |name, part| {
+            changed = (try self.setPropertyImpl(name, part, important, frame)) or changed;
+        }
+        return changed;
+    }
     if (CssParser.axisShorthand(normalized)) |shorthand| {
         const values = CssParser.splitAxisPair(value) orelse return false;
         const x = try self.setPropertyImpl(shorthand.x, values.x, important, frame);
@@ -320,6 +451,14 @@ pub fn removeProperty(self: *CSSStyleDeclaration, property_name: []const u8, fra
 
 fn removePropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, frame: *Frame) !?[]const u8 {
     const normalized = normalizePropertyName(property_name, &frame.buf);
+    if (std.mem.eql(u8, normalized, "background")) {
+        const old = self.declaredValue(.wrap("background"), frame) orelse "";
+        var removed = false;
+        inline for (CaptureStyle.background_names) |name| {
+            removed = (try self.removePropertyImpl(name, frame)) != null or removed;
+        }
+        return if (removed) old else null;
+    }
     if (CssParser.axisShorthand(normalized)) |shorthand| {
         const old_value = self.declaredValue(.wrap(shorthand.name), frame) orelse "";
         const x = try self.removePropertyImpl(shorthand.x, frame);
@@ -413,6 +552,8 @@ pub fn replaceCssText(self: *CSSStyleDeclaration, text: []const u8, frame: *Fram
 
 pub fn format(self: *const CSSStyleDeclaration, writer: *std.Io.Writer) !void {
     var first = true;
+    const background = self.backgroundGroup();
+    var background_written = false;
     // An axis pair serializes once, where its first longhand sits.
     var skip: ?*const Property = null;
     var it = self.iterator();
@@ -420,11 +561,17 @@ pub fn format(self: *const CSSStyleDeclaration, writer: *std.Io.Writer) !void {
         if (prop == skip) {
             continue;
         }
+        if (background != null and backgroundLonghand(prop._name) and background_written) continue;
         if (!first) {
             try writer.writeByte(' ');
         }
         first = false;
-        if (self.axisPair(prop)) |pair| {
+        if (background != null and backgroundLonghand(prop._name)) {
+            try writer.writeAll("background: ");
+            try background.?.formatValue(writer);
+            try formatDeclarationEnd(background.?.properties[0]._important, writer);
+            background_written = true;
+        } else if (self.axisPair(prop)) |pair| {
             try pair.format(writer);
             skip = if (pair.x == prop) pair.y else pair.x;
         } else {
@@ -469,7 +616,8 @@ fn normalizePropertyName(name: []const u8, buf: []u8) []const u8 {
         log.info(.dom, "css.long.name", .{ .name = name });
         return name;
     }
-    return std.ascii.lowerString(buf, name);
+    const normalized = std.ascii.lowerString(buf, name);
+    return if (std.mem.eql(u8, normalized, "-webkit-background-clip")) "background-clip" else normalized;
 }
 
 fn isCustomProperty(name: []const u8) bool {
@@ -967,6 +1115,13 @@ fn isLengthProperty(name: []const u8) bool {
 // (parseFloat, keyword checks), so '' would read as NaN or as no value at all.
 // Border widths compute to zero while border-style is its initial `none`.
 const initial_values = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "animation-duration", "0s" },
+    .{ "background-image", "none" },
+    .{ "background-clip", "border-box" },
+    .{ "background-origin", "padding-box" },
+    .{ "background-position", "0% 0%" },
+    .{ "background-repeat", "repeat" },
+    .{ "background-size", "auto" },
     .{ "margin", "0px" },
     .{ "margin-top", "0px" },
     .{ "margin-right", "0px" },
@@ -993,10 +1148,32 @@ const initial_values = std.StaticStringMap([]const u8).initComptime(.{
     .{ "border-bottom-right-radius", "0px" },
     .{ "border-bottom-left-radius", "0px" },
     .{ "font-weight", "400" },
+    .{ "font-family", "serif" },
+    .{ "font-style", "normal" },
+    .{ "font-variant", "normal" },
+    .{ "direction", "ltr" },
+    .{ "float", "none" },
+    .{ "line-break", "auto" },
+    .{ "list-style-image", "none" },
+    .{ "list-style-position", "outside" },
+    .{ "list-style-type", "disc" },
     .{ "line-height", "normal" },
     .{ "letter-spacing", "normal" },
+    .{ "overflow-wrap", "normal" },
+    .{ "overflow-x", "visible" },
+    .{ "overflow-y", "visible" },
     .{ "word-spacing", "0px" },
     .{ "text-indent", "0px" },
+    .{ "paint-order", "normal" },
+    .{ "position", "static" },
+    .{ "text-align", "start" },
+    .{ "text-decoration", "none" },
+    .{ "text-decoration-line", "none" },
+    .{ "text-shadow", "none" },
+    .{ "box-shadow", "none" },
+    .{ "transform-origin", "50% 50% 0px" },
+    .{ "-webkit-text-stroke-width", "0px" },
+    .{ "word-break", "normal" },
     .{ "top", "auto" },
     .{ "right", "auto" },
     .{ "bottom", "auto" },
@@ -1011,14 +1188,19 @@ const initial_values = std.StaticStringMap([]const u8).initComptime(.{
     .{ "flex-shrink", "1" },
     .{ "flex-basis", "auto" },
     .{ "transform", "none" },
+    .{ "grid-template-columns", "none" },
+    .{ "grid-template-rows", "none" },
     .{ "gap", "normal" },
     .{ "row-gap", "normal" },
     .{ "column-gap", "normal" },
 });
 
-fn getDefaultPropertyValue(self: *const CSSStyleDeclaration, name: String) []const u8 {
+fn getDefaultPropertyValue(self: *const CSSStyleDeclaration, name: String, frame: *Frame) []const u8 {
     if (initial_values.get(name.str())) |value| {
         return value;
+    }
+    if (name.eqlSlice("text-decoration-color") or name.eqlSlice("-webkit-text-stroke-color")) {
+        return self.getPropertyValue("color", frame);
     }
     switch (name.len) {
         5 => {
@@ -1155,6 +1337,58 @@ pub const JsApi = struct {
 };
 
 const testing = @import("../../../testing.zig");
+test "CSS background aliases and shorthand mutate canonical longhands" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    var style = CSSStyleDeclaration{};
+    defer style.clearProperties(frame);
+    try style.setProperty("background-clip", "text", null, frame);
+    try style.setProperty("-webkit-background-clip", "border-box", "important", frame);
+    try style.setProperty("background-clip", "text", null, frame);
+    try testing.expectEqual("text", style.getPropertyValue("-webkit-background-clip", frame));
+    try testing.expectEqual("", style.getPropertyPriority("-webkit-background-clip", frame));
+    try testing.expectEqual(@as(u32, 1), style.length());
+    try testing.expectEqual("background-clip", style.item(0));
+    try testing.expectEqual("text", try style.removeProperty("-webkit-background-clip", frame));
+    try testing.expectEqual(@as(u32, 0), style.length());
+
+    const image = "linear-gradient(red,blue)";
+    try style.setProperty("background-image", image, null, frame);
+    try style.setProperty("background", "green", null, frame);
+    try style.setProperty("background-image", image, null, frame);
+    try testing.expectEqual(image, style.getPropertyValue("background-image", frame));
+    try testing.expectEqual("green", style.getPropertyValue("background-color", frame));
+    try testing.expectEqual("border-box", style.getPropertyValue("background-clip", frame));
+    try testing.expectEqual("linear-gradient(red,blue) green", style.getPropertyValue("background", frame));
+    _ = try style.removeProperty("background", frame);
+    try testing.expectEqual(@as(u32, 0), style.length());
+}
+
+test "CSS background parsing keeps priorities and image-only substitutions" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    var style = CSSStyleDeclaration{};
+    defer style.clearProperties(frame);
+    try style.applyDeclarations("background-clip:text!important; -webkit-background-clip:border-box; background:blue", frame);
+    try testing.expectEqual("text", style.getPropertyValue("background-clip", frame));
+    try testing.expectEqual("important", style.getPropertyPriority("-webkit-background-clip", frame));
+    try testing.expectEqual("", style.getPropertyValue("background", frame));
+    try style.setProperty("background", "blue", null, frame);
+    try style.setProperty("background-image", "var(--g)", null, frame);
+    const serialized = try style.getCssText(frame);
+    try testing.expect(std.mem.find(u8, serialized, "background-image: var(--g)") != null);
+    var restored = CSSStyleDeclaration{};
+    defer restored.clearProperties(frame);
+    try restored.replaceCssText(serialized, frame);
+    try testing.expectEqual("var(--g)", restored.getPropertyValue("background-image", frame));
+    try testing.expectEqual("blue", restored.getPropertyValue("background-color", frame));
+    try style.setProperty("background", "var(--whole)", "important", frame);
+    try testing.expectEqual("var(--whole)", style.getPropertyValue("background", frame));
+    try testing.expectEqual("important", style.getPropertyPriority("background", frame));
+    try testing.expectEqual("var(--whole)", try style.removeProperty("background", frame));
+    try testing.expectEqual(@as(u32, 0), style.length());
+}
+
 test "CSS property value storage is reused" {
     const frame = try testing.createFrame();
     defer testing.test_session.closeAllPages();

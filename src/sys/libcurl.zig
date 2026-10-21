@@ -200,6 +200,7 @@ const CurlOption = enum(c.CURLoption) {
     follow_location = c.CURLOPT_FOLLOWLOCATION,
     http_version = c.CURLOPT_HTTP_VERSION,
     proxy = c.CURLOPT_PROXY,
+    suppress_connect_headers = c.CURLOPT_SUPPRESS_CONNECT_HEADERS,
     ssl_verify_host = c.CURLOPT_SSL_VERIFYHOST,
     ssl_verify_peer = c.CURLOPT_SSL_VERIFYPEER,
     proxy_ssl_verify_host = c.CURLOPT_PROXY_SSL_VERIFYHOST,
@@ -226,6 +227,8 @@ const CurlOption = enum(c.CURLoption) {
     read_function = c.CURLOPT_READFUNCTION,
     connect_only = c.CURLOPT_CONNECT_ONLY,
     forbid_reuse = c.CURLOPT_FORBID_REUSE,
+    fresh_connect = c.CURLOPT_FRESH_CONNECT,
+    resolve = c.CURLOPT_RESOLVE,
     pipewait = c.CURLOPT_PIPEWAIT,
     upload = c.CURLOPT_UPLOAD,
     opensocket_function = c.CURLOPT_OPENSOCKETFUNCTION,
@@ -233,6 +236,7 @@ const CurlOption = enum(c.CURLoption) {
     ssl_ctx_function = c.CURLOPT_SSL_CTX_FUNCTION,
     ssl_ctx_data = c.CURLOPT_SSL_CTX_DATA,
     ssl_ec_curves = c.CURLOPT_SSL_EC_CURVES,
+    pinned_public_key = c.CURLOPT_PINNEDPUBLICKEY,
     connect_to = c.CURLOPT_CONNECT_TO,
 };
 
@@ -615,6 +619,8 @@ pub fn curl_easy_setopt(easy: *Curl, comptime option: CurlOption, value: anytype
         .pipewait,
         .no_body,
         .forbid_reuse,
+        .fresh_connect,
+        .suppress_connect_headers,
         .ssl_verify_peer,
         .proxy_ssl_verify_peer,
         => @as(c_long, @intFromBool(value)),
@@ -641,10 +647,12 @@ pub fn curl_easy_setopt(easy: *Curl, comptime option: CurlOption, value: anytype
         .proxy_user_pwd,
         .copy_post_fields,
         .ssl_ec_curves,
+        .pinned_public_key,
         => @as(?[*]const u8, value),
 
         .http_header,
         .connect_to,
+        .resolve,
         => @as(?*CurlSList, value),
 
         .private,

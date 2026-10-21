@@ -234,21 +234,23 @@ pub fn clearPermissions(self: *Browser) void {
 // The viewport every consumer should read: the runtime override if set,
 // otherwise the compile-time default.
 pub fn setViewportOverride(self: *Browser, viewport: ?Viewport) void {
+    const previous = self.getViewport();
     self.viewport_override = viewport;
-    self.mediaFeaturesChanged();
+    const current = self.getViewport();
+    self.mediaFeaturesChanged(previous.width != current.width or previous.height != current.height);
 }
 
 pub fn setEmulatedMediaPreferences(self: *Browser, preferences: MediaQuery.Preferences) void {
     if (std.meta.eql(self.emulated_media_preferences, preferences)) return;
     self.emulated_media_preferences = preferences;
-    self.mediaFeaturesChanged();
+    self.mediaFeaturesChanged(false);
 }
 
-fn mediaFeaturesChanged(self: *Browser) void {
+fn mediaFeaturesChanged(self: *Browser, resized: bool) void {
     const session = &(self.session orelse return);
     // A listener may read styles in another frame; invalidate all of them first.
     for (session.pages.items) |page| page.invalidateMediaStyles();
-    for (session.pages.items) |page| page.viewportChanged();
+    for (session.pages.items) |page| page.viewportChanged(resized);
 }
 
 pub fn getViewport(self: *const Browser) Viewport {

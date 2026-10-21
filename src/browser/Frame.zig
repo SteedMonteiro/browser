@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const JS = @import("js/js.zig");
 const Mime = @import("Mime.zig");
 const Page = @import("Page.zig");
+const Viewport = @import("Viewport.zig");
 const Factory = @import("Factory.zig");
 const Session = @import("Session.zig");
 const DocumentRegistry = @import("DocumentRegistry.zig");
@@ -112,6 +113,7 @@ _session: *Session,
 documents: *DocumentRegistry,
 
 _event_manager: EventManager,
+_audio: ?*@import("webapi/audio.zig").Owner = null,
 
 _parse_mode: enum { document, fragment, document_write } = .document,
 
@@ -147,6 +149,8 @@ _focus_fixup_pending: bool = false,
 _style_manager: StyleManager,
 _script_manager: ScriptManager,
 _geometry: screenshot.GeometryCache = .{},
+_layout_viewport: ?Viewport = null,
+_viewport_check_pending: bool = false,
 
 _http_owner: HttpClient.Owner,
 
@@ -165,6 +169,7 @@ _message_ports: std.DoublyLinkedList = .{},
 
 // See frame/observers.zig.
 _resize: observers.Resize = .{},
+_window_resize_pending: bool = false,
 _mutation: observers.Mutation = .{},
 _intersection: observers.Intersection = .{},
 
@@ -228,6 +233,8 @@ _parse_state: ParseState = .pre,
 /// callers that need to detect it read this.
 _last_navigate_error: ?anyerror = null,
 
+_first_contentful_paint: ?f64 = null,
+_paint_checked_version: ?usize = null,
 _notified_network_idle: IdleNotification = .init,
 _notified_network_almost_idle: IdleNotification = .init,
 
@@ -382,24 +389,28 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     self._queued_events = &self._queued_events_1;
 
     var screen: *Screen = undefined;
-    var visual_viewport: *VisualViewport = undefined;
     if (parent) |p| {
         screen = p.window._screen;
-        visual_viewport = p.window._visual_viewport;
     } else {
         screen = try factory.eventTarget(Screen{
             ._proto = undefined,
             ._orientation = null,
         });
-        visual_viewport = try factory.eventTarget(VisualViewport{
-            ._proto = undefined,
-        });
     }
+    const visual_viewport = try factory.eventTarget(VisualViewport{
+        ._proto = undefined,
+        ._frame = self,
+    });
+
+    // Window identity survives navigation; its Navigator belongs to this generation.
+    const navigator = try page_arena.create(@import("webapi/Navigator.zig"));
+    navigator.* = .init;
 
     const window_template = Window{
         ._frame = self,
         ._proto = undefined,
         ._document = self.document,
+        ._navigator = navigator,
         ._location = undefined,
         ._performance = try .init(factory, page_arena),
         ._screen = screen,
@@ -458,6 +469,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
 }
 
 pub fn deinit(self: *Frame) void {
+    if (self._audio) |audio| audio.shutdown();
     self._geometry.deinit();
     // open/write become no-ops.
     self.document._navigated_away = true;
@@ -564,16 +576,82 @@ pub fn deinit(self: *Frame) void {
     self._local_arena.release();
 }
 
-pub fn viewportChanged(self: *Frame) void {
+/// A child document lays out in its iframe's content box, in CSS pixels.
+pub fn getViewport(self: *Frame) Viewport {
+    var viewport = self.page.getViewport();
+    if (self.parent != null) {
+        if (self.iframe == null) return viewport;
+        const rect = screenshot.frameRect(self) orelse @import("webapi/DOMRect.zig").Data{};
+        viewport.width = viewportDimension(rect.width);
+        viewport.height = viewportDimension(rect.height);
+    }
+    const previous = self._layout_viewport;
+    self._layout_viewport = viewport;
+    if (previous) |old| {
+        if ((old.width != viewport.width or old.height != viewport.height) and !self.isGoingAway()) {
+            self._style_manager.dirty = true;
+            self.queueWindowResize();
+            self.scheduleViewportChecks();
+        }
+    }
+    return viewport;
+}
+
+fn viewportDimension(size: f64) u32 {
+    if (!std.math.isFinite(size) or size <= 0) return 0;
+    return @intFromFloat(@min(@round(size), std.math.maxInt(u32)));
+}
+
+pub fn viewportChanged(self: *Frame, resized: bool) void {
+    const initialized = self._layout_viewport != null;
+    _ = self.getViewport();
+    if (resized and !initialized and self.parent == null) self.queueWindowResize();
     var i: usize = 0;
     while (i < self._media_query_lists.items.len) : (i += 1) {
         self._media_query_lists.items[i].mediaFeaturesChanged();
     }
     observers.scheduleIntersectionChecks(self);
+    observers.scheduleResizeDelivery(self);
     i = 0;
     while (i < self.child_frames.items.len) : (i += 1) {
-        self.child_frames.items[i].viewportChanged();
+        self.child_frames.items[i].viewportChanged(false);
     }
+}
+
+fn scheduleViewportChecks(self: *Frame) void {
+    if (self._viewport_check_pending or self.isGoingAway()) return;
+    self._viewport_check_pending = true;
+    self.js.scheduler.add(self, struct {
+        fn run(ctx: *anyopaque) !?u32 {
+            const frame: *Frame = @ptrCast(@alignCast(ctx));
+            frame._viewport_check_pending = false;
+            frame.viewportChanged(false);
+            return null;
+        }
+    }.run, 0, .{ .name = "frame.viewportChecks" }) catch |err| {
+        self._viewport_check_pending = false;
+        log.warn(.browser, "queue viewport checks", .{ .err = err });
+    };
+}
+
+fn queueWindowResize(self: *Frame) void {
+    if (self._window_resize_pending) return;
+    self.js.scheduler.add(self, struct {
+        fn run(ctx: *anyopaque) !?u32 {
+            const frame: *Frame = @ptrCast(@alignCast(ctx));
+            frame._window_resize_pending = false;
+            const target = frame.window.asEventTarget();
+            if (frame._event_manager.hasDirectListeners(target, "resize")) {
+                const event = try Event.initTrusted(comptime .wrap("resize"), .{}, frame.page);
+                try frame._event_manager.dispatchDirect(target, event, .{ .context = "window resize" });
+            }
+            return null;
+        }
+    }.run, 0, .{ .name = "frame.windowResize" }) catch |err| {
+        log.warn(.browser, "queue window resize", .{ .err = err });
+        return;
+    };
+    self._window_resize_pending = true;
 }
 
 pub fn invalidateMediaStyles(self: *Frame) void {
@@ -855,6 +933,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             .loader_id = self._loader_id,
             .opts = .{
                 .cdp_id = opts.cdp_id,
+                .cdp_session_id = opts.cdp_session_id,
                 .reason = opts.reason,
                 .method = opts.method,
             },
@@ -871,6 +950,12 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         return;
     }
 
+    // The initial about:blank document is complete, but its first HTTP
+    // navigation can reuse this frame. The first response body chunk must
+    // initialize its parser just as for a newly allocated replacement frame.
+    self._parse_state = .pre;
+    self._first_contentful_paint = null;
+    self._paint_checked_version = null;
     self._http_status = null;
     self._bot_challenge = null;
     self._http_headers = .empty;
@@ -889,6 +974,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
 
     self._navigated_options = .{
         .cdp_id = opts.cdp_id,
+        .cdp_session_id = opts.cdp_session_id,
         .reason = opts.reason,
         .method = opts.method,
         .body = if (opts.body) |b| try self.page_arena.dupe(u8, b) else null,
@@ -917,7 +1003,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         .done_callback = frameDoneCallback,
         .error_callback = frameErrorCallback,
         // The frame tracks its navigation by id (_req_id), never by pointer.
-        .shutdown_callback = HttpClient.noopShutdown,
+        .shutdown_callback = frameShutdownCallback,
     }, &self._http_owner);
     self._req_id = transfer.id;
 
@@ -1279,6 +1365,7 @@ pub fn discard(self: *Frame) !void {
 }
 
 fn neuter(self: *Frame) void {
+    if (self._audio) |audio| audio.shutdown();
     for (self.child_frames.items) |child| {
         // we're not loading anymore, so nothing to notify
         child._parent_notified = true;
@@ -1582,6 +1669,7 @@ fn _documentIsComplete(self: *Frame) !void {
         .timestamp = lp.datetime.timestamp(.boot),
     });
 
+    self.document._page_showing = true;
     if (self._event_manager.hasDirectListeners(window_target, "pageshow")) {
         const pageshow_event = (try PageTransitionEvent.initTrusted(comptime .wrap("pageshow"), .{}, self)).asEvent();
         try self._event_manager.dispatchDirect(window_target, pageshow_event, .{ .context = "page show" });
@@ -1592,6 +1680,18 @@ fn _documentIsComplete(self: *Frame) !void {
     }
 
     self.notifyParentLoadComplete();
+}
+
+pub fn dispatchPageHide(self: *Frame) !void {
+    const event = (try PageTransitionEvent.initTrusted(comptime .wrap("pagehide"), .{ .persisted = false }, self)).asEvent();
+    try self._event_manager.dispatchDirect(self.window.asEventTarget(), event, .{ .context = "page hide" });
+}
+
+pub fn hideDocument(self: *Frame) !void {
+    if (self.document._visibility_hidden) return;
+    self.document._visibility_hidden = true;
+    const event = try Event.initTrusted(.wrap("visibilitychange"), .{ .bubbles = true }, self.page);
+    try self._event_manager.dispatch(self.document.asEventTarget(), event);
 }
 
 fn notifyParentLoadComplete(self: *Frame) void {
@@ -1641,7 +1741,7 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
     // tears down the OLD page, flips the pointer, and dispatches
     // frame_created against the new (now active) frame.
     if (self.page.replaces != null) {
-        try self._session.commitPendingPage(self.page);
+        if (try self._session.commitPendingPage(self.page) == false) return .proceed;
     }
 
     const response_url = transfer.req.url;
@@ -2118,6 +2218,12 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
     }
 }
 
+// Complete the old CDP navigation on owner teardown without running page code.
+fn frameShutdownCallback(ctx: *anyopaque) void {
+    const self: *Frame = @ptrCast(@alignCast(ctx));
+    self.navigateFailed(error.Shutdown);
+}
+
 fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
     var self: *Frame = @ptrCast(@alignCast(ctx));
 
@@ -2135,7 +2241,7 @@ fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
             self._session.discardPendingPage(self.page);
             return;
         }
-        self._session.commitPendingPage(self.page) catch |e| {
+        const committed = self._session.commitPendingPage(self.page) catch |e| {
             log.err(.frame, "commit error page", .{ .err = e, .type = self._type, .url = self.url });
             self.navigateFailed(err);
             if (self.page.replaces != null) {
@@ -2143,6 +2249,7 @@ fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
             }
             return;
         };
+        if (!committed) return;
         // Like Chrome, the error document's frameNavigated goes out before
         // the Page.navigate answer: a client that starts its next navigation
         // on that answer would otherwise take this document's events for it.
@@ -2308,6 +2415,7 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     new_frame.iframe = iframe;
     iframe._window = new_frame.window;
     errdefer iframe._window = null;
+    _ = new_frame.getViewport();
 
     // on first load, dispatch frame_created event
     self._session.notification.dispatch(.frame_child_frame_created, &.{
@@ -2474,6 +2582,23 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
     return popup;
 }
 
+pub fn checkContentfulPaint(self: *Frame) void {
+    if (!self._session.track_contentful_paint or self.isGoingAway()) return;
+    if (self._first_contentful_paint == null and self._paint_checked_version != self.page.style_version) {
+        self._paint_checked_version = self.page.style_version;
+        const contentful = @import("screenshot.zig").contentfulPaint(self) catch |err| {
+            log.warn(.frame, "contentful paint failed", .{ .err = err, .frame_id = self._frame_id });
+            return;
+        };
+        if (contentful) {
+            const timestamp = @as(f64, @floatFromInt(lp.datetime.milliTimestamp(.boot))) / 1000.0;
+            self._first_contentful_paint = timestamp;
+            self._session.notification.dispatch(.frame_contentful_paint, &.{ .frame_id = self._frame_id, .loader_id = self._loader_id, .timestamp = timestamp });
+        }
+    }
+    for (self.child_frames.items) |child| child.checkContentfulPaint();
+}
+
 pub fn domChanged(self: *Frame) void {
     self.page.dom_version += 1;
     self.renderingChanged();
@@ -2491,6 +2616,7 @@ pub fn renderingChanged(self: *Frame) void {
 /// result, including non-tree state that live collections never see.
 pub fn styleChanged(self: *Frame) void {
     self.page.style_version += 1;
+    if (self.child_frames.items.len != 0) self.scheduleViewportChecks();
 }
 
 const ElementIdMaps = struct { lookup: *std.StringHashMapUnmanaged(*Element), removed_ids: *std.StringHashMapUnmanaged(void) };
@@ -3040,6 +3166,7 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
     const old_id_maps = idMapsForRoot(old_root);
 
     child._parent = null;
+    if (parent.is(Element.Html.Style)) |style| style.textChanged(self);
 
     // deferred: the id maps are only updated further down
     defer if (opts.move == false and self._form_associated.items.len != 0) {
@@ -3090,6 +3217,8 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
         // and because it wasn't disconnected, there's nothing else to do.
         return;
     }
+
+    user_input.forgetDisconnectedHover(child.ownerFrame(self) orelse self);
 
     // Focus goes with the removed subtree. The focused element can be inside a
     // shadow tree hanging off it, which the walk below doesn't descend into,
@@ -3295,6 +3424,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
         },
     }
     child._parent = parent;
+    if (parent.is(Element.Html.Style)) |style| style.textChanged(self);
 
     // deferred: the id maps are only updated further down.
     defer if (self._form_associated.items.len != 0) {
@@ -3844,6 +3974,7 @@ const NavigateReason = enum {
 
 pub const NavigateOpts = struct {
     cdp_id: ?i64 = null,
+    cdp_session_id: ?[]const u8 = null,
     reason: NavigateReason = .address_bar,
     method: HttpClient.Method = .GET,
     body: ?[]const u8 = null,
@@ -3871,6 +4002,7 @@ pub const NavigateOpts = struct {
 
 pub const NavigatedOpts = struct {
     cdp_id: ?i64 = null,
+    cdp_session_id: ?[]const u8 = null,
     reason: NavigateReason = .address_bar,
     method: HttpClient.Method = .GET,
     // Retained on the frame's arena so Page.reload can replay the prior

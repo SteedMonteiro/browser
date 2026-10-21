@@ -66,23 +66,29 @@ pub fn init(worker: *Worker, url: [:0]const u8) !*DedicatedWorkerGlobalScope {
 }
 
 pub fn deinit(self: *DedicatedWorkerGlobalScope) void {
-    for (self._pending_messages.items) |maybe_data| {
-        if (maybe_data) |d| {
-            d.release();
-        }
-    }
+    self.close();
     self._proto.deinit();
 }
 
 pub fn postMessage(self: *DedicatedWorkerGlobalScope, data: js.Value) !void {
+    if (self._closed) return;
     try self._worker.receiveMessage(data);
 }
 
 pub fn close(self: *DedicatedWorkerGlobalScope) void {
-    // TODO: we should also stop new tasks from being scheduled
-    self._proto._session.idb.detachContext(self._proto.js);
-    self._proto.js.scheduler.reset();
+    if (self._closed) return;
     self._closed = true;
+    const scope = self._proto;
+    scope._script_manager.shutdown = true;
+    self.discardPendingMessages();
+    // The entry script belongs to the frame; subsequent HTTP/WS belong to us.
+    if (self._worker._http_transfer) |transfer| {
+        self._worker._http_transfer = null;
+        transfer.cancel();
+    }
+    scope._session.browser.http_client.abortOwner(&scope._http_owner);
+    scope._session.idb.detachContext(scope.js);
+    scope.discardTasks();
 }
 
 pub fn requestAnimationFrame(self: *DedicatedWorkerGlobalScope, cb: js.Function.Global, exec: *js.Execution) !u32 {
@@ -129,6 +135,10 @@ pub fn receiveMessage(self: *DedicatedWorkerGlobalScope, data: js.Value) !void {
 }
 
 fn scheduleMessage(self: *DedicatedWorkerGlobalScope, cloned_data: ?js.Value.Global) !void {
+    if (self._closed) {
+        if (cloned_data) |data| data.release();
+        return;
+    }
     const wgs = self._proto;
     const session = wgs._session;
 
@@ -153,11 +163,22 @@ fn scheduleMessage(self: *DedicatedWorkerGlobalScope, cloned_data: ?js.Value.Glo
 // that arrived while the worker was loading are scheduled for delivery in
 // the order they were received.
 pub fn drainPendingMessages(self: *DedicatedWorkerGlobalScope) void {
+    if (self._closed) {
+        self.discardPendingMessages();
+        return;
+    }
     for (self._pending_messages.items) |cloned_data| {
         self.scheduleMessage(cloned_data) catch |err| {
             lp.log.debug(.browser, "worker drain msg failed", .{ .err = err });
             if (cloned_data) |d| d.release();
         };
+    }
+    self._pending_messages.clearRetainingCapacity();
+}
+
+fn discardPendingMessages(self: *DedicatedWorkerGlobalScope) void {
+    for (self._pending_messages.items) |data| {
+        if (data) |value| value.release();
     }
     self._pending_messages.clearRetainingCapacity();
 }
@@ -184,6 +205,10 @@ const ReceiveMessageCallback = struct {
         defer self.deinit();
 
         const worker_scope = self.worker_scope;
+        if (worker_scope._closed) {
+            if (self.data) |data| data.release();
+            return null;
+        }
         const wsg = worker_scope._proto;
         const target = wsg.asEventTarget();
 

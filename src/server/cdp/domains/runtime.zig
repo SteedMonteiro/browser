@@ -67,13 +67,13 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
 fn enable(cmd: *CDP.Command) !void {
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    try bc.runtimeEnable();
+    try bc.runtimeEnable(cmd.input.session_id, true);
     return sendInspector(cmd);
 }
 
 fn disable(cmd: *CDP.Command) !void {
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    bc.runtimeDisable();
+    try bc.runtimeEnable(cmd.input.session_id, false);
     return sendInspector(cmd);
 }
 
@@ -128,9 +128,12 @@ const ConsoleMessage = struct {
 };
 
 pub fn consoleMessage(arena: Allocator, bc: *CDP.BrowserContext, event: *const Notification.ConsoleMessage) !void {
-    // The event goes to the primary session, so its argument handles are
-    // minted on the primary's inspector session.
-    const session_id = bc.session_id orelse return;
+    for (bc.attached_sessions.values()) |attached| {
+        if (attached.runtime_enabled) try consoleMessageForSession(arena, bc, event, attached.id);
+    }
+}
+
+fn consoleMessageForSession(arena: Allocator, bc: *CDP.BrowserContext, event: *const Notification.ConsoleMessage, session_id: []const u8) !void {
     const inspector_session = try bc.inspectorSession(session_id);
     const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
 
@@ -179,8 +182,12 @@ const ExceptionDetails = struct {
 };
 
 pub fn exceptionThrown(arena: Allocator, bc: *CDP.BrowserContext, event: *const Notification.ExceptionThrown) !void {
-    // Like consoleAPICalled: the primary session's inspector mints the handle.
-    const session_id = bc.session_id orelse return;
+    for (bc.attached_sessions.values()) |attached| {
+        if (attached.runtime_enabled) try exceptionForSession(arena, bc, event, attached.id);
+    }
+}
+
+fn exceptionForSession(arena: Allocator, bc: *CDP.BrowserContext, event: *const Notification.ExceptionThrown, session_id: []const u8) !void {
     const inspector_session = try bc.inspectorSession(session_id);
     const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
 

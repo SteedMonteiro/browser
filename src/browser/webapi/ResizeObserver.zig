@@ -16,10 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// We're a headless browser, so this is never goig to be perfect, but we CAN
-// correctly deliver some effects, e.g. the initial entry when observe() is
-// called and some changes to display or style's width/height.
-
 const std = @import("std");
 const lp = @import("lightpanda");
 
@@ -27,6 +23,7 @@ const js = @import("../js/js.zig");
 
 const Page = @import("../Page.zig");
 const Frame = @import("../Frame.zig");
+const screenshot = @import("../screenshot.zig");
 
 const Element = @import("Element.zig");
 const DOMRect = @import("DOMRect.zig");
@@ -51,13 +48,21 @@ _observations: std.ArrayList(Observation) = .empty,
 
 const Observation = struct {
     target: *Element,
-    connected: bool = false,
+    box: Box = .@"content-box",
     last_width: f64 = 0,
     last_height: f64 = 0,
 };
 
+const Box = enum {
+    @"content-box",
+    @"border-box",
+    @"device-pixel-content-box",
+
+    pub const js_enum_from_string = true;
+};
+
 const Options = struct {
-    box: []const u8 = "content-box",
+    box: Box = .@"content-box",
 };
 
 pub fn init(callback: js.Function.Global, frame: *Frame) !*ResizeObserver {
@@ -86,15 +91,20 @@ pub fn releaseRef(self: *ResizeObserver, page: *Page) void {
 }
 
 pub fn observe(self: *ResizeObserver, target: *Element, options_: ?Options, frame: *Frame) !void {
-    _ = options_; // Can't make use of this
-
-    for (self._observations.items) |obs| {
+    const box = (options_ orelse Options{}).box;
+    for (self._observations.items) |*obs| {
         if (obs.target == target) {
+            if (obs.box != box) {
+                obs.box = box;
+                obs.last_width = 0;
+                obs.last_height = 0;
+                Frame.observers.scheduleResizeDelivery(frame);
+            }
             return;
         }
     }
 
-    try self._observations.append(self._arena.allocator(), .{ .target = target });
+    try self._observations.append(self._arena.allocator(), .{ .target = target, .box = box });
     if (self._observations.items.len == 1) {
         try Frame.observers.registerResizeObserver(frame, self);
     }
@@ -123,18 +133,6 @@ pub fn disconnect(self: *ResizeObserver, frame: *Frame) void {
     Frame.observers.unregisterResizeObserver(frame, self);
 }
 
-// True if any observed element's connectedness changed since the last
-// delivery. Runs on every DOM change (via Frame.observers), so it must stay
-// pointer walks only — no style lookups.
-pub fn connectivityChanged(self: *const ResizeObserver) bool {
-    for (self._observations.items) |obs| {
-        if (obs.target.asNode().isConnected() != obs.connected) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /// True if any observed element is `ancestor` or one of its descendants. Walks
 /// the same flat-tree chain StyleManager.isHidden resolves visibility through.
 pub fn observesWithin(self: *const ResizeObserver, ancestor: *Element, frame: *const Frame) bool {
@@ -155,17 +153,13 @@ pub fn deliverEntries(self: *ResizeObserver, frame: *Frame) !void {
     var entries: std.ArrayList(*ResizeObserverEntry) = .empty;
     for (self._observations.items) |*obs| {
         const target = obs.target;
-        const connected = target.asNode().isConnected();
-        obs.connected = connected;
-
-        const width, const height = blk: {
-            if (!connected or !target.isVisible(frame)) {
-                break :blk .{ 0, 0 };
-            }
-            break :blk .{
-                target.getElementAxis(frame, .width).value,
-                target.getElementAxis(frame, .height).value,
-            };
+        const owner = target.ownerFrame(frame) orelse frame;
+        const raw = screenshot.elementLayout(owner, target) orelse screenshot.SceneRect{};
+        const scale: f64 = owner.page.getViewport().scale;
+        const width, const height = switch (obs.box) {
+            .@"content-box" => .{ raw.content_width, raw.content_height },
+            .@"border-box" => .{ raw.width, raw.height },
+            .@"device-pixel-content-box" => .{ @round(raw.content_width * scale), @round(raw.content_height * scale) },
         };
 
         if (width == obs.last_width and height == obs.last_height) {
@@ -174,7 +168,12 @@ pub fn deliverEntries(self: *ResizeObserver, frame: *Frame) !void {
         obs.last_width = width;
         obs.last_height = height;
 
-        const entry = try ResizeObserverEntry.create(obs.target, width, height, frame._factory);
+        const entry = try ResizeObserverEntry.create(obs.target, .{
+            .x = raw.content_x,
+            .y = raw.content_y,
+            .width = raw.content_width,
+            .height = raw.content_height,
+        }, .{ raw.width, raw.height }, scale, frame._factory);
         try entries.append(frame.call_arena, entry);
     }
 
@@ -195,15 +194,21 @@ pub fn deliverEntries(self: *ResizeObserver, frame: *Frame) !void {
 pub const ResizeObserverEntry = struct {
     _target: *Element,
     _content_rect: *DOMRect,
-    _box_size: [1]*ResizeObserverSize,
+    _content_size: [1]*ResizeObserverSize,
+    _border_size: [1]*ResizeObserverSize,
+    _device_size: [1]*ResizeObserverSize,
 
-    pub fn create(target: *Element, width: f64, height: f64, factory: *Factory) !*ResizeObserverEntry {
-        const content_rect = try DOMRect.create(.{ .width = width, .height = height }, factory);
-        const size = try ResizeObserverSize.create(width, height, factory);
+    pub fn create(target: *Element, content: DOMRect.Data, border: [2]f64, scale: f64, factory: *Factory) !*ResizeObserverEntry {
+        const content_rect = try DOMRect.create(content, factory);
+        const content_size = try ResizeObserverSize.create(content.width, content.height, factory);
+        const border_size = try ResizeObserverSize.create(border[0], border[1], factory);
+        const device_size = try ResizeObserverSize.create(@round(content.width * scale), @round(content.height * scale), factory);
         return factory.create(ResizeObserverEntry{
             ._target = target,
             ._content_rect = content_rect,
-            ._box_size = .{size},
+            ._content_size = .{content_size},
+            ._border_size = .{border_size},
+            ._device_size = .{device_size},
         });
     }
 
@@ -216,15 +221,15 @@ pub const ResizeObserverEntry = struct {
     }
 
     fn getBorderBoxSize(self: *const ResizeObserverEntry) []const *ResizeObserverSize {
-        return &self._box_size;
+        return &self._border_size;
     }
 
     fn getContentBoxSize(self: *const ResizeObserverEntry) []const *ResizeObserverSize {
-        return &self._box_size;
+        return &self._content_size;
     }
 
     fn getDevicePixelContentBoxSize(self: *const ResizeObserverEntry) []const *ResizeObserverSize {
-        return &self._box_size;
+        return &self._device_size;
     }
 
     pub const JsApi = struct {

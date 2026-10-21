@@ -71,7 +71,7 @@ _document: *Document,
 _css: CSS = .init,
 _crypto: Crypto = .init,
 _console: Console = .init,
-_navigator: Navigator = .init,
+_navigator: *Navigator,
 _model_context: ModelContext = .init,
 _screen: *Screen,
 _visual_viewport: *VisualViewport,
@@ -213,6 +213,14 @@ fn setInnerHeight(self: *Window, value: js.Value) void {
     self.replaceGlobalProperty(value, "innerHeight");
 }
 
+fn setOuterWidth(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "outerWidth");
+}
+
+fn setOuterHeight(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "outerHeight");
+}
+
 fn setDevicePixelRatio(self: *Window, value: js.Value) void {
     self.replaceGlobalProperty(value, "devicePixelRatio");
 }
@@ -234,7 +242,7 @@ fn setPageYOffset(self: *Window, value: js.Value) void {
 }
 
 fn getNavigator(self: *Window) *Navigator {
-    return &self._navigator;
+    return self._navigator;
 }
 
 fn getScheduler(self: *Window) *Scheduler {
@@ -537,14 +545,11 @@ fn notifyExceptionThrown(err: js.Value, location: js.Value.ErrorLocation, frame:
     });
 }
 
-pub fn matchMedia(_: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
-    return MediaQueryList.init(query, frame);
+pub fn matchMedia(self: *const Window, query: []const u8, _: *Frame) !*MediaQueryList {
+    return MediaQueryList.init(query, self._frame);
 }
 
 pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleProperties {
-    // :before/:after get their own cache entry and no warning: our answer
-    // (the element's own computed style) is a reasonable default for the
-    // common probes
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
     const gop = try page.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
@@ -553,6 +558,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });
         }
         gop.value_ptr.* = try CSSStyleProperties.init(element, true, frame);
+        gop.value_ptr.*._proto._pseudo = pseudo;
     }
     return gop.value_ptr.*;
 }
@@ -764,13 +770,21 @@ pub fn getScrollY(self: *const Window) u32 {
     return self._scroll_pos.y;
 }
 
-fn getInnerWidth(_: *const Window, frame: *Frame) u32 {
-    return frame.page.getViewport().width;
+fn getInnerWidth(self: *const Window, _: *Frame) u32 {
+    return self._frame.getViewport().width;
 }
 
 // The browsing context viewport, in CSS pixels.
-pub fn getInnerHeight(_: *const Window, frame: *Frame) u32 {
-    return frame.page.getViewport().height;
+pub fn getInnerHeight(self: *const Window, _: *Frame) u32 {
+    return self._frame.getViewport().height;
+}
+
+fn getOuterWidth(self: *const Window) u32 {
+    return self._frame.page.getViewport().width;
+}
+
+fn getOuterHeight(self: *const Window) u32 {
+    return self._frame.page.getViewport().height;
 }
 
 fn getDevicePixelRatio(_: *const Window, frame: *Frame) f32 {
@@ -1150,6 +1164,9 @@ pub const JsApi = struct {
     // the attribute rather than throwing.
     pub const innerWidth = bridge.accessor(Window.getInnerWidth, Window.setInnerWidth, .{});
     pub const innerHeight = bridge.accessor(Window.getInnerHeight, Window.setInnerHeight, .{});
+    // Headless has no window chrome: outer dimensions are the current viewport.
+    pub const outerWidth = bridge.accessor(Window.getOuterWidth, Window.setOuterWidth, .{});
+    pub const outerHeight = bridge.accessor(Window.getOuterHeight, Window.setOuterHeight, .{});
     pub const devicePixelRatio = bridge.accessor(Window.getDevicePixelRatio, Window.setDevicePixelRatio, .{});
 
     pub const opener = bridge.accessor(Window.getOpener, Window.setOpener, .{});

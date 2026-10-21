@@ -5,6 +5,7 @@
 <div id="d2">Visible div</div>
 <input id="i1" tabindex="5">
 <div id="d3">No tabindex</div>
+<small id="small-parsed">Parsed hint</small>
 
 <script id="hidden">
   {
@@ -121,5 +122,23 @@
     testing.expectEqual('true', s.getAttribute('draggable'));
     s.draggable = false;
     testing.expectEqual('false', s.getAttribute('draggable'));
+  }
+</script>
+
+<script id="small">
+  {
+    const parsed = document.getElementById('small-parsed');
+    const created = document.createElement('small');
+    created.id = 'small-created';
+    document.body.appendChild(created);
+    for (const element of [parsed, created]) {
+      testing.expectEqual(true, element instanceof HTMLElement);
+      testing.expectEqual(false, element instanceof HTMLUnknownElement);
+      testing.expectEqual('[object HTMLElement]', Object.prototype.toString.call(element));
+      testing.expectEqual('SMALL', element.nodeName);
+      testing.expectEqual('SMALL', element.tagName);
+      testing.expectEqual('small', element.localName);
+      testing.expectEqual(element, document.querySelector('small#' + element.id));
+    }
   }
 </script>

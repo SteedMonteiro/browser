@@ -323,6 +323,7 @@ pub const Serializer = struct {
     }
 
     const Error = error{
+        ScriptExecutionDisabled,
         OutOfMemory,
         InvalidArgument,
         TypeError,

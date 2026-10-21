@@ -53,6 +53,38 @@ same_site_default: bool = false,
 // replaces, so a site re-setting a cookie on every response can't keep it
 // "recently created" forever.
 creation_time: u64 = 0,
+partitioned: bool = false,
+partition_key: ?PartitionKey = null,
+
+pub const PartitionKey = struct {
+    topLevelSite: []const u8,
+    hasCrossSiteAncestor: bool,
+
+    pub fn fromUrl(allocator: Allocator, url: []const u8, cross: bool) !PartitionKey {
+        const scheme = URL.getProtocol(url);
+        const host = URL.getHostname(url);
+        if (host.len == 0 or (!std.mem.eql(u8, scheme, "http:") and !std.mem.eql(u8, scheme, "https:"))) return error.InvalidCookie;
+        const ip = if (std.Io.net.IpAddress.parseIp4(host, 0)) |_| true else |_| std.mem.findScalar(u8, host, ':') != null;
+        const site_host = if (ip) host else findSecondLevelDomain(host);
+        return .{ .topLevelSite = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ scheme, site_host }), .hasCrossSiteAncestor = cross };
+    }
+
+    pub fn copy(self: PartitionKey, allocator: Allocator) !PartitionKey {
+        return .{ .topLevelSite = try allocator.dupe(u8, self.topLevelSite), .hasCrossSiteAncestor = self.hasCrossSiteAncestor };
+    }
+};
+
+pub fn partitionsEqual(a: ?PartitionKey, b: ?PartitionKey) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return left.hasCrossSiteAncestor == right.hasCrossSiteAncestor and std.mem.eql(u8, left.topLevelSite, right.topLevelSite);
+}
+
+pub fn bindPartition(self: *Cookie, key: ?PartitionKey) !void {
+    if (!self.partitioned) return;
+    if (!self.secure) return error.InvalidCookie;
+    self.partition_key = try (key orelse return error.InvalidCookie).copy(self.arena.allocator());
+}
 
 pub const SameSite = enum {
     strict,
@@ -123,7 +155,8 @@ pub fn parse(allocator: Allocator, url: [:0]const u8, str: []const u8) !Cookie {
         return error.InvalidNameValue;
     }
 
-    var scrap: [8]u8 = undefined;
+    var scrap: [16]u8 = undefined;
+    var partitioned = false;
 
     var path: ?[]const u8 = null;
     var domain: ?[]const u8 = null;
@@ -151,6 +184,7 @@ pub fn parse(allocator: Allocator, url: [:0]const u8, str: []const u8) !Cookie {
             expires,
             httponly,
             samesite,
+            partitioned,
         }, std.ascii.lowerString(&scrap, key_string)) orelse continue;
 
         const value = if (sep == attribute.len) "" else trim(attribute[sep + 1 ..]);
@@ -158,6 +192,7 @@ pub fn parse(allocator: Allocator, url: [:0]const u8, str: []const u8) !Cookie {
             .path => path = value,
             .domain => domain = value,
             .secure => secure = true,
+            .partitioned => partitioned = true,
             .@"max-age" => max_age = std.fmt.parseInt(i64, value, 10) catch continue,
             .expires => expires = value,
             .httponly => http_only = true,
@@ -165,7 +200,7 @@ pub fn parse(allocator: Allocator, url: [:0]const u8, str: []const u8) !Cookie {
         }
     }
 
-    if (same_site == .none and secure == null) {
+    if ((same_site == .none or partitioned) and secure == null) {
         return error.InsecureSameSite;
     }
 
@@ -233,6 +268,7 @@ pub fn parse(allocator: Allocator, url: [:0]const u8, str: []const u8) !Cookie {
         .http_only = http_only orelse false,
         .domain = owned_domain,
         .expires = normalized_expires,
+        .partitioned = partitioned,
     };
 }
 
@@ -245,6 +281,7 @@ pub const Fields = struct {
     secure: bool = false,
     http_only: bool = false,
     same_site: ?SameSite = null,
+    partition_key: ?PartitionKey = null,
 };
 
 /// A cookie a protocol (CDP, BiDi, WebDriver) sets field by field rather than
@@ -286,8 +323,12 @@ pub fn fromFields(allocator: Allocator, url: ?[:0]const u8, fields: Fields) erro
         }
     }
 
+    const partition = if (fields.partition_key) |key| try PartitionKey.fromUrl(a, key.topLevelSite, key.hasCrossSiteAncestor) else null;
+    if (partition != null and !fields.secure) return error.InvalidCookie;
     return .{
         .arena = arena,
+        .partition_key = partition,
+        .partitioned = partition != null,
         .name = name,
         .value = value,
         .domain = domain,
@@ -569,6 +610,7 @@ inline fn isLaxAllowingUnsafe(self: *const Cookie, now: u64) bool {
 pub const MatchOpts = struct {
     // Whether the request's "site for cookies" is same-site with the target.
     same_site: bool,
+    partition_key: ?PartitionKey = null,
     // An HTTP retrieval (Cookie header), as opposed to document.cookie.
     is_http: bool,
     kind: RequestKind = .subresource,
@@ -577,6 +619,7 @@ pub const MatchOpts = struct {
 };
 
 pub fn appliesTo(self: *const Cookie, url: *const PreparedUri, opts: MatchOpts) bool {
+    if (self.partition_key != null and !partitionsEqual(self.partition_key, opts.partition_key)) return false;
     if (self.http_only and opts.is_http == false) {
         // http only cookies cannot be accessed from Javascript
         return false;
@@ -688,6 +731,7 @@ pub const Jar = struct {
             return error.CookieSizeExceeded;
         }
 
+        if (cookie.partitioned and cookie.partition_key == null) return error.InvalidCookie;
         const is_expired = isCookieExpired(&cookie, request_time);
 
         for (self.cookies.items, 0..) |*c, i| {
@@ -746,6 +790,7 @@ pub const Jar = struct {
             .secure = cookie.secure,
             .http_only = cookie.http_only,
             .same_site = cookie.same_site,
+            .partition_key = cookie.partition_key,
         });
     }
 
@@ -770,6 +815,7 @@ pub const Jar = struct {
         kind: RequestKind = .subresource,
         prefix: ?[]const u8 = null,
         origin_url: SiteForCookies,
+        partition_key: ?PartitionKey = null,
     };
     pub fn forRequest(self: *Jar, target_url: [:0]const u8, writer: anytype, opts: LookupOpts) !void {
         const target = PreparedUri.init(target_url);
@@ -785,6 +831,7 @@ pub const Jar = struct {
                 .is_http = opts.is_http,
                 .kind = opts.kind,
                 .now = now,
+                .partition_key = opts.partition_key,
             });
             if (!applies) {
                 continue;
@@ -804,11 +851,20 @@ pub const Jar = struct {
     }
 
     pub fn populateFromResponse(self: *Jar, url: [:0]const u8, set_cookie: []const u8) !void {
-        const c = Cookie.parse(self.allocator, url, set_cookie) catch |err| {
+        return self.populateFromResponsePartitioned(url, set_cookie, null);
+    }
+
+    pub fn populateFromResponsePartitioned(self: *Jar, url: [:0]const u8, set_cookie: []const u8, partition: ?PartitionKey) !void {
+        var c = Cookie.parse(self.allocator, url, set_cookie) catch |err| {
             log.debug(.frame, "cookie parse failed", .{ .raw = set_cookie, .err = err });
             return;
         };
 
+        c.bindPartition(partition) catch |err| {
+            c.deinit();
+            if (err == error.OutOfMemory) return err;
+            return;
+        };
         const now = lp.datetime.timestamp(.real);
         try self.add(c, now, true);
     }
@@ -830,6 +886,7 @@ fn isCookieExpired(cookie: *const Cookie, now: u64) bool {
 }
 
 fn areCookiesEqual(a: *const Cookie, b: *const Cookie) bool {
+    if (!partitionsEqual(a.partition_key, b.partition_key)) return false;
     if (std.mem.eql(u8, a.name, b.name) == false) {
         return false;
     }
