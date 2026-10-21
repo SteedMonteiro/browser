@@ -352,7 +352,6 @@ pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, pro
     const event_name = if (no_handler) "unhandledrejection" else "rejectionhandled";
 
     if (no_handler) {
-        self.page.recordJsError(error.JsException);
         if (reason) |value| self._session.reportJsError(value, .rejection, self.page.frame._frame_id, self.url);
     }
     const target = self.asEventTarget();

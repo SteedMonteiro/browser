@@ -681,6 +681,8 @@ fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
         return name;
     }
 
+    if (std.ascii.eqlIgnoreCase(name, "-webkit-background-clip")) return "background-clip";
+
     // Internal lookups (layout, CDP) pass lowercase names, often outside of a
     // JS call where nothing resets local_arena.
     if (!Element.Attribute.needsLowerCasing(name)) {
@@ -1438,7 +1440,7 @@ test "CSS background parsing keeps priorities and image-only substitutions" {
     defer testing.test_session.closeAllPages();
     var style = CSSStyleDeclaration{};
     defer style.clearProperties(frame);
-    try style.applyDeclarations("background-clip:text!important; -webkit-background-clip:border-box; background:blue", frame);
+    try style.applyDeclarations(CssParser.parseDeclarationsList("background-clip:text!important; -webkit-background-clip:border-box; background:blue"), frame);
     try testing.expectEqual("text", style.getPropertyValue("background-clip", frame));
     try testing.expectEqual("important", style.getPropertyPriority("-webkit-background-clip", frame));
     try testing.expectEqual("", style.getPropertyValue("background", frame));
@@ -1448,7 +1450,7 @@ test "CSS background parsing keeps priorities and image-only substitutions" {
     try testing.expect(std.mem.find(u8, serialized, "background-image: var(--g)") != null);
     var restored = CSSStyleDeclaration{};
     defer restored.clearProperties(frame);
-    try restored.replaceCssText(serialized, frame);
+    try restored.setCssText(serialized, frame);
     try testing.expectEqual("var(--g)", restored.getPropertyValue("background-image", frame));
     try testing.expectEqual("blue", restored.getPropertyValue("background-color", frame));
     try style.setProperty("background", "var(--whole)", "important", frame);

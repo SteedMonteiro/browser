@@ -238,7 +238,7 @@ pub const AudioContext = struct {
     }
     fn makeNode(self: *AudioContext, comptime T: type, value: T, comptime tag: std.meta.Tag(AudioNode.Type)) !*T {
         try self.requireOpen();
-        const result = try Factory.chainedWithAllocator(self.owner.page.arena, .{ EventTarget{ ._type = .audio_node }, AudioNode{ ._proto = undefined, ._type = undefined, .context = self }, value });
+        const result = try Factory.chainedWithAllocator(self.owner.page.arena, .{ EventTarget{ ._type = .audio_graph_node }, AudioNode{ ._proto = undefined, ._type = undefined, .context = self }, value });
         result._proto._type = @unionInit(AudioNode.Type, @tagName(tag), result);
         try self.owner.hold(.{ .node = result._proto });
         try self.owner.nodes.append(self.owner.page.arena, result._proto);

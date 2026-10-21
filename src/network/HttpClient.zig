@@ -5089,6 +5089,7 @@ fn initTestClient(client: *Client, pool: *ArenaPool) void {
     // isUrlBlocked reaches through here for the adblocker; tests that want
     // one assign it to `client.network` after this returns.
     test_network.adblocker = null;
+    test_network.config = &testing.test_config;
     client.network = &test_network;
 }
 

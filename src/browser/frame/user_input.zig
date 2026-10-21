@@ -676,8 +676,8 @@ fn mouseHitTest(frame: *Frame, x: f64, y: f64) !MouseHit {
         if (window._closed) break;
         const child = window._frame;
         const rect = target.boundingClientRectValues(hit.frame);
-        const child_x = hit.x - rect.x - target.getClientLeft();
-        const child_y = hit.y - rect.y - target.getClientTop();
+        const child_x = hit.x - rect.x - target.getClientLeft(hit.frame);
+        const child_y = hit.y - rect.y - target.getClientTop(hit.frame);
         const width = target.getClientWidth(hit.frame);
         const height = target.getClientHeight(hit.frame);
         // The iframe's client box is the child viewport. A point in its border
@@ -723,8 +723,8 @@ fn viewportOrigin(frame: *Frame) Point {
     while (current.parent) |parent| {
         const element = (current.iframe orelse break).asElement();
         const rect = element.boundingClientRectValues(parent);
-        point.x += rect.x + element.getClientLeft();
-        point.y += rect.y + element.getClientTop();
+        point.x += rect.x + element.getClientLeft(parent);
+        point.y += rect.y + element.getClientTop(parent);
         current = parent;
     }
     return point;

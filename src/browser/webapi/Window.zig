@@ -913,7 +913,6 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
     const event_name = if (no_handler) "unhandledrejection" else "rejectionhandled";
 
     if (no_handler) {
-        frame.page.recordJsError(error.JsException);
         if (reason) |value| frame._session.reportJsError(value, .rejection, frame._frame_id, frame.url);
     }
     const target = self.asEventTarget();

@@ -561,6 +561,10 @@
     \\  --http-timeout <INT>
     \\          Maximum time in ms the transfer is allowed to complete. 0 means never.
     \\          Defaults to 15000.
+    \\  --require-network-interception
+    \\          Requires CDP to approve each public-network request before it is sent.
+    \\  --block-private-networks
+    \\          Blocks requests to private and local IP address ranges.
     \\  --http-version <VERSION>
     \\          HTTP version to negotiate. "1.1" never offers HTTP/2. "auto"
     \\          picks the best available option.
@@ -569,6 +573,9 @@
     \\  --insecure-disable-tls-host-verification
     \\          Disables host verification on all HTTP requests.
     \\          Only set this if you understand and accept the risk.
+    \\  --tls-spki-pins <PINS>
+    \\          Requires HTTPS certificates to match one or more SHA-256 SPKI pins.
+    \\          Provide base64 pins separated by semicolons.
     \\  --locale <TAG>
     \\          BCP 47 language tag driving navigator.language, the
     \\          Accept-Language header and the default locale of Intl and
