@@ -77,7 +77,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
                             break :blk .{ .local = &ls.local, .handle = @ptrCast(f.local(&ls.local).handle) };
                         },
                     };
-                    const remote = try inspector.getRemoteObject(&ls.local, resolved.group, callback);
+                    const remote = try inspector.getRemoteObject(&ls.local, resolved.group, callback) orelse return error.ContextNotFound;
                     defer remote.deinit();
                     const handler: RemoteObject = .{
                         .type = try remote.getType(cmd.arena),
@@ -132,7 +132,7 @@ const Metadata = struct {
 
     fn location(self: *Metadata, session: *js.Inspector.Session, local: *const js.Local, callback: js.Value) !?Location {
         if (!js.v8.v8__Value__IsFunction(callback.handle)) return null;
-        const remote = try session.getRemoteObject(local, "", callback);
+        const remote = try session.getRemoteObject(local, "", callback) orelse return null;
         defer remote.deinit();
         const id = try remote.getObjectId(self.arena) orelse return null;
         self.response = null;

@@ -34,8 +34,9 @@ pub const init: Console = .{};
 fn dispatchConsoleMessage(values: []js.Value, console_type: Notification.ConsoleMessageType, exec: *js.Execution) void {
     const notification = exec.session.notification;
     const ts = lp.datetime.timestamp(.boot);
+    const local = exec.js.local.?;
     const stack = if (notification.hasListeners(.runtime_console_message) and (console_type == .@"error" or console_type == .trace))
-        exec.js.local.?.stackTrace() catch null
+        local.stackTrace() catch null
     else
         null;
 
@@ -43,6 +44,7 @@ fn dispatchConsoleMessage(values: []js.Value, console_type: Notification.Console
         .source = .javascript,
         .type = console_type,
         .values = values,
+        .local = local,
         .timestamp = ts,
     });
 
@@ -50,6 +52,7 @@ fn dispatchConsoleMessage(values: []js.Value, console_type: Notification.Console
         .source = .javascript,
         .type = console_type,
         .values = values,
+        .local = local,
         .timestamp = ts,
         .url = exec.url.*,
         .frame_id = switch (exec.js.global) {
