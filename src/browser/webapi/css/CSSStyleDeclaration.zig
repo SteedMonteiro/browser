@@ -682,6 +682,7 @@ fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
     }
 
     if (std.ascii.eqlIgnoreCase(name, "-webkit-background-clip")) return "background-clip";
+    if (std.ascii.eqlIgnoreCase(name, "word-wrap")) return "overflow-wrap";
 
     // Internal lookups (layout, CDP) pass lowercase names, often outside of a
     // JS call where nothing resets local_arena.
