@@ -10,7 +10,7 @@ use fontique::{Attributes, QueryFamily, QueryStatus};
 use parley::style::FontFamilyName;
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, LineHeight, OverflowWrap,
-    PositionedLayoutItem, StyleProperty, TextStyle, WhiteSpaceCollapse,
+    PositionedLayoutItem, StyleProperty, TextStyle, WhiteSpaceCollapse, WordBreak,
 };
 use skrifa::instance::Size as FontSize;
 use skrifa::{FontRef, MetadataProvider};
@@ -75,6 +75,8 @@ struct Typography {
     align: Alignment,
     whitespace: String,
     transform: String,
+    overflow_wrap: OverflowWrap,
+    word_break: WordBreak,
 }
 impl Default for Typography {
     fn default() -> Self {
@@ -91,6 +93,8 @@ impl Default for Typography {
             align: Alignment::Start,
             whitespace: "normal".into(),
             transform: String::new(),
+            overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
         }
     }
 }
@@ -947,6 +951,8 @@ unsafe fn nodes_from_ffi<'a>(
                         | "line-height"
                         | "text-align"
                         | "white-space"
+                        | "overflow-wrap"
+                        | "word-break"
                 )
             {
                 continue;
@@ -1220,6 +1226,26 @@ unsafe fn nodes_from_ffi<'a>(
                     node.visual.text.strike = v.contains("line-through");
                 }
                 "white-space" => node.visual.text.whitespace = v.into(),
+                "overflow-wrap" => {
+                    node.visual.text.overflow_wrap = match v {
+                        "anywhere" => OverflowWrap::Anywhere,
+                        "break-word" => OverflowWrap::BreakWord,
+                        _ => OverflowWrap::Normal,
+                    }
+                }
+                "word-break" => {
+                    node.visual.text.word_break = match v {
+                        "break-all" => WordBreak::BreakAll,
+                        "keep-all" => WordBreak::KeepAll,
+                        _ => WordBreak::Normal,
+                    };
+                    // Legacy value: breaks like overflow-wrap: anywhere. Stored in
+                    // the inherited overflow_wrap, so a descendant resetting
+                    // word-break/overflow-wrap to normal keeps it (deprecated, rare).
+                    if v == "break-word" {
+                        node.visual.text.overflow_wrap = OverflowWrap::Anywhere;
+                    }
+                }
                 "text-transform" => node.visual.text.transform = v.into(),
                 "opacity" => {
                     if let Some(n) = number(v) {
@@ -1475,7 +1501,9 @@ impl<'a> Scene<'a> {
                 },
             ),
             line_height: self.line_heights[source],
-            overflow_wrap: OverflowWrap::Normal,
+            overflow_wrap: base.overflow_wrap,
+            word_break: base.word_break,
+
             ..Default::default()
         };
         let mut builder = renderer
@@ -1530,6 +1558,8 @@ impl<'a> Scene<'a> {
                     StyleProperty::LetterSpacing(t.spacing),
                     StyleProperty::Underline(t.underline),
                     StyleProperty::Strikethrough(t.strike),
+                    StyleProperty::OverflowWrap(t.overflow_wrap),
+                    StyleProperty::WordBreak(t.word_break),
                 ];
                 builder.push_style_modification_span(&props);
                 let mut content = String::new();

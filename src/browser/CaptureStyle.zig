@@ -108,6 +108,8 @@ pub const Declared = struct {
     @"text-transform": ??[]const u8 = null,
     transform: ??[]const u8 = null,
     @"white-space": ??[]const u8 = null,
+    @"overflow-wrap": ??[]const u8 = null,
+    @"word-break": ??[]const u8 = null,
     opacity: ??[]const u8 = null,
     visibility: ??[]const u8 = null,
     @"z-index": ??[]const u8 = null,
@@ -210,6 +212,8 @@ pub const Computed = struct {
     @"text-transform": ?[]const u8 = null,
     transform: ?[]const u8 = null,
     @"white-space": ?[]const u8 = null,
+    @"overflow-wrap": ?[]const u8 = null,
+    @"word-break": ?[]const u8 = null,
     opacity: ?[]const u8 = null,
     visibility: ?[]const u8 = null,
     @"z-index": ?[]const u8 = null,
@@ -228,6 +232,11 @@ pub const Declaration = extern struct {
 pub fn expand(slots: anytype, name: []const u8, value: []const u8, important: bool) bool {
     if (std.ascii.eqlIgnoreCase(name, "-webkit-background-clip")) {
         slots.apply("background-clip", value, important);
+        return true;
+    }
+    // Legacy name alias (CSS Text 3).
+    if (std.ascii.eqlIgnoreCase(name, "word-wrap")) {
+        slots.apply("overflow-wrap", value, important);
         return true;
     }
     if (std.ascii.eqlIgnoreCase(name, "background-image")) return !deferred(value) and !imageValue(value);
