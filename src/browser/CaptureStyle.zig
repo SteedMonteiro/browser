@@ -36,6 +36,7 @@ pub const Declared = struct {
     @"max-width": ??[]const u8 = null,
     @"max-height": ??[]const u8 = null,
     @"box-sizing": ??[]const u8 = null,
+    appearance: ??[]const u8 = null,
     @"margin-top": ??[]const u8 = null,
     @"margin-right": ??[]const u8 = null,
     @"margin-bottom": ??[]const u8 = null,
@@ -68,6 +69,11 @@ pub const Declared = struct {
     @"overflow-x": ??[]const u8 = null,
     @"overflow-y": ??[]const u8 = null,
     color: ??[]const u8 = null,
+    fill: ??[]const u8 = null,
+    stroke: ??[]const u8 = null,
+    @"stop-color": ??[]const u8 = null,
+    @"flood-color": ??[]const u8 = null,
+    @"lighting-color": ??[]const u8 = null,
     @"background-color": ??[]const u8 = null,
     @"background-image": ??[]const u8 = null,
     @"background-clip": ??[]const u8 = null,
@@ -132,6 +138,7 @@ pub const Computed = struct {
     @"max-width": ?[]const u8 = null,
     @"max-height": ?[]const u8 = null,
     @"box-sizing": ?[]const u8 = null,
+    appearance: ?[]const u8 = null,
     @"margin-top": ?[]const u8 = null,
     @"margin-right": ?[]const u8 = null,
     @"margin-bottom": ?[]const u8 = null,
@@ -164,6 +171,11 @@ pub const Computed = struct {
     @"overflow-x": ?[]const u8 = null,
     @"overflow-y": ?[]const u8 = null,
     color: ?[]const u8 = null,
+    fill: ?[]const u8 = null,
+    stroke: ?[]const u8 = null,
+    @"stop-color": ?[]const u8 = null,
+    @"flood-color": ?[]const u8 = null,
+    @"lighting-color": ?[]const u8 = null,
     @"background-color": ?[]const u8 = null,
     @"background-image": ?[]const u8 = null,
     @"background-clip": ?[]const u8 = null,
@@ -247,14 +259,20 @@ pub fn expand(slots: anytype, name: []const u8, value: []const u8, important: bo
         return true;
     }
     if (std.ascii.eqlIgnoreCase(name, "outline")) {
+        inline for (.{ "inherit", "initial", "unset" }) |keyword| {
+            if (std.ascii.eqlIgnoreCase(value, keyword)) {
+                inline for (.{ "outline-width", "outline-style", "outline-color" }) |field| slots.apply(field, value, important);
+                return true;
+            }
+        }
         slots.apply("outline-width", "medium", important);
         slots.apply("outline-style", "none", important);
-        slots.apply("outline-color", "currentcolor", important);
+        slots.apply("outline-color", "auto", important);
         const v = words(value) orelse return true;
         for (v.values[0..v.len]) |word| {
-            if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "solid") or std.mem.eql(u8, word, "dashed") or std.mem.eql(u8, word, "dotted") or std.mem.eql(u8, word, "auto")) {
+            if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "solid") or std.mem.eql(u8, word, "dashed") or std.mem.eql(u8, word, "dotted") or std.mem.eql(u8, word, "auto") or std.mem.eql(u8, word, "double") or std.mem.eql(u8, word, "groove") or std.mem.eql(u8, word, "ridge") or std.mem.eql(u8, word, "inset") or std.mem.eql(u8, word, "outset")) {
                 slots.apply("outline-style", word, important);
-            } else if (std.mem.eql(u8, word, "thin") or std.mem.eql(u8, word, "medium") or std.mem.eql(u8, word, "thick") or (word.len > 0 and std.ascii.isDigit(word[0]))) {
+            } else if (std.mem.eql(u8, word, "thin") or std.mem.eql(u8, word, "medium") or std.mem.eql(u8, word, "thick") or (word.len > 0 and (std.ascii.isDigit(word[0]) or word[0] == '.'))) {
                 slots.apply("outline-width", word, important);
             } else slots.apply("outline-color", word, important);
         }

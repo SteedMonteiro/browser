@@ -491,12 +491,12 @@ pub const Listener = struct {
                 var try_catch: js.TryCatch = undefined;
                 try_catch.init(local);
                 defer try_catch.deinit();
-                local.toLocal(value).callWithThisRethrow(void, event._current_target.?, .{event}) catch |err| switch (err) {
+                local.toLocal(value).callWithThisReportRethrow(void, event._current_target.?, .{event}) catch |err| switch (err) {
                     // The rethrow variant surfaces a thrown JS exception as
                     // TryCatchRethrow so our enclosing TryCatch holds it.
                     error.JsException, error.TryCatchRethrow => {
                         event._listeners_did_throw = true;
-                        reportException(&try_catch, local);
+                        if (err == error.JsException) reportException(&try_catch, local);
                     },
                     error.ExecutionTerminated => return error.ExecutionTerminated,
                     else => log.debug(.event, context, .{ .err = err }),
@@ -540,10 +540,10 @@ pub const Listener = struct {
                     .local = local,
                     .handle = @ptrCast(handle_event_value.handle),
                 };
-                handle_event.callWithThisRethrow(void, obj, .{event}) catch |err| switch (err) {
+                handle_event.callWithThisReportRethrow(void, obj, .{event}) catch |err| switch (err) {
                     error.JsException, error.TryCatchRethrow => {
                         event._listeners_did_throw = true;
-                        reportException(&try_catch, local);
+                        if (err == error.JsException) reportException(&try_catch, local);
                     },
                     error.ExecutionTerminated => return error.ExecutionTerminated,
                     else => log.debug(.event, context, .{ .err = err }),
@@ -605,7 +605,7 @@ pub const Listener = struct {
 
         const result = blk: {
             if (error_event) |e| {
-                break :blk handler.callWithThisRethrow(js.Value, this, .{
+                break :blk handler.callWithThisReportRethrow(js.Value, this, .{
                     e._message,
                     e._filename,
                     e._line_number,
@@ -613,11 +613,11 @@ pub const Listener = struct {
                     e._error,
                 });
             }
-            break :blk handler.callWithThisRethrow(js.Value, this, .{event});
+            break :blk handler.callWithThisReportRethrow(js.Value, this, .{event});
         } catch |err| switch (err) {
             error.JsException, error.TryCatchRethrow => {
                 event._listeners_did_throw = true;
-                reportException(&try_catch, local);
+                if (err == error.JsException) reportException(&try_catch, local);
                 return;
             },
             error.ExecutionTerminated => return error.ExecutionTerminated,

@@ -231,6 +231,7 @@ pub const SceneRect = extern struct {
     content_y: f32 = 0,
     content_width: f32 = 0,
     content_height: f32 = 0,
+    css_line_height: f32 = -1,
 };
 extern "c" fn lp_scene_layout(renderer: *Renderer, boxes: [*]const capture.Box, len: usize, width: u32, height: u32, out: [*]SceneRect) i32;
 const GridSink = *const fn (*GeometryCache, usize, bool, [*]const u8, usize) callconv(.c) bool;

@@ -2541,14 +2541,19 @@ pub fn computedCaptureValue(self: *StyleManager, el: *Element, pseudo: Element.P
         inline for (CaptureStyle.Declared.names) |field| {
             if (std.mem.eql(u8, name, field)) {
                 if (@field(own, field)) |raw| {
-                    const value = (try self.resolveCaptureValue(arena, current, raw, 0)) orelse return null;
+                    const value = (try self.resolveCaptureValue(arena, current, raw, 0)) orelse if (std.mem.startsWith(u8, name, "outline-")) "unset" else return null;
                     if (std.ascii.eqlIgnoreCase(value, "currentcolor")) {
+                        if (std.mem.eql(u8, name, "outline-color")) return "currentcolor";
                         if (!std.mem.eql(u8, name, "color")) return (try self.computedCaptureValue(current, current_pseudo, "color", arena)) orelse "currentcolor";
                     } else if (std.ascii.eqlIgnoreCase(value, "inherit")) {
                         inherit = true;
                     } else if (std.ascii.eqlIgnoreCase(value, "initial")) {
                         inherit = false;
-                    } else if (!std.ascii.eqlIgnoreCase(value, "unset")) return CaptureStyle.resolvedBackground(name, value);
+                    } else if (!std.ascii.eqlIgnoreCase(value, "unset")) {
+                        if (std.mem.eql(u8, name, "outline-color") and std.ascii.eqlIgnoreCase(value, "auto")) return try self.computedOutlineColor(current, current_pseudo, arena);
+                        if (std.mem.eql(u8, name, "outline-width") or std.mem.eql(u8, name, "outline-offset")) return try self.computedOutlineLength(current, name, value, arena);
+                        return CaptureStyle.resolvedBackground(name, value);
+                    }
                 }
                 break;
             }
@@ -2558,8 +2563,71 @@ pub fn computedCaptureValue(self: *StyleManager, el: *Element, pseudo: Element.P
             current_pseudo = .none;
         } else current = current.asNode().flatTreeParentElement(self.frame) orelse break;
     }
+    if (std.mem.eql(u8, name, "outline-color")) return try self.computedOutlineColor(current, current_pseudo, arena);
+    if (std.mem.eql(u8, name, "outline-style")) return "none";
+    if (std.mem.eql(u8, name, "outline-width")) return "3px";
+    if (std.mem.eql(u8, name, "outline-offset")) return "0px";
     if (border_color) return (try self.computedCaptureValue(el, pseudo, "color", arena)) orelse "currentcolor";
     return null;
+}
+
+// CSS UI: auto is an accent color only for an auto outline; otherwise it
+// computes to currentColor, which remains a keyword through inheritance and
+// resolves against the requesting element in CSSOM.
+fn computedOutlineColor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, arena: Allocator) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+    const style = (try self.computedCaptureValue(el, pseudo, "outline-style", arena)) orelse "none";
+    if (std.ascii.eqlIgnoreCase(style, "auto")) return "auto";
+    return "currentcolor";
+}
+
+fn computedOutlineLength(self: *StyleManager, el: *Element, name: []const u8, value: []const u8, arena: Allocator) Allocator.Error![]const u8 {
+    const width = std.mem.eql(u8, name, "outline-width");
+    if (width) {
+        if (std.ascii.eqlIgnoreCase(value, "thin")) return "1px";
+        if (std.ascii.eqlIgnoreCase(value, "medium")) return "3px";
+        if (std.ascii.eqlIgnoreCase(value, "thick")) return "5px";
+    }
+    const parsed = units.parse(value) catch return value;
+    const factor = units.absoluteLengthFactor(parsed.unit) orelse switch (parsed.unit) {
+        .em => self.computedFontSize(el),
+        .rem => self.computedFontSize(self.frame.document.getDocumentElement()),
+        .vw => @as(f64, @floatFromInt(self.frame.getViewport().width)) / 100,
+        .vh => @as(f64, @floatFromInt(self.frame.getViewport().height)) / 100,
+        else => return value,
+    };
+    var length = parsed.value * factor;
+    if (width) {
+        // Snap positive widths below one CSS pixel up; larger widths down.
+        length = if (length > 0 and length < 1) 1 else @floor(length);
+    }
+    return arena.print("{d}px", .{length});
+}
+
+/// SVG presentation attributes are author declarations below stylesheet rules.
+/// Resolve on the declaring element (including its custom properties), keeping
+/// currentColor as a keyword until the paint is used by the requesting element.
+pub fn svgPaintValue(self: *StyleManager, el: *Element, comptime name: []const u8, arena: Allocator) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+    _ = try self.renderStyle(el);
+    const inherits = comptime std.mem.eql(u8, name, "color") or std.mem.eql(u8, name, "fill") or std.mem.eql(u8, name, "stroke");
+    const initial = comptime if (std.mem.eql(u8, name, "stroke")) "none" else if (std.mem.eql(u8, name, "lighting-color")) "white" else "black";
+    var current: ?*Element = el;
+    var depth: usize = 0;
+    while (current) |elem| : (current = elem.asNode().flatTreeParentElement(self.frame)) {
+        depth += 1;
+        if (depth > 256) return initial;
+        const own = self.capture.ownProps(self.arena.allocator(), elem, self.frame);
+        const raw = @field(own, name) orelse if (elem._type == .svg) elem.getAttributeSafe(.wrap(name)) else null;
+        if (raw) |declared| {
+            const value = (try self.resolveCaptureValue(arena, elem, declared, 0)) orelse "unset";
+            if (std.ascii.eqlIgnoreCase(value, "inherit") or
+                (std.ascii.eqlIgnoreCase(value, "unset") and inherits) or
+                (std.mem.eql(u8, name, "color") and std.ascii.eqlIgnoreCase(value, "currentcolor"))) continue;
+            if (std.ascii.eqlIgnoreCase(value, "initial") or std.ascii.eqlIgnoreCase(value, "unset")) return initial;
+            return value;
+        }
+        if (!inherits) break;
+    }
+    return initial;
 }
 
 pub fn captureDeclarations(self: *StyleManager, arena: Allocator, el: *Element) ![]const CaptureStyle.Declaration {

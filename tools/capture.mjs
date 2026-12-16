@@ -16,11 +16,19 @@ const sleep = (ms, signal) => new Promise(resolve => {
   signal?.addEventListener('abort', done, { once: true });
 });
 
-async function bounded(task, milliseconds, operation, signal) {
+async function bounded(task, milliseconds, operation, signal, extendDeadline) {
   let timer, abort;
   try {
     return await Promise.race([task, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${operation} timed out after ${milliseconds}ms`)), milliseconds);
+      let extended = false;
+      const expire = () => {
+        const remaining = extendDeadline?.() - performance.now();
+        if (remaining > 0) {
+          extended = true;
+          timer = setTimeout(expire, Math.min(milliseconds, remaining));
+        } else reject(new Error(extended ? `${operation} timed out at its navigation deadline` : `${operation} timed out after ${milliseconds}ms`));
+      };
+      timer = setTimeout(expire, milliseconds);
       abort = () => reject(signal.reason ?? new Error(`${operation} aborted`));
       if (signal?.aborted) abort();
       else signal?.addEventListener('abort', abort, { once: true });
@@ -28,11 +36,11 @@ async function bounded(task, milliseconds, operation, signal) {
   } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
 }
 
-async function capture(cdp, fullPage = false, timeout = 3000, signal) {
+async function capture(cdp, fullPage = false, timeout = 3000, signal, extendDeadline) {
   signal?.throwIfAborted();
   const { data } = await bounded(cdp.send('Page.captureScreenshot', {
     format: 'png', captureBeyondViewport: fullPage,
-  }), timeout, 'Native frame capture', signal);
+  }), timeout, 'Native frame capture', signal, extendDeadline);
   const png = Buffer.from(data, 'base64');
   if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     throw new Error('The browser returned an invalid PNG');
@@ -109,9 +117,10 @@ export async function encodeFrames({ directory, count, path, fps = 5, ffmpeg = '
  * adds at most one frame period to the clip. A stalled owned encoder is
  * terminated; the caller's browser page remains open.
  */
-export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg = 'ffmpeg', signal } = {}) {
+export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg = 'ffmpeg', frameTimeout = 30000, signal } = {}) {
   if (!Number.isFinite(fps) || fps < 1 || fps > 60) throw new Error('fps must be between 1 and 60');
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('duration must be positive (seconds)');
+  if (!Number.isFinite(frameTimeout) || frameTimeout < 1 || frameTimeout > 120000) throw new Error('frameTimeout must be between 1 and 120000 milliseconds');
   const extension = extname(path ?? '').toLowerCase();
   if (!['.mp4', '.webm', '.gif'].includes(extension)) throw new Error('Recording path must end in .mp4, .webm or .gif');
   signal?.throwIfAborted();
@@ -121,21 +130,39 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
     throw new Error('Recording needs CDP notifications from the same page session');
   }
   let frameId, loaderId, frameUrl, revision = 0, ready = false, observing = false, initial = true;
+  let pendingLoader, navigationDeadline;
+  const seenLoaders = new Set();
   const initialStop = new AbortController();
   const abortInitial = () => initialStop.abort(signal.reason);
   const detached = () => initialStop.abort(new Error('Recording CDP session detached'));
-  const navigated = ({ frame }) => {
-    if (!frame || frame.parentId) return;
-    frameId = frame.id; loaderId = frame.loaderId; frameUrl = frame.url;
+  const armNavigation = () => {
+    if (!initial) navigationDeadline ??= performance.now() + 30_000;
+  };
+  const starting = event => {
+    if (!observing || !frameId || event.frameId !== frameId || !event.loaderId
+      || seenLoaders.has(event.loaderId)) return;
+    seenLoaders.add(event.loaderId);
+    pendingLoader = event.loaderId;
     revision++; ready = false;
+    armNavigation();
+  };
+  const navigated = ({ frame }) => {
+    if (!frame || frame.parentId || !frame.id || !frame.loaderId || (frameId && frame.id !== frameId)) return;
+    if (seenLoaders.has(frame.loaderId) && pendingLoader !== frame.loaderId) return;
+    seenLoaders.add(frame.loaderId);
+    frameId = frame.id; loaderId = frame.loaderId; frameUrl = frame.url;
+    pendingLoader = undefined;
+    revision++; ready = false;
+    armNavigation();
   };
   const hasDocument = () => frameUrl && !/^about:blank(?:[?#]|$)/.test(frameUrl);
   const lifecycle = event => {
     // Enabling lifecycle notifications can replay old milestones, even for a
     // waiting about:blank frame. Only matching, observed main-document events count.
-    if (observing && hasDocument() && event.name === 'DOMContentLoaded'
+    if (observing && !pendingLoader && hasDocument() && event.name === 'DOMContentLoaded'
       && event.frameId === frameId && event.loaderId === loaderId) ready = true;
   };
+  cdp.on('Page.frameStartedNavigating', starting);
   cdp.on('Page.frameNavigated', navigated);
   cdp.on('Page.lifecycleEvent', lifecycle);
   cdp.on('Inspector.detached', detached);
@@ -160,11 +187,12 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
     if (revision === before && frameTree?.frame) {
       const frame = frameTree.frame;
       frameId = frame.id; loaderId = frame.loaderId; frameUrl = frame.url;
+      if (loaderId) seenLoaders.add(loaderId);
     }
     observing = true;
     const current = revision;
     const state = await command('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
-    if (revision === current && hasDocument()
+    if (revision === current && !pendingLoader && hasDocument()
       && ['interactive', 'complete'].includes(state.result?.value)) ready = true;
     const firstRevision = revision, firstReady = ready;
     const first = await capture(cdp, false, remaining(), initialStop.signal);
@@ -211,10 +239,21 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
     const sample = async () => {
       const generation = revision;
       const mainReady = ready;
-      const png = await capture(cdp, false, initial ? remaining() : 3000, initial ? initialStop.signal : undefined);
-      // A capture already in flight at DCL keeps its original deadline. Require a
-      // successful capture begun after that milestone before entering steady mode.
-      if (initial && mainReady && generation === revision) initial = false;
+      // Extend the same pending capture when a main navigation starts; never issue a second screenshot.
+      // The frame deadline remains bounded; navigation can extend it only to
+      // the separately bounded main-document deadline.
+      const documentDeadline = () => initialStop.signal.aborted ? undefined : navigationDeadline;
+      if (navigationDeadline !== undefined && performance.now() >= navigationDeadline)
+        throw new Error('Navigated main document capture timed out after 30000ms');
+      const timeout = initial ? remaining() : Math.min(frameTimeout, Math.max(0, (documentDeadline() ?? Infinity) - performance.now()));
+      const png = await capture(cdp, false, timeout, initial ? initialStop.signal : undefined, initial ? undefined : documentDeadline);
+      if (navigationDeadline !== undefined && performance.now() >= navigationDeadline)
+        throw new Error('Navigated main document capture timed out after 30000ms');
+      // Only a capture begun after this document's DCL may restore steady-frame deadlines.
+      if (mainReady && generation === revision && !pendingLoader) {
+        initial = false;
+        navigationDeadline = undefined;
+      }
       if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) {
         throw new Error('The viewport size changed during recording');
       }
@@ -239,6 +278,7 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
       await write(await sample());
       frames++;
       if (initial) throw new Error('Recording ended before the first main document capture');
+      if (navigationDeadline !== undefined) throw new Error('Recording ended before the navigated main document capture');
       encoder.stdin.end();
       const code = await bounded(closed, 5000, 'FFmpeg finalization');
       if (code !== 0) throw new Error(spawnError?.message ?? `FFmpeg exited with ${code}: ${diagnostics.trim()}`);
@@ -255,6 +295,7 @@ export async function recordVideo(cdp, { path, fps = 10, duration = 10, ffmpeg =
   } finally {
     initialStop.abort();
     signal?.removeEventListener('abort', abortInitial);
+    cdp.off('Page.frameStartedNavigating', starting);
     cdp.off('Page.frameNavigated', navigated);
     cdp.off('Page.lifecycleEvent', lifecycle);
     cdp.off('Inspector.detached', detached);

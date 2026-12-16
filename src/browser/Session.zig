@@ -132,6 +132,7 @@ tool_observer: ?@import("tools.zig").Observer = null,
 idle_hook: ?struct { context: *anyopaque, pump: *const fn (*anyopaque) void } = null,
 diagnostics: Diagnostics,
 snapshots: @import("../Snapshots.zig"),
+secret_guard: lp.secret_guard.SessionSecretGuard,
 diagnostic_cursor: u64 = 0,
 _console_dropped: usize = 0,
 
@@ -185,6 +186,7 @@ pub fn init(self: *Session, browser: *Browser, notification: *Notification) !voi
         ._console_messages = .init(allocator),
         .diagnostics = .init(allocator),
         .snapshots = .init(allocator),
+        .secret_guard = .init(allocator),
         .load_resources = browser.app.config.loadResources(),
         .experimental_features = browser.app.config.experimentalFeatures(),
     };
@@ -239,6 +241,7 @@ pub fn deinit(self: *Session) void {
     self._console_messages.deinit();
     self.diagnostics.deinit();
     self.snapshots.deinit();
+    self.secret_guard.deinit();
     self.arena.release();
 }
 
@@ -251,6 +254,7 @@ pub fn enableConsoleCapture(self: *Session) !void {
 
 fn onConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !void {
     const self: *Session = @ptrCast(@alignCast(ctx));
+    if (self.secret_guard.isObservationLocked()) return;
     const aw = &self._console_messages;
     const start = aw.written().len;
     if (start >= max_console_bytes) {
@@ -266,7 +270,17 @@ fn onConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !v
     appendConsoleMessageInner(&scratch, msg) catch {
         self._console_dropped += 1;
     };
-    aw.writer.writeAll(scratch.buffered()) catch {
+    const raw_line = scratch.buffered();
+    if (self.secret_guard.isolation_mode or self.secret_guard.secrets.items.len > 0) {
+        var arena: std.heap.ArenaAllocator = .init(self.browser.app.allocator);
+        defer arena.deinit();
+        const scrubbed = self.secret_guard.scrubText(arena.allocator(), raw_line) catch return;
+        aw.writer.writeAll(scrubbed) catch {
+            aw.shrinkRetainingCapacity(start);
+        };
+        return;
+    }
+    aw.writer.writeAll(raw_line) catch {
         aw.shrinkRetainingCapacity(start);
     };
 }
@@ -295,17 +309,7 @@ pub fn drainConsoleMessages(self: *Session) []const u8 {
 
 pub fn enableDiagnostics(self: *Session) !void {
     if (self.diagnostics.enabled) return;
-    errdefer {
-        self.notification.unregister(.javascript_error, self);
-        self.notification.unregister(.runtime_console_message, self);
-        self.notification.unregister(.http_request_start, self);
-        self.notification.unregister(.http_request_done, self);
-        self.notification.unregister(.http_request_fail, self);
-        self.notification.unregister(.http_response_data, self);
-        self.notification.unregister(.frame_navigated, self);
-        self.notification.unregister(.frame_navigated_within_document, self);
-        self.notification.unregister(.frame_navigate_failed, self);
-    }
+    errdefer self.disableDiagnostics();
     try self.notification.register(.javascript_error, self, onJavascriptError);
     try self.notification.register(.runtime_console_message, self, onDiagnosticConsole);
     try self.notification.register(.http_request_start, self, onRequestStart);
@@ -318,8 +322,22 @@ pub fn enableDiagnostics(self: *Session) !void {
     self.diagnostics.enabled = true;
 }
 
+pub fn disableDiagnostics(self: *Session) void {
+    self.diagnostics.enabled = false;
+    self.notification.unregister(.javascript_error, self);
+    self.notification.unregister(.runtime_console_message, self);
+    self.notification.unregister(.http_request_start, self);
+    self.notification.unregister(.http_request_done, self);
+    self.notification.unregister(.http_request_fail, self);
+    self.notification.unregister(.http_response_data, self);
+    self.notification.unregister(.frame_navigated, self);
+    self.notification.unregister(.frame_navigated_within_document, self);
+    self.notification.unregister(.frame_navigate_failed, self);
+}
+
 pub fn recordDiagnostic(self: *Session, input: Diagnostics.Event) void {
     if (!self.diagnostics.enabled) return;
+    if (self.secret_guard.isObservationLocked()) return;
     var arena: std.heap.ArenaAllocator = .init(self.browser.app.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -334,6 +352,10 @@ pub fn recordDiagnostic(self: *Session, input: Diagnostics.Event) void {
         if (stack) |s| stack = std.mem.replaceOwned(u8, a, s, cookie.value, "[redacted]") catch return;
         if (body) |b| body = std.mem.replaceOwned(u8, a, b, cookie.value, "[redacted]") catch return;
     }
+    message = self.secret_guard.scrubText(a, message) catch return;
+    if (stack) |s| stack = self.secret_guard.scrubText(a, s) catch return;
+    if (body) |b| body = self.secret_guard.scrubText(a, b) catch return;
+    if (event.url) |u| event.url = self.secret_guard.scrubText(a, u) catch return;
     event.message = message;
     event.stack = stack;
     event.body = body;
@@ -347,6 +369,7 @@ fn onJavascriptError(ctx: *anyopaque, event: *const Diagnostics.Event) !void {
 
 fn onNavigated(ctx: *anyopaque, event: *const Notification.FrameNavigated) !void {
     const self: *Session = @ptrCast(@alignCast(ctx));
+    self.secret_guard.onNavigated(event.url);
     self.recordDiagnostic(.{ .kind = .navigation, .level = .debug, .message = "Document committed", .url = event.url, .frameId = event.frame_id });
 }
 
@@ -420,9 +443,13 @@ fn onRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
     self.recordRequest(msg.transfer, msg.err);
 }
 
-fn onResponseData(_: *anyopaque, msg: *const Notification.ResponseData) !void {
+fn onResponseData(ctx: *anyopaque, msg: *const Notification.ResponseData) !void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
     const t = msg.transfer;
-    if ((t.responseStatus() orelse 0) < 400) return;
+    const status = t.responseStatus() orelse 0;
+    if (self.secret_guard.recordPrivateNetworkChunk(t.req.url, status, msg.data)) return;
+    if (self.secret_guard.isObservationLocked()) return;
+    if (status < 400) return;
     const remaining = 2048 -| t.diagnostic_body.items.len;
     try t.diagnostic_body.appendSlice(t.arena.allocator(), msg.data[0..@min(remaining, msg.data.len)]);
 }

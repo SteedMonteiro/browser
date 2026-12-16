@@ -22,6 +22,22 @@ const Cookie = @import("browser/webapi/storage/Cookie.zig");
 const log = lp.log;
 const Allocator = std.mem.Allocator;
 
+/// Load CDP-style JSON cookies into the session's in-memory cookie jar (never touches disk).
+pub fn loadFromJson(session: *Session, arena: Allocator, json_bytes: []const u8) !usize {
+    const json_cookies = try std.json.parseFromSliceLeaky([]const JsonCookie, arena, json_bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    const jar = &session.cookie_jar;
+    const now = lp.datetime.timestamp(.real);
+    var loaded: usize = 0;
+    for (json_cookies) |jc| {
+        const cookie = try jc.toCookie(jar.allocator);
+        jar.add(cookie, now, true) catch continue;
+        loaded += 1;
+    }
+    return loaded;
+}
+
 /// Load cookies from a JSON file into the cookie jar.
 /// The file format is an array of objects with: name, value, domain, path,
 /// expires (optional, float), secure (optional, bool), httpOnly (optional, bool),

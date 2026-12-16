@@ -137,6 +137,17 @@ pub fn callWithThisRethrow(self: *const Function, comptime T: type, this: anytyp
     return self._tryCallWithThis(T, this, args, &caught, .{ .rethrow = true });
 }
 
+// Native report-to-global callbacks are not JavaScript exception handlers.
+// V8 reports their uncaught throws through Env.messageCallback before rethrow.
+pub fn callWithThisReportRethrow(self: *const Function, comptime T: type, this: anytype, args: anytype) !T {
+    var caught: js.TryCatch.Caught = .{};
+    return self._tryCallWithThis(T, this, args, &caught, .{ .rethrow = true, .report_uncaught = true });
+}
+
+pub fn callReportRethrow(self: *const Function, comptime T: type, args: anytype) !T {
+    return self.callWithThisReportRethrow(T, self.getThis(), args);
+}
+
 // An exception is reported on the global (e.g. window.reportError, which also
 // dispatches the "error" event).
 pub fn callWithThisReport(self: *const Function, this: anytype, args: anytype) !void {
@@ -144,12 +155,11 @@ pub fn callWithThisReport(self: *const Function, this: anytype, args: anytype) !
     try_catch.init(self.local);
     defer try_catch.deinit();
 
-    self.callWithThisRethrow(void, this, args) catch |err| {
+    self.callWithThisReportRethrow(void, this, args) catch |err| {
         if (err != error.TryCatchRethrow) {
             return err;
         }
-        const exc = try_catch.exceptionValue() orelse return;
-        try self.local.ctx.global.reportError(exc);
+        // The verbose native handler already reported this exception.
     };
 }
 
@@ -163,6 +173,7 @@ pub fn tryCallWithThis(self: *const Function, comptime T: type, this: anytype, a
 
 const CallOpts = struct {
     rethrow: bool = false,
+    report_uncaught: bool = false,
 };
 fn _tryCallWithThis(self: *const Function, comptime T: type, this: anytype, args: anytype, caught: *js.TryCatch.Caught, comptime opts: CallOpts) !T {
     const local = self.local;
@@ -237,6 +248,7 @@ fn _tryCallWithThis(self: *const Function, comptime T: type, this: anytype, args
     var try_catch: js.TryCatch = undefined;
     try_catch.init(local);
     defer try_catch.deinit();
+    if (comptime opts.report_uncaught) v8.v8__TryCatch__SetVerbose(&try_catch.handle, true);
 
     const handle = v8.v8__Function__Call(self.handle, local.handle, js_this.handle, @as(c_int, @intCast(js_args.len)), c_args) orelse {
         if (local.ctx.env.terminatePending()) {

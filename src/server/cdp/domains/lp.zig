@@ -53,6 +53,9 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         configureCDP,
         configureLoading,
         version,
+        debugCapabilities,
+        configureDiagnostics,
+        readDiagnostics,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
@@ -75,6 +78,20 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .configureCDP => return configureCDP(cmd),
         .configureLoading => return configureLoading(cmd),
         .version => return version(cmd),
+        .debugCapabilities => return cmd.sendResult(.{ .version = lp.build_config.version, .pauseTransport = true, .conditionalBreakpoints = true, .exceptionPause = true, .exceptionPauseModes = &[_][]const u8{ "none", "uncaught", "all" }, .steps = true, .diagnostics = true }, .{}),
+        .configureDiagnostics => {
+            const bc = cmd.browser_context orelse return error.NoBrowserContext;
+            const params = (try cmd.params(struct { enabled: bool })) orelse return error.InvalidParams;
+            const previous = bc.session.diagnostics.enabled;
+            if (params.enabled) try bc.session.enableDiagnostics() else bc.session.disableDiagnostics();
+            return cmd.sendResult(.{ .previous = previous }, .{});
+        },
+        .readDiagnostics => {
+            const bc = cmd.browser_context orelse return error.NoBrowserContext;
+            const query = (try cmd.params(lp.Diagnostics.Query)) orelse lp.Diagnostics.Query{};
+            if (query.includeBodies) return error.InvalidParams;
+            return cmd.sendResult(try bc.session.diagnostics.read(cmd.arena, query), .{});
+        },
     }
 }
 

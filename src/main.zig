@@ -242,6 +242,11 @@ fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args)
         .mcp => |opts| {
             log.info(.mcp, "starting server", .{});
 
+            if (lp.secret_guard.envFlagEnabled("LIGHTPANDA_SECRET_ISOLATION") and opts.cdp_port != null) {
+                log.fatal(.mcp, "isolation refuses cdp-port", .{ .hint = "raw CDP bypasses secret isolation boundaries" });
+                return error.InvalidArgument;
+            }
+
             // --port serves MCP over HTTP instead of stdio. It and --cdp-port
             // each run their accept loop on this thread, so they can't combine.
             if (opts.port) |port| {

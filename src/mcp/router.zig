@@ -70,6 +70,10 @@ const Method = enum {
     @"resources/subscribe",
     @"resources/unsubscribe",
     @"logging/setLevel",
+    @"lp_internal/privateCapture",
+    @"lp_internal/privateCommit",
+    @"lp_internal/privateFail",
+    @"lp_internal/setCookies",
 };
 
 const method_map = std.StaticStringMap(Method).initComptime(.{
@@ -83,6 +87,10 @@ const method_map = std.StaticStringMap(Method).initComptime(.{
     .{ "resources/subscribe", .@"resources/subscribe" },
     .{ "resources/unsubscribe", .@"resources/unsubscribe" },
     .{ "logging/setLevel", .@"logging/setLevel" },
+    .{ "lp_internal/privateCapture", .@"lp_internal/privateCapture" },
+    .{ "lp_internal/privateCommit", .@"lp_internal/privateCommit" },
+    .{ "lp_internal/privateFail", .@"lp_internal/privateFail" },
+    .{ "lp_internal/setCookies", .@"lp_internal/setCookies" },
 });
 
 pub fn handleMessage(server: anytype, arena: std.mem.Allocator, msg: []const u8) !void {
@@ -111,6 +119,10 @@ pub fn handleMessage(server: anytype, arena: std.mem.Allocator, msg: []const u8)
         .@"resources/read" => try handleOptional(server, req, "handleResourceRead", .{ arena, req }),
         .@"resources/subscribe", .@"resources/unsubscribe" => try handleOptional(server, req, "handleSubscribe", .{ arena, req }),
         .@"logging/setLevel" => try handleOptional(server, req, "handleLogging", .{ arena, req }),
+        .@"lp_internal/privateCapture" => try handleOptional(server, req, "handleInternalPrivateCapture", .{ arena, req }),
+        .@"lp_internal/privateCommit" => try handleOptional(server, req, "handleInternalPrivateCommit", .{ arena, req }),
+        .@"lp_internal/privateFail" => try handleOptional(server, req, "handleInternalPrivateFail", .{ arena, req }),
+        .@"lp_internal/setCookies" => try handleOptional(server, req, "handleInternalSetCookies", .{ arena, req }),
     }
 }
 

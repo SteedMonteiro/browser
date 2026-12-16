@@ -41,6 +41,10 @@ isolate: *v8.Isolate,
 handle: *v8.Inspector,
 client: *v8.InspectorClientImpl,
 default_context: ?v8.Global,
+paused: bool = false,
+in_pause_loop: bool = false,
+pause_context: ?*anyopaque = null,
+on_pause: ?*const fn (*anyopaque) void = null,
 
 pub fn init(allocator: Allocator, isolate: *v8.Isolate) !*Inspector {
     const self = try allocator.create(Inspector);
@@ -410,15 +414,21 @@ pub export fn v8_inspector__Client__IMPL__runMessageLoopOnPause(
     data: *anyopaque,
     context_group_id: c_int,
 ) callconv(.c) void {
-    _ = data;
     _ = context_group_id;
+    const inspector: *Inspector = @ptrCast(@alignCast(data));
+    inspector.paused = true;
+    inspector.in_pause_loop = true;
+    defer inspector.in_pause_loop = false;
+    defer inspector.paused = false;
+    if (inspector.on_pause) |on_pause| on_pause(inspector.pause_context.?);
 }
 
 pub export fn v8_inspector__Client__IMPL__quitMessageLoopOnPause(
     _: *v8.InspectorClientImpl,
     data: *anyopaque,
 ) callconv(.c) void {
-    _ = data;
+    const inspector: *Inspector = @ptrCast(@alignCast(data));
+    inspector.paused = false;
 }
 
 pub export fn v8_inspector__Client__IMPL__runIfWaitingForDebugger(

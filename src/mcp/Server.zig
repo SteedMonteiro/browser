@@ -49,6 +49,7 @@ app: *App,
 peers: std.StringHashMapUnmanaged(Peer) = .empty,
 active_peer_id: []const u8 = default_session_id,
 borrowed: bool = false,
+trusted_runtime_request: bool = false,
 
 /// The one session this server drives; the HTTP transport runs one server
 /// per session.
@@ -228,6 +229,7 @@ pub fn sendNotifications(self: *Self, allocator: std.mem.Allocator, id: []const 
     const send_logs = p.log_level != null and !p.logging_disabled;
     if (!p.subscribed and !send_logs) return;
     const session = self.active_session.session;
+    if (session.secret_guard.isObservationLocked()) return;
     const batch = try session.diagnostics.read(a, .{ .since = since orelse p.cursor, .minLevel = p.log_level orelse .warning, .limit = 8, .maxBytes = 8192 });
     if (batch.events.len == 0 and !batch.historyTruncated) {
         p.cursor = batch.cursor;
@@ -271,6 +273,62 @@ pub fn handleResourceRead(self: *Self, arena: std.mem.Allocator, req: protocol.R
     entry.enterIsolate();
     defer entry.exitIsolate();
     return resources.handleRead(self, arena, req);
+}
+
+/// Privileged trusted-runtime-only atomic secret capture (never exposed in tools/list).
+pub fn handleInternalPrivateCapture(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const id = req.id orelse return;
+    if (!self.trusted_runtime_request) return self.sendError(id, .InvalidRequest, "Trusted runtime authorization required");
+    const params = lp.tools.parseArgs(lp.tools.PrivateCaptureParams, arena, req.params) catch {
+        return self.sendError(id, .InvalidParams, "Invalid privateCapture parameters");
+    };
+    const entry = self.active_session;
+    entry.enterIsolate();
+    defer entry.exitIsolate();
+    const outcome = lp.tools.privateCapture(arena, entry.session, &entry.registry, params) catch |err| {
+        return self.sendError(id, .InternalError, lp.tools.errorMessage(err));
+    };
+    return self.sendResult(id, outcome);
+}
+
+pub fn handleInternalPrivateCommit(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const id = req.id orelse return;
+    if (!self.trusted_runtime_request) return self.sendError(id, .InvalidRequest, "Trusted runtime authorization required");
+    const Params = struct { operationId: []const u8 };
+    const params = lp.tools.parseArgs(Params, arena, req.params) catch {
+        return self.sendError(id, .InvalidParams, "Expected { operationId }");
+    };
+    self.active_session.session.secret_guard.commitPrivateOp(params.operationId) catch {
+        return self.sendError(id, .InvalidRequest, "No matching pending private operation");
+    };
+    return self.sendResult(id, .{ .committed = true });
+}
+
+pub fn handleInternalPrivateFail(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const id = req.id orelse return;
+    if (!self.trusted_runtime_request) return self.sendError(id, .InvalidRequest, "Trusted runtime authorization required");
+    const Params = struct { operationId: []const u8 };
+    const params = lp.tools.parseArgs(Params, arena, req.params) catch {
+        return self.sendError(id, .InvalidParams, "Expected { operationId }");
+    };
+    self.active_session.session.secret_guard.failPrivateOpUncertain(params.operationId);
+    return self.sendResult(id, .{ .locked = true, .status = "uncertain" });
+}
+
+pub fn handleInternalSetCookies(self: *Self, arena: std.mem.Allocator, req: protocol.Request) !void {
+    const id = req.id orelse return;
+    if (!self.trusted_runtime_request) return self.sendError(id, .InvalidRequest, "Trusted runtime authorization required");
+    const raw_params = req.params orelse return self.sendError(id, .InvalidParams, "Missing params");
+    if (raw_params != .object) return self.sendError(id, .InvalidParams, "Expected object params");
+    const cookies_val = raw_params.object.get("cookies") orelse return self.sendError(id, .InvalidParams, "Missing cookies array");
+    const cookies_json = try std.json.Stringify.valueAlloc(arena, cookies_val, .{});
+    const entry = self.active_session;
+    entry.enterIsolate();
+    defer entry.exitIsolate();
+    const count = lp.cookies.loadFromJson(entry.session, arena, cookies_json) catch {
+        return self.sendError(id, .InvalidParams, "Invalid cookies payload");
+    };
+    return self.sendResult(id, .{ .loaded = count });
 }
 
 test "MCP.Server - Integration: synchronous smoke test" {

@@ -106,6 +106,17 @@ fn propertyValue(self: *const CSSStyleDeclaration, normalized: []const u8, wrapp
                 }
                 if (wrapped.eql(comptime .wrap("width"))) return resolvedDimension(element, .width, frame);
                 if (wrapped.eql(comptime .wrap("height"))) return resolvedDimension(element, .height, frame);
+                if (wrapped.eqlSlice("line-height")) {
+                    if (element.ownerFrame(frame)) |owner| {
+                        if (lp.screenshot.elementLayout(owner, element)) |rect| {
+                            if (rect.css_line_height >= 0) {
+                                const pixels = @round(@as(f64, rect.css_line_height) * 1_000_000) / 1_000_000;
+                                return frame.local_arena.print("{d}px", .{pixels}) catch "normal";
+                            }
+                            return "normal";
+                        }
+                    }
+                }
             }
             if (self._pseudo != .none) {
                 if (element.ownerFrame(frame)) |owner| {
@@ -122,10 +133,11 @@ fn propertyValue(self: *const CSSStyleDeclaration, normalized: []const u8, wrapp
             }
             if (element.ownerFrame(frame)) |owner| {
                 const style_manager = &owner._style_manager;
-                if (wrapped.eqlSlice("background-image") or wrapped.eqlSlice("background-clip") or wrapped.eqlSlice("background-color")) {
+                if (wrapped.eqlSlice("background-image") or wrapped.eqlSlice("background-clip") or wrapped.eqlSlice("background-color") or std.mem.startsWith(u8, normalized, "outline-")) {
                     const value = (style_manager.computedCaptureValue(element, self._pseudo, normalized, frame.local_arena) catch null) orelse return getDefaultPropertyValue(self, wrapped, frame);
                     if (wrapped.eqlSlice("background-image")) return computedImage(value, frame);
-                    if (wrapped.eqlSlice("background-color")) return computedColor(value, frame);
+                    if (wrapped.eqlSlice("outline-color") and std.ascii.eqlIgnoreCase(value, "currentcolor")) return self.getPropertyValue("color", frame);
+                    if (wrapped.eqlSlice("background-color") or wrapped.eqlSlice("outline-color")) return computedColor(value, frame);
                     return value;
                 }
                 if (wrapped.eql(comptime .wrap("white-space"))) {

@@ -41,6 +41,7 @@ pub const ToolSession = @import("ToolSession.zig");
 pub const Notification = @import("Notification.zig");
 pub const Diagnostics = @import("Diagnostics.zig");
 pub const redact = @import("redact.zig");
+pub const secret_guard = @import("secret_guard.zig");
 pub const Server = @import("server/Server.zig");
 pub const Base64Writer = @import("Base64Writer.zig");
 pub const SemanticTree = @import("SemanticTree.zig");

@@ -42,6 +42,9 @@ arena: std.heap.ArenaAllocator,
 /// readiness wait recorded next (`Tool.waitsForReadiness`) swaps it for its
 /// `waitUntil: "domcontentloaded"` variant; anything else closes the window.
 pending_goto: ?PendingGoto,
+/// Optional session secret guard; when bound, recorded lines never retain
+/// session-captured secrets and recording pauses during locked private ops.
+secret_guard: ?*const lp.secret_guard.SessionSecretGuard = null,
 
 const PendingGoto = struct {
     /// `content` length just before the emitted goto line.
@@ -85,6 +88,7 @@ pub fn reset(self: *Recorder) void {
 }
 
 pub fn record(self: *Recorder, cmd: Command) !void {
+    if (self.secret_guard) |g| if (g.isObservationLocked()) return;
     if (!cmd.isRecorded()) return;
     // `isRecorded` guarantees `.tool_call`.
     const tool = cmd.tool_call.tool;
@@ -114,6 +118,7 @@ pub fn record(self: *Recorder, cmd: Command) !void {
 }
 
 pub fn recordComment(self: *Recorder, comment: []const u8) !void {
+    if (self.secret_guard) |g| if (g.isObservationLocked()) return;
     self.freePendingGoto();
     self.buf.clearRetainingCapacity();
     try writeCommentLines(&self.buf.writer, comment);
@@ -121,6 +126,7 @@ pub fn recordComment(self: *Recorder, comment: []const u8) !void {
 }
 
 pub fn recordRaw(self: *Recorder, line: []const u8) !void {
+    if (self.secret_guard) |g| if (g.isObservationLocked()) return;
     self.freePendingGoto();
     self.buf.clearRetainingCapacity();
     try self.buf.writer.writeAll(line);
@@ -149,7 +155,8 @@ fn renderDowngradedGoto(self: *Recorder, cmd: Command) !?[]u8 {
 
     self.buf.clearRetainingCapacity();
     try self.renderCall(.fromToolCall(.goto, .{ .object = cloned }), &self.buf.writer);
-    const scrubbed = try lp.tools.reverseSubstituteEnvVars(aa, self.buf.written());
+    const env_scrubbed = try lp.tools.reverseSubstituteEnvVars(aa, self.buf.written());
+    const scrubbed = if (self.secret_guard) |g| try g.scrubText(aa, env_scrubbed) else env_scrubbed;
     return try self.allocator.dupe(u8, scrubbed);
 }
 
@@ -168,10 +175,12 @@ fn freePendingGoto(self: *Recorder) void {
 
 fn appendScrubbed(self: *Recorder) !void {
     // Reverse-substitute any LP_* env-var values that snuck in as literals
-    // (e.g. an agent that retyped a username it saw via getUrl) so the saved
-    // script stays portable instead of leaking the resolved secret.
+    // (e.g. an agent that retyped a username it saw via getUrl) AND scrub any
+    // session-scoped secrets so the saved script never leaks them.
     _ = self.arena.reset(.retain_capacity);
-    const scrubbed = try lp.tools.reverseSubstituteEnvVars(self.arena.allocator(), self.buf.written());
+    const aa = self.arena.allocator();
+    const env_scrubbed = try lp.tools.reverseSubstituteEnvVars(aa, self.buf.written());
+    const scrubbed = if (self.secret_guard) |g| try g.scrubText(aa, env_scrubbed) else env_scrubbed;
     try self.content.writer.writeAll(scrubbed);
     self.lines += @intCast(std.mem.count(u8, scrubbed, "\n"));
 }

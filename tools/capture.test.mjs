@@ -326,8 +326,23 @@ test('already-loaded document qualifies its first PNG and its second capture kee
     const image=png('red'), budgets=[];let captures=0;
     accelerateCaptureBounds(t,budgets);
     const cdp=session(async()=>++captures===1?{data:image.toString('base64')}:new Promise(()=>{}));
-    await assert.rejects(recordVideo(cdp,{path:join(dir,'steady.mp4'),fps:10,duration:0.01}),/Native frame capture timed out after 3000ms/);
+    await assert.rejects(recordVideo(cdp,{path:join(dir,'steady.mp4'),fps:10,duration:0.01,frameTimeout:3000}),/Native frame capture timed out after 3000ms/);
     assert.equal(captures,2);assert.ok(budgets.some(ms=>ms>29000));assert.deepEqual(cdp.eventNames(),[]);assert.deepEqual(await readdir(dir),[]);
+  });
+});
+
+test('a slow steady frame exceeding three seconds still produces a real video', {skip: !available}, async () => {
+  await temporary(async dir => {
+    const image = png('red'); let captures = 0;
+    const cdp = session(async () => {
+      if (++captures === 2) await delay(3200);
+      return {data: image.toString('base64')};
+    });
+    const path = join(dir, 'slow.webm');
+    const result = await recordVideo(cdp, {path, fps: 5, duration: 1});
+    assert.ok(result.frames >= 2);
+    assert.equal(probe(path).streams[0].codec_name, 'vp9');
+    assert.deepEqual(cdp.eventNames(), []);
   });
 });
 
@@ -350,7 +365,7 @@ test('navigation during first PNG requires a new qualified capture and never gra
       }
       return captures<3?{data:image.toString('base64')}:new Promise(()=>{});
     });
-    await assert.rejects(recordVideo(cdp,{path:join(dir,'navigation.mp4'),fps:10,duration:0.2}),/Native frame capture timed out after 3000ms/);
+    await assert.rejects(recordVideo(cdp,{path:join(dir,'navigation.mp4'),fps:10,duration:0.2,frameTimeout:3000}),/Native frame capture timed out after 3000ms/);
     assert.equal(captures,3);
     assert.ok(byCapture.some(r=>r.capture===2&&r.ms===30000));
     assert.ok(byCapture.some(r=>r.capture===3&&r.ms===3000));

@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::os::raw::c_void;
 
-use fontique::{Blob, Collection, CollectionOptions, GenericFamily, SourceCache};
+use fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, GenericFamily, SourceCache};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontStyle, FontWeight, GlyphRun, Layout,
     LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty, TextStyle,
@@ -39,6 +39,7 @@ use skrifa::{GlyphId, MetadataProvider};
 use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 mod scene;
+mod canvas;
 
 // ---------------------------------------------------------------------------
 // C ABI — mirrored by src/browser/screenshot.zig.
@@ -1204,6 +1205,23 @@ impl Renderer {
                 for face in faces {
                     fallbacks.push(FallbackFace::new(data, face.index()));
                 }
+            }
+        }
+
+        // Arimo has Arial's vertical metrics and is used only for the named
+        // Arial family when an explicit --render-font did not supply it.
+        // Unmodified sources: google/fonts@903d46673260c1f4c7f7ef67f5190fb03eab5042/ofl/arimo.
+        if collection.family_id("Arial").is_none() {
+            let alias = FontInfoOverride {
+                family_name: Some("Arial"),
+                ..Default::default()
+            };
+            for data in [
+                include_bytes!("fonts/Arimo.ttf").as_slice(),
+                include_bytes!("fonts/Arimo-Italic.ttf").as_slice(),
+            ] {
+                collection.register_fonts(Blob::new(std::sync::Arc::new(data)), Some(alias));
+                fallbacks.push(FallbackFace::new(data, 0));
             }
         }
 

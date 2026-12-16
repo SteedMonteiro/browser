@@ -240,15 +240,15 @@ const ScheduleCallback = struct {
         try_catch.init(local);
         defer try_catch.deinit();
 
-        local.toLocal(self.cb).callRethrow(void, args) catch |err| {
+        local.toLocal(self.cb).callReportRethrow(void, args) catch |err| {
             if (err == error.JsException or err == error.TryCatchRethrow) {
-                if (try_catch.exceptionValue()) |exc| {
-                    // reportError also counts the error on the page.
+                // Only invocation throws have already reached Env.messageCallback.
+                if (err == error.JsException) if (try_catch.exceptionValue()) |exc| {
                     self.exec.reportError(exc) catch |report_err| {
                         log.debug(.js, context ++ " report error", .{ .name = self.name, .err = report_err });
                     };
-                    return;
-                }
+                };
+                return;
             }
             self.exec.page.recordJsError(err);
             log.debug(.js, context, .{ .name = self.name, .err = err });

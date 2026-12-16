@@ -147,9 +147,15 @@ const ExtraTool = enum(u8) {
 
 pub fn handleList(server: *Server, arena: std.mem.Allocator, req: protocol.Request) !void {
     const id = req.id orelse return;
-    if (!server.isObserver()) return server.sendResult(id, .{ .tools = &all_tools });
+    const isolated = server.active_session.session.secret_guard.isolation_mode;
+    if (!server.isObserver() and !isolated) return server.sendResult(id, .{ .tools = &all_tools });
     var allowed: std.ArrayList(McpTool) = .empty;
     for (all_tools) |tool| {
+        if (isolated and (std.mem.eql(u8, tool.name, "getEnv") or std.mem.eql(u8, tool.name, "save") or std.mem.eql(u8, tool.name, "session_observe"))) continue;
+        if (!server.isObserver()) {
+            try allowed.append(arena, tool);
+            continue;
+        }
         if (std.meta.stringToEnum(BrowserTool, tool.name)) |browser_tool| {
             if (observerAllowed(browser_tool)) try allowed.append(arena, tool);
         } else if (std.mem.eql(u8, tool.name, "session_list") or std.mem.eql(u8, tool.name, "session_observe")) try allowed.append(arena, tool);
@@ -167,7 +173,12 @@ pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
 
     if (std.meta.stringToEnum(ExtraTool, call_params.name)) |tool| {
         const start = lp.datetime.milliTimestamp(.awake);
-        const result: ExtraResult = if (server.isObserver() and tool != .session_list and tool != .session_observe) .{ .fail = "ObserverReadOnly" } else switch (tool) {
+        const isolated = server.active_session.session.secret_guard.isolation_mode;
+        const result: ExtraResult = if (isolated and (tool == .save or tool == .session_observe))
+            .{ .fail = "Tool disabled in secret isolation mode" }
+        else if (server.isObserver() and tool != .session_list and tool != .session_observe)
+            .{ .fail = "ObserverReadOnly" }
+        else switch (tool) {
             .session_observe => handleSessionObserve(server, arena, call_params.arguments),
             .save => handleSave(arena, call_params.arguments),
             .session_new => handleSessionNew(server, arena, call_params.arguments),
@@ -338,7 +349,8 @@ fn handleSessionList(server: *Server, arena: std.mem.Allocator) ExtraResult {
     // The others are as of their last call; this one is live.
     for (list) |*entry| {
         if (std.mem.eql(u8, entry.id, server.session_id)) {
-            entry.url = if (server.active_session.session.currentFrame()) |frame| lp.redact.url(arena, frame.url) catch return .{ .fail = "out of memory" } else null;
+            const raw_url = if (server.active_session.session.currentFrame()) |frame| lp.redact.url(arena, frame.url) catch return .{ .fail = "out of memory" } else null;
+            entry.url = if (raw_url) |u| server.active_session.session.secret_guard.scrubText(arena, u) catch return .{ .fail = "out of memory" } else null;
             entry.diagnosticCursor = server.active_session.session.diagnostics.sequence;
         }
     }
@@ -2064,6 +2076,141 @@ test "MCP - sessions: refused without a directory (stdio)" {
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_new","arguments":{"name":"a"}}}
     );
     try testing.expect(std.mem.find(u8, out.written(), "require the HTTP transport") != null);
+}
+
+test "MCP - secret isolation blocks getEnv/getCookies(values)/save/evaluate/screenshot and scrubs DOM, resources, and atomic capture" {
+    const Check = struct {
+        fn contains(step: []const u8, hay: []const u8, needle: []const u8) !void {
+            if (std.mem.find(u8, hay, needle) == null) {
+                std.debug.print("\n[FAIL {s}] expected needle '{s}' in:\n{s}\n", .{ step, needle, hay });
+                return error.TestUnexpectedResult;
+            }
+        }
+        fn absent(step: []const u8, hay: []const u8, needle: []const u8) !void {
+            if (std.mem.find(u8, hay, needle) != null) {
+                std.debug.print("\n[FAIL {s}] unexpected secret '{s}' in:\n{s}\n", .{ step, needle, hay });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+
+    // Enable secret isolation on this session (as Companion does via LIGHTPANDA_SECRET_ISOLATION=1).
+    server.active_session.session.secret_guard.isolation_mode = true;
+
+    // 1. tools/list hides getEnv, save, session_observe.
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+    );
+    try Check.absent("1.getEnv", out.written(), "\"name\":\"getEnv\"");
+    try Check.absent("1.save", out.written(), "\"name\":\"save\"");
+    try Check.absent("1.session_observe", out.written(), "\"name\":\"session_observe\"");
+
+    // 2. Direct getEnv(name) and getCookies(includeValues:true) are refused.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"getEnv","arguments":{"name":"LP_ANY"}}}
+    );
+    try Check.contains("2.getEnv", out.written(), "\"error\"");
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getCookies","arguments":{"includeValues":true}}}
+    );
+    try Check.contains("2.getCookies", out.written(), "\"error\"");
+
+    // 3. Untrusted caller CANNOT invoke lp_internal/privateCapture.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":4,"method":"lp_internal/privateCapture","params":{"operationId":"op1","secretRef":"sec_1","expectedOrigin":"http://localhost:9582","triggerSelector":"#btn","captureSelector":"#secret-key"}}
+    );
+    try Check.contains("3.untrusted", out.written(), "Trusted runtime authorization required");
+
+    // 4. Prepare a mock key-creation button on the page (still non-sensitive before capture).
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"const b=document.createElement('button');b.id='gen-key';b.textContent='Generate Key';b.onclick=()=>{const i=document.createElement('input');i.id='minted-key';i.type='text';i.value='lp_sec_test_AtomicKey987654321';document.body.appendChild(i);const p=document.createElement('p');p.textContent='Key: lp_sec_test_AtomicKey987654321';document.body.appendChild(p);console.log('minted lp_sec_test_AtomicKey987654321');};document.body.appendChild(b);'ready'"}}}
+    );
+    try Check.contains("4.setup", out.written(), "ready");
+
+    // 5. Trusted runtime performs atomic private capture BEFORE any model observation.
+    server.trusted_runtime_request = true;
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":6,"method":"lp_internal/privateCapture","params":{"operationId":"op-atomic-1","secretRef":"sec_atomic_1","expectedOrigin":"http://localhost:9582","triggerSelector":"#gen-key","sourceKind":"dom","captureSelector":"#minted-key"}}
+    );
+    server.trusted_runtime_request = false;
+    try Check.contains("5.captured", out.written(), "\"captured\":true");
+    try Check.contains("5.value", out.written(), "lp_sec_test_AtomicKey987654321");
+
+    // 6. Before commit, ALL observations (tree, markdown, html, resources/read) are LOCKED.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"markdown","arguments":{}}}
+    );
+    try Check.absent("6.md.secret", out.written(), "lp_sec_test_AtomicKey987654321");
+    try Check.contains("6.md.err", out.written(), "\"error\"");
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"mcp://page/html"}}
+    );
+    try Check.absent("6.res.secret", out.written(), "lp_sec_test_AtomicKey987654321");
+    try Check.contains("6.res.err", out.written(), "Observations are locked");
+
+    // 7. Commit after durable vault persistence -> observations resume SCRUBBED, evaluate & screenshot stay BLOCKED.
+    server.trusted_runtime_request = true;
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":9,"method":"lp_internal/privateCommit","params":{"operationId":"op-atomic-1"}}
+    );
+    server.trusted_runtime_request = false;
+    try Check.contains("7.commit", out.written(), "\"committed\":true");
+
+    // Tree, markdown, html, consoleLogs, and mcp://page/html MUST NOT contain raw secret!
+    for ([_][]const u8{
+        \\{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tree","arguments":{}}}
+        ,
+        \\{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"markdown","arguments":{}}}
+        ,
+        \\{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"html","arguments":{}}}
+        ,
+        \\{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"consoleLogs","arguments":{}}}
+        ,
+        \\{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"mcp://page/html"}}
+        ,
+        \\{"jsonrpc":"2.0","id":15,"method":"resources/read","params":{"uri":"mcp://page/markdown"}}
+        ,
+    }) |req_json| {
+        out.clearRetainingCapacity();
+        try router.handleMessage(server, aa, req_json);
+        try Check.absent("7.obs", out.written(), "lp_sec_test_AtomicKey987654321");
+    }
+
+    // Markdown shows the redacted reference instead of raw secret.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"markdown","arguments":{}}}
+    );
+    try Check.contains("7.md.redacted", out.written(), "[REDACTED:sec_atomic_1]");
+
+    // Arbitrary evaluate AND screenshot remain BLOCKED on the sensitive origin.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"document.getElementById('minted-key').value"}}}
+    );
+    try Check.absent("8.eval.secret", out.written(), "lp_sec_test_AtomicKey987654321");
+    try Check.contains("8.eval.blocked", out.written(), "ActionBlocked");
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}
+    );
+    try Check.contains("8.screenshot.err", out.written(), "\"error\"");
 }
 
 /// The text of a tools/call result, which tools like findElement fill with JSON.

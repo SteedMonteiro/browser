@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -160,4 +161,136 @@ test('packaged command executes saved scripts using adjacent native modules and 
   const run = await cli(directory, save(url) + verify, ['--screenshots'], join(output, 'lightpanda-scenario.mjs'), null);
   assert.equal(run.code, 0, run.stdout + run.stderr);
   assert.equal(run.summary.status, 'passed');
+});
+
+// Consumer-provided QA launcher keeps this opt-in proof on its verified native
+// artifact; neither canvas pixels nor axe/Lighthouse judgments are substituted.
+test('native canvas raster and text make good and bad contrast applicable', {
+  skip: !process.env.QA_NATIVE_BROWSER_HELPER || !process.env.QA_AXE_SOURCE || !process.env.QA_LIGHTPANDA_EXECUTABLE,
+  timeout: 60000,
+}, async t => {
+  const require = createRequire(import.meta.url);
+  const {launchAuditBrowser, auditAccessibility} = require(process.env.QA_NATIVE_BROWSER_HELPER);
+  const browser = await launchAuditBrowser();
+  t.after(() => browser.close());
+  const page = await browser.createPage();
+  const output = process.env.QA_CANVAS_OUTPUT_DIR ?? await mkdtemp(join(tmpdir(), 'native-canvas-'));
+  await import('node:fs/promises').then(fs => fs.mkdir(output, {recursive: true}));
+  await page.setViewport({width: 390, height: 844, deviceScaleFactor: 1});
+  await page.setContent('<!doctype html><style>.rule{outline:4px dashed red}.important{outline:2px solid red!important}</style><body style="color:rgb(17,34,51)"><a id="default">default</a><a id="explicit" style="outline:2px solid #123456">explicit</a><div style="outline:5px dotted blue"><a id="inherit" style="outline:inherit">inherit</a></div><a id="auto" style="outline:auto">auto</a><a id="cascade" class="rule" style="outline-color:blue">cascade</a><a id="important" class="important" style="outline:6px dotted black">important</a></body>');
+  const outlines = await page.evaluate(() => Object.fromEntries(
+    ['default', 'explicit', 'inherit', 'auto', 'cascade', 'important'].map(id => {
+      const style = getComputedStyle(document.getElementById(id));
+      return [id, ['outline-color', 'outline-style', 'outline-width'].map(key => style.getPropertyValue(key))];
+    }),
+  ));
+  assert.deepEqual(outlines, {
+    default: ['rgb(17, 34, 51)', 'none', '3px'], explicit: ['rgb(18, 52, 86)', 'solid', '2px'],
+    inherit: ['rgb(0, 0, 255)', 'dotted', '5px'], auto: ['auto', 'auto', '3px'],
+    cascade: ['rgb(0, 0, 255)', 'dashed', '4px'], important: ['rgb(255, 0, 0)', 'solid', '2px'],
+  });
+  await page.setContent('<!doctype html><title>Native canvas control</title><canvas width="64" height="32"></canvas>');
+  const pixels = await page.evaluate(() => {
+    const c = document.querySelector('canvas'), x = c.getContext('2d');
+    const pixel = (a, b) => Array.from(x.getImageData(a, b, 1, 1).data);
+    x.fillStyle = '#ff0000'; x.fillRect(0, 0, 10, 10);
+    const red = pixel(1, 1), empty = pixel(20, 20);
+    x.clearRect(2, 2, 2, 2); const cleared = pixel(2, 2), retained = pixel(1, 1);
+    c.width = c.width; x.globalAlpha = .5; x.fillStyle = '#ff0000'; x.fillRect(0, 0, 10, 10);
+    const alpha = pixel(1, 1);
+    c.width = c.width; x.save(); x.beginPath(); x.rect(0, 0, 8, 8); x.clip();
+    x.fillStyle = '#ff0000'; x.fillRect(0, 0, 20, 20);
+    x.save(); x.beginPath(); x.rect(0, 0, 2, 2); x.clip();
+    x.fillStyle = '#0000ff'; x.fillRect(0, 0, 20, 20);
+    const inner = pixel(1, 1), outer = pixel(4, 4), outside = pixel(10, 10);
+    x.restore(); x.fillStyle = '#00ff00'; x.fillRect(4, 4, 1, 1);
+    const restoredOuter = pixel(4, 4), stillClipped = pixel(10, 10);
+    x.restore(); x.fillStyle = '#ff0000'; x.fillRect(10, 10, 1, 1); const restoredAll = pixel(10, 10);
+    const resets = [];
+    for (const dimension of ['width', 'height']) {
+      x.beginPath(); x.rect(0, 0, 1, 1); x.clip(); x.globalAlpha = .5;
+      c[dimension] = c[dimension];
+      const empty = pixel(10, 10), alpha = x.globalAlpha, fillStyle = x.fillStyle;
+      x.fillRect(10, 10, 1, 1); resets.push({empty, alpha, fillStyle, drawn: pixel(10, 10)});
+    }
+    c.width = 200; c.height = 80; x.font = '30px Arial'; x.textBaseline = 'top'; x.fillText('A', 0, 0);
+    const text = x.getImageData(0, 0, 200, 80).data;
+    let alphaPixels = 0; for (let i = 3; i < text.length; i += 4) if (text[i]) alphaPixels++;
+    return {red, empty, cleared, retained, alpha, inner, outer, outside, restoredOuter, stillClipped, restoredAll, resets,
+      textWidth: x.measureText('A').width, alphaPixels};
+  });
+  assert.deepEqual(pixels.red, [255, 0, 0, 255]);
+  assert.deepEqual(pixels.empty, [0, 0, 0, 0]);
+  assert.deepEqual(pixels.cleared, [0, 0, 0, 0]);
+  assert.deepEqual(pixels.retained, pixels.red);
+  assert.deepEqual(pixels.alpha.slice(0, 3), [255, 0, 0]);
+  assert.ok([127, 128].includes(pixels.alpha[3]), 'premultiplied alpha permits one-byte quantization');
+  assert.deepEqual(pixels.inner, [0, 0, 255, 255]);
+  assert.deepEqual(pixels.outer, pixels.red);
+  assert.deepEqual(pixels.outside, [0, 0, 0, 0]);
+  assert.deepEqual(pixels.restoredOuter, [0, 255, 0, 255]);
+  assert.deepEqual(pixels.stillClipped, [0, 0, 0, 0]);
+  assert.deepEqual(pixels.restoredAll, pixels.red);
+  for (const reset of pixels.resets) assert.deepEqual(reset, {
+    empty: [0, 0, 0, 0], alpha: 1, fillStyle: '#000000', drawn: [0, 0, 0, 255],
+  });
+  assert.ok(pixels.textWidth > 0 && pixels.alphaPixels > 0, 'real fallback font must draw visible text');
+  await writeFile(join(output, 'pixels.json'), JSON.stringify(pixels, null, 2));
+  const axeSource = await readFile(process.env.QA_AXE_SOURCE, 'utf8');
+  for (const [id, color, score] of [['good', '#000', 1], ['bad', '#eee', 0]]) {
+    await page.setContent(`<!doctype html><html lang="en"><title>Native contrast</title><body style="background:#fff"><p id="${id}" style="font-size:16px;color:${color};background:#fff">Native text contrast control <a href="#target" style="color:inherit;text-decoration:underline">ordinary link</a></p></body></html>`);
+    await page.evaluate(source => (0, eval)(source), axeSource);
+    const axe = await page.evaluate(async () => JSON.parse(JSON.stringify(await window.axe.run(document, {
+      runOnly: {type: 'rule', values: ['color-contrast']},
+    }))));
+    const audit = await auditAccessibility(page, browser.auditBrowser);
+    await writeFile(join(output, `${id}-axe.json`), JSON.stringify(axe, null, 2));
+    await writeFile(join(output, `${id}-lighthouse.json`), JSON.stringify(audit, null, 2));
+    assert.ok(!audit.runtimeError);
+    assert.notEqual(audit.lhr.audits['link-in-text-block'].scoreDisplayMode, 'error');
+    assert.notEqual(audit.accessibilityScore, null);
+    assert.equal(audit.lhr.audits['color-contrast'].score, score);
+    assert.ok(axe[id === 'good' ? 'passes' : 'violations'].some(rule => rule.id === 'color-contrast' && rule.nodes.length));
+    assert.ok(!axe.inapplicable.some(rule => rule.id === 'color-contrast'), 'unavailable contrast cannot pass');
+  }
+});
+
+
+test('native SVG paint export preserves CSS variables, inherited currentColor and important cascade', {
+  skip: !process.env.QA_NATIVE_BROWSER_HELPER || !process.env.QA_LIGHTPANDA_EXECUTABLE,
+  timeout: 30000,
+}, async t => {
+  const {launchAuditBrowser} = createRequire(import.meta.url)(process.env.QA_NATIVE_BROWSER_HELPER);
+  const browser = await launchAuditBrowser();
+  t.after(() => browser.close());
+  const page = await browser.createPage();
+  await page.setViewport({width: 80, height: 80, deviceScaleFactor: 1});
+  const output = process.env.QA_CANVAS_OUTPUT_DIR ?? await mkdtemp(join(tmpdir(), 'native-svg-'));
+  await import('node:fs/promises').then(fs => fs.mkdir(output, {recursive: true}));
+  async function capture(id, paint, {theme = '#fff', inline = '', rule = '', group = false} = {}) {
+    const path = '<rect x="4" y="4" width="32" height="32"/>';
+    await page.setContent(`<!doctype html><style>:root{--base:${theme};--paint:var(--base)}body{margin:0;background:#000;color:var(--paint)}${rule}</style><svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="${paint}" stroke-width="2" style="${inline}">${group ? `<g>${path}</g>` : path}</svg>`);
+    const before = await page.$eval('svg', element => element.outerHTML);
+    const png = Buffer.from(await page.screenshot({type: 'png'}));
+    assert.equal(png.readUInt32BE(16), 80);
+    assert.equal(png.readUInt32BE(20), 80);
+    assert.equal(await page.$eval('svg', element => element.outerHTML), before, 'capture must not mutate source DOM');
+    await writeFile(join(output, `svg-${id}.png`), png);
+    return png;
+  }
+  const empty = await capture('empty', 'none');
+  const white = await capture('white-literal', '#fff');
+  assert.notDeepEqual(white, empty, 'literal control must draw visible geometry');
+  for (const theme of ['#fff', '#00ff00']) {
+    const id = theme === '#fff' ? 'white' : 'green';
+    const literal = await capture(`${id}-literal`, theme);
+    assert.notDeepEqual(literal, empty, 'positive control cannot be blank');
+    assert.deepEqual(await capture(`${id}-nested-variable`, 'var(--paint)', {theme}), literal);
+    assert.deepEqual(await capture(`${id}-currentColor`, 'currentColor', {theme}), literal);
+    assert.deepEqual(await capture(`${id}-inherited`, 'var(--paint)', {theme, group: true}), literal);
+  }
+  const blue = await capture('blue-literal', '#00f');
+  const red = await capture('red-literal', '#f00');
+  assert.deepEqual(await capture('inline-important', '#fff', {inline: 'stroke:#00f!important', rule: 'svg{stroke:#f00}'}), blue);
+  assert.deepEqual(await capture('stylesheet-important', '#fff', {inline: 'stroke:#00f', rule: 'svg{stroke:#f00!important}'}), red);
 });

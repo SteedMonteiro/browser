@@ -112,6 +112,14 @@ pub fn isWebGL(context_type: []const u8) bool {
     return false;
 }
 
+pub fn capturePng(self: *const Canvas, allocator: std.mem.Allocator) ![]const u8 {
+    if (self._cached) |cached| return switch (cached) {
+        .@"2d" => |ctx| ctx.capturePng(allocator),
+        else => "",
+    };
+    return "";
+}
+
 fn hasBitmap(self: *const Canvas) bool {
     return BlankPNG.hasBitmap(self.getWidth(), self.getHeight());
 }
@@ -193,6 +201,22 @@ fn transferControlToOffscreen(self: *Canvas, exec: *Execution) !*OffscreenCanvas
     const height = self.getHeight();
     return OffscreenCanvas.constructor(width, height, exec);
 }
+
+pub const Build = struct {
+    pub fn attributeChange(element: *Element, name: lp.String, _: lp.String, _: *Frame) !void {
+        resetBitmap(element, name);
+    }
+    pub fn attributeRemove(element: *Element, name: lp.String, _: *Frame) !void {
+        resetBitmap(element, name);
+    }
+    fn resetBitmap(element: *Element, name: lp.String) void {
+        if (!name.eql(comptime .wrap("width")) and !name.eql(comptime .wrap("height"))) return;
+        if (element.as(Canvas)._cached) |cached| switch (cached) {
+            .@"2d" => |ctx| ctx.reset(),
+            else => {},
+        };
+    }
+};
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Canvas);

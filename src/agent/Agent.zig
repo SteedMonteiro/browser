@@ -459,6 +459,7 @@ fn idlePump(arg: ?*anyopaque) callconv(.c) c_long {
 /// in-flight page work. Startup and `/reset`.
 fn installSessionHooks(self: *Agent) void {
     self.ts.session.cancel_hook = .{ .context = @ptrCast(self), .check = checkCancel };
+    self.save_buffer.secret_guard = &self.ts.session.secret_guard;
     if (self.trace != null) self.ts.session.tool_observer = .{ .context = @ptrCast(self), .onCall = traceToolCall };
     if (self.observer_http) |server| self.ts.session.idle_hook = .{ .context = @ptrCast(server), .pump = pumpObserver };
 }

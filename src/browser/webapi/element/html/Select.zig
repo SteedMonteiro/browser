@@ -292,6 +292,28 @@ pub fn getValue(self: *Select, frame: *Frame) []const u8 {
     return option.getValue(frame);
 }
 
+pub fn selectedLabel(self: *const Select, frame: *Frame) []const u8 {
+    const option = self.selectedOption() orelse return "";
+    return optionLabel(option, frame);
+}
+
+fn optionLabel(option: *Option, frame: *Frame) []const u8 {
+    const label = option.asElement().getAttributeSafe(comptime .wrap("label")) orelse "";
+    return if (label.len == 0) option.getText(frame) else label;
+}
+
+pub fn captureLabels(self: *const Select, frame: *Frame, allocator: std.mem.Allocator) ![]const u8 {
+    var labels: std.ArrayList(u8) = .empty;
+    var it = OptionIterator.init(self);
+    while (it.next()) |option| {
+        const label = optionLabel(option, frame);
+        if (labels.items.len + label.len + 1 > 32 * 1024) break;
+        if (labels.items.len != 0) try labels.append(allocator, '\n');
+        for (label) |c| try labels.append(allocator, if (c == '\n' or c == '\r') ' ' else c);
+    }
+    return labels.items;
+}
+
 pub fn setValue(self: *Select, value: []const u8, frame: *Frame) !void {
     // Selects the first matching option only, and none when nothing matches.
     // This updates the current state (_selected), not the default state

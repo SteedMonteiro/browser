@@ -1070,6 +1070,8 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
             if (expect != .string or expect.string.len == 0) return error.InvalidParams;
         }
     };
+    const maybe_tool = std.meta.stringToEnum(Tool, tool_name);
+    try enforceSecretGuard(session, maybe_tool, arguments);
     const started = lp.datetime.milliTimestamp(.boot);
     const journal = &session.diagnostics;
     journal.action_sequence += 1;
@@ -1083,7 +1085,7 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
         journal.active_actor = previous_actor;
     }
     const since = session.diagnostic_cursor;
-    var result = callInner(arena, session, registry, std.meta.stringToEnum(Tool, tool_name), tool_name, arguments, opts) catch |err| {
+    var result = callInner(arena, session, registry, maybe_tool, tool_name, arguments, opts) catch |err| {
         session.recordDiagnostic(.{ .kind = .action, .level = .@"error", .message = errorMessage(err) });
         const reported: ToolResult = .{ .text = errorMessage(err), .is_error = true, .operation_id = operation_id, .actor = journal.active_actor };
         if (session.tool_observer) |observer| observer.onCall(observer.context, tool_name, arguments, &reported, lp.datetime.milliTimestamp(.boot) - started, session.currentFrame());
@@ -1091,7 +1093,7 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
     };
     result.operation_id = operation_id;
     result.actor = journal.active_actor;
-    const tool = std.meta.stringToEnum(Tool, tool_name);
+    const tool = maybe_tool;
     if (tool != .diagnostics and tool != .capabilities and tool != .snapshot) {
         if (arguments) |args| if (args == .object) {
             if (args.object.get("expect")) |expect| {
@@ -1101,7 +1103,6 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
             }
         };
         if (result.verification == null and tool != null and tool.?.reportsPageState()) result.verification = .{ .status = .dispatched };
-        session.recordDiagnostic(.{ .kind = .action, .level = if (result.is_error) .@"error" else .debug, .message = if (result.is_error) result.text else tool_name, .durationMs = lp.datetime.milliTimestamp(.boot) - started });
     }
     if (journal.enabled) {
         const batch = journal.read(arena, .{ .since = @min(since, journal.sequence), .limit = 3, .maxBytes = 2048, .minLevel = .warning }) catch return error.OutOfMemory;
@@ -1122,8 +1123,62 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
         state.verification = result.verification;
         state.diagnostics = result.diagnostics;
     }
+    // Scrub BEFORE diagnostics, tool_observer (traces), and model/MCP return.
+    try scrubToolResult(arena, session, &result);
+    if (tool != .diagnostics and tool != .capabilities and tool != .snapshot) {
+        session.recordDiagnostic(.{ .kind = .action, .level = if (result.is_error) .@"error" else .debug, .message = if (result.is_error) result.text else tool_name, .durationMs = lp.datetime.milliTimestamp(.boot) - started });
+    }
     if (session.tool_observer) |observer| observer.onCall(observer.context, tool_name, arguments, &result, lp.datetime.milliTimestamp(.boot) - started, session.currentFrame());
     return result;
+}
+
+fn enforceSecretGuard(session: *lp.Session, maybe_tool: ?Tool, arguments: ?std.json.Value) ToolError!void {
+    const guard = &session.secret_guard;
+    if (guard.isObservationLocked()) return error.ActionBlocked;
+    const tool = maybe_tool orelse return;
+    const current_url: ?[]const u8 = if (session.currentFrame()) |f| f.url else null;
+    if (guard.isolation_mode) {
+        if (tool == .getEnv) {
+            if (arguments) |args| if (args == .object) {
+                if (args.object.get("name")) |n| {
+                    if (n == .string and n.string.len > 0) return error.ActionBlocked;
+                }
+            };
+        }
+        if (tool == .getCookies) {
+            if (arguments) |args| if (args == .object) {
+                if (args.object.get("includeValues")) |v| {
+                    if (v == .bool and v.bool) return error.ActionBlocked;
+                }
+            };
+        }
+    }
+    if (tool == .evaluate and guard.isSensitiveContext(current_url)) return error.ActionBlocked;
+    if (tool == .screenshot and guard.isVisualSuspended(current_url)) return error.ActionBlocked;
+}
+
+fn scrubToolResult(arena: std.mem.Allocator, session: *lp.Session, result: *ToolResult) error{OutOfMemory}!void {
+    const guard = &session.secret_guard;
+    if (!guard.isolation_mode and guard.secrets.items.len == 0 and guard.state == .idle) return;
+    result.text = try guard.scrubText(arena, result.text);
+    if (result.data_text) |dt| result.data_text = try guard.scrubText(arena, dt);
+    if (result.page_state) |*ps| {
+        ps.url = try guard.scrubText(arena, ps.url);
+        if (ps.title) |t| ps.title = try guard.scrubText(arena, t);
+    }
+    if (result.diagnostics) |*batch| {
+        if (batch.events.len > 0) {
+            const events = try arena.dupe(lp.Diagnostics.Event, batch.events);
+            for (events) |*ev| {
+                ev.message = try guard.scrubText(arena, ev.message);
+                if (ev.stack) |s| ev.stack = try guard.scrubText(arena, s);
+                if (ev.body) |b| ev.body = try guard.scrubText(arena, b);
+                if (ev.url) |u| ev.url = try guard.scrubText(arena, u);
+            }
+            batch.events = events;
+        }
+    }
+    if (result.page_state) |*ps| ps.diagnostics = result.diagnostics;
 }
 
 fn telemetryOutcome(result: ToolError!ToolResult) TelemetryTool.Outcome {
@@ -1289,9 +1344,206 @@ pub fn evalScript(
     registry: *NodeRegistry,
     script: []const u8,
 ) ToolError!ToolResult {
+    const current_url: ?[]const u8 = if (session.currentFrame()) |f| f.url else null;
+    if (session.secret_guard.isSensitiveContext(current_url)) return error.ActionBlocked;
     const z = try arena.dupeSentinel(u8, script, 0);
     const page = try ensurePage(session, registry, null, null);
-    return runEval(arena, page, z, null);
+    var result = try runEval(arena, page, z, null);
+    try scrubToolResult(arena, session, &result);
+    return result;
+}
+
+pub const PrivateCaptureParams = struct {
+    operationId: []const u8,
+    secretRef: []const u8,
+    expectedOrigin: []const u8,
+    triggerSelector: []const u8,
+    sourceKind: enum { dom, network_response } = .dom,
+    captureSelector: ?[]const u8 = null,
+    captureAttribute: ?[]const u8 = null,
+    waitSelector: ?[:0]const u8 = null,
+    urlPattern: ?[]const u8 = null,
+    jsonPath: ?[]const u8 = null,
+    timeoutMs: u32 = 5000,
+};
+
+pub const PrivateCaptureOutcome = struct {
+    captured: bool,
+    status: []const u8,
+    secretRef: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+};
+
+/// Trusted-runtime-only atomic key creation + capture.
+/// Locks observations BEFORE clicking, verifies origin/frame/target, captures
+/// from DOM or private 2xx network body, and registers the secret immediately
+/// in `session.secret_guard` so no observation can ever read it raw.
+pub fn privateCapture(
+    arena: std.mem.Allocator,
+    session: *lp.Session,
+    registry: *NodeRegistry,
+    params: PrivateCaptureParams,
+) ToolError!PrivateCaptureOutcome {
+    const frame = session.currentFrame() orelse return .{
+        .captured = false,
+        .status = "failed_precondition",
+        .reason = "No active document loaded",
+    };
+    const origin = lp.secret_guard.extractOrigin(frame.url) orelse return .{
+        .captured = false,
+        .status = "failed_precondition",
+        .reason = "Active page has no valid HTTP(S) origin",
+    };
+
+    // 1. Verify target element uniquely BEFORE locking or clicking.
+    const trigger_el = Selector.querySelector(frame.document.asNode(), params.triggerSelector, frame) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .captured = false, .status = "failed_precondition", .reason = "Invalid trigger selector" },
+    } orelse return .{
+        .captured = false,
+        .status = "failed_precondition",
+        .reason = "Trigger element not found",
+    };
+    if (trigger_el.isDisabled()) {
+        return .{ .captured = false, .status = "failed_precondition", .reason = "Trigger element is disabled" };
+    }
+
+    // 2. Lock observations & verify origin BEFORE clicking.
+    session.secret_guard.beginPrivateOp(params.operationId, params.expectedOrigin, frame.url, frame._frame_id) catch |err| return switch (err) {
+        error.OriginMismatch => .{ .captured = false, .status = "failed_precondition", .origin = origin, .reason = "Active origin does not match expectedOrigin" },
+        error.PrivateOpAlreadyActive => .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Another private operation is already active" },
+        error.UncertainStateBlocked => .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Previous capture outcome is uncertain; reconcile before creating another key" },
+        error.OutOfMemory => error.OutOfMemory,
+    };
+
+    if (params.sourceKind == .network_response) {
+        session.secret_guard.armNetworkCapture(params.urlPattern orelse "", params.expectedOrigin) catch {
+            session.secret_guard.abortBeforeEffect(params.operationId);
+            return error.OutOfMemory;
+        };
+    }
+
+    // 3. Execute trigger click inside the locked context.
+    const scope = beginAction(session);
+    lp.actions.click(trigger_el.asNode(), frame) catch {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Trigger action failed; outcome may be uncertain" };
+    };
+    awaitQueuedNavigation(session, scope.frame orelse frame) catch {};
+
+    // 4. Wait for secret source (DOM selector or network response).
+    const active_frame = session.currentFrame() orelse {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Frame lost after trigger action" };
+    };
+    if (!lp.secret_guard.originMatches(active_frame.url, params.expectedOrigin)) {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Origin changed during private capture" };
+    }
+
+    var captured_raw: ?[]const u8 = null;
+    switch (params.sourceKind) {
+        .dom => {
+            const sel = params.captureSelector orelse {
+                session.secret_guard.failPrivateOpUncertain(params.operationId);
+                return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Missing captureSelector for DOM capture" };
+            };
+            if (params.waitSelector) |ws| {
+                _ = lp.actions.waitForSelector(ws, params.timeoutMs, active_frame._frame_id, session) catch {};
+            } else {
+                const z_sel = try arena.dupeSentinel(u8, sel, 0);
+                _ = lp.actions.waitForSelector(z_sel, params.timeoutMs, active_frame._frame_id, session) catch {};
+            }
+            const cur = session.currentFrame() orelse active_frame;
+            if (Selector.querySelector(cur.document.asNode(), sel, cur) catch null) |el| {
+                captured_raw = extractSecretFromElement(arena, el, cur, params.captureAttribute) catch null;
+            }
+        },
+        .network_response => {
+            const deadline = lp.datetime.milliTimestamp(.boot) + params.timeoutMs;
+            while (lp.datetime.milliTimestamp(.boot) < deadline) {
+                if (try session.secret_guard.takePrivateNetworkBody(arena)) |body| {
+                    captured_raw = extractJsonPathValue(arena, body, params.jsonPath orelse "") catch null;
+                    break;
+                }
+                _ = session.idleSlice();
+            }
+            if (captured_raw == null) {
+                if (try session.secret_guard.takePrivateNetworkBody(arena)) |body| {
+                    captured_raw = extractJsonPathValue(arena, body, params.jsonPath orelse "") catch null;
+                }
+            }
+        },
+    }
+
+    const raw = captured_raw orelse {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Secret value could not be captured after action; observations stay locked" };
+    };
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (trimmed.len == 0) {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return .{ .captured = false, .status = "uncertain", .origin = origin, .reason = "Captured secret value was empty; observations stay locked" };
+    }
+
+    // 5. Register secret IMMEDIATELY in session guard before returning to trusted runtime.
+    session.secret_guard.registerSecret(params.secretRef, trimmed, params.expectedOrigin) catch {
+        session.secret_guard.failPrivateOpUncertain(params.operationId);
+        return error.OutOfMemory;
+    };
+    _ = registry;
+
+    return .{
+        .captured = true,
+        .status = "captured",
+        .secretRef = params.secretRef,
+        .value = trimmed,
+        .origin = origin,
+    };
+}
+
+fn extractSecretFromElement(arena: std.mem.Allocator, el: *Element, frame: *lp.Frame, attr: ?[]const u8) !?[]const u8 {
+    if (attr) |a| {
+        if (std.mem.eql(u8, a, "value")) {
+            if (el.is(Element.Html.Input)) |input| return try arena.dupe(u8, input.getValue());
+            if (el.is(Element.Html.TextArea)) |ta| return try arena.dupe(u8, ta.getValue());
+        }
+        if (std.mem.eql(u8, a, "textContent")) {
+            return try el.asNode().getTextContentAlloc(arena);
+        }
+        if (try el.getAttribute(lp.String.wrap(a), frame)) |val| {
+            return try arena.dupe(u8, val.str());
+        }
+        return null;
+    }
+    if (el.is(Element.Html.Input)) |input| {
+        const v = input.getValue();
+        if (v.len > 0) return try arena.dupe(u8, v);
+    }
+    if (el.is(Element.Html.TextArea)) |ta| {
+        const v = ta.getValue();
+        if (v.len > 0) return try arena.dupe(u8, v);
+    }
+    return try el.asNode().getTextContentAlloc(arena);
+}
+
+fn extractJsonPathValue(arena: std.mem.Allocator, body: []const u8, path: []const u8) !?[]const u8 {
+    const trimmed = std.mem.trim(u8, body, &std.ascii.whitespace);
+    if (path.len == 0) return trimmed;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return null;
+    var cur = parsed;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (cur != .object) return null;
+        cur = cur.object.get(seg) orelse return null;
+    }
+    return switch (cur) {
+        .string => |s| s,
+        else => null,
+    };
 }
 
 /// Schema-driven extraction. The schema is parsed in Zig so a syntax error
@@ -2819,7 +3071,7 @@ pub fn execCapabilities(arena: std.mem.Allocator, session: *lp.Session) ToolErro
         .diagnostics = .{ .enabled = session.diagnostics.enabled, .capacity = lp.Diagnostics.capacity, .nonDestructive = true, .correlation = "temporal", .responseBodies = "sanitized JSON error responses, explicit includeBodies only", .sourceMaps = false, .backendLogs = "reportDiagnostic accepts explicitly connected application/backend incidents" },
         .resources = session.load_resources,
         .rendering = .{ .mode = "native-css-approximation", .pixelAccurate = false, .geometry = "renderless approximations", .unsupported = &[_][]const u8{ "raster images", "network fonts", "pseudo-elements", "CSS transforms/gradients/shadows/filters", "animations", "browser-accurate hit testing" } },
-        .devtools = .{ .Log = "enable/disable only; no entry collection", .Audits = "enable/disable only; no issue collection", .CSS = "enable only", .Performance = "enable/disable only; no profiling", .Debugger = false },
+        .devtools = .{ .Log = "enable/disable only; no entry collection", .Audits = "enable/disable only; no issue collection", .CSS = "enable only", .Performance = "enable/disable only; no profiling", .Debugger = "CDP conditional breakpoints, paused frames, evaluation, resume/steps and exceptions; network transport remains live" },
         .verification = "Only the requested selector/predicate is verified; a dispatched action alone proves no application outcome.",
     });
 }

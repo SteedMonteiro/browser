@@ -57,7 +57,7 @@ try {
       const sources = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root });
       if (sources.status !== 0) throw new Error('Cannot enumerate corresponding browser source');
       const outputPrefix = relative(root, output) + '/';
-      const sourceFiles = sources.stdout.toString().split('\0').filter(path => path && !path.startsWith(outputPrefix) && !path.startsWith('qa-dist/'));
+      const sourceFiles = sources.stdout.toString().split('\0').filter(path => path && !path.startsWith(outputPrefix) && !path.startsWith('qa-dist/') && !path.split('/').includes('.DS_Store'));
       const archive = spawnSync('tar', ['--null', '-T', '-', '-czf', join(stage, 'source.tar.gz')], { cwd: root, input: Buffer.from(sourceFiles.join('\0') + '\0') });
       if (archive.status !== 0) throw new Error(`Cannot archive corresponding browser source: ${archive.stderr}`);
       const version = run(join(stage, 'lightpanda'), ['version'], true);
@@ -68,6 +68,7 @@ try {
         arch: process.arch,
         version,
         rendering: 'native-css',
+        debugger: {revision: 'qa-agent-debug-3-uncaught', pauseTransport: true, conditionalBreakpoints: true, steps: true, exceptionPause: true, exceptionPauseModes: ['none', 'uncaught', 'all']},
         formats: ['png', 'mp4', 'webm', 'gif'],
         build: values['skip-build'] ? 'existing' : 'release-fast',
         source,

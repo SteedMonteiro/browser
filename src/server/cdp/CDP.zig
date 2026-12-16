@@ -127,6 +127,49 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
     errdefer self.link.deinit();
 
     try self.browser.init(app, .{ .env = .{ .with_inspector = true } });
+    self.browser.env.inspector.?.pause_context = self;
+    self.browser.env.inspector.?.on_pause = runInspectorPause;
+}
+
+// The network thread keeps framing commands into the inbox. Only inspector
+// commands run reentrantly: page teardown/navigation must wait for JS to unwind.
+fn runInspectorPause(ctx: *anyopaque) void {
+    const self: *CDP = @ptrCast(@alignCast(ctx));
+    const client = &self.browser.http_client;
+    const driver = client.driver orelse return;
+    const inspector = self.browser.env.inspector.?;
+    while (inspector.paused and !self.browser.env.terminatePending()) {
+        if (driver.inbox.pop()) |msg| {
+            defer msg.deinit();
+            switch (msg.payload) {
+                .cdp => |*c| {
+                    if (std.mem.startsWith(u8, c.input.method, "Debugger.") or
+                        std.mem.eql(u8, c.input.method, "LP.debugCapabilities") or
+                        std.mem.eql(u8, c.input.method, "LP.readDiagnostics") or
+                        std.mem.eql(u8, c.input.method, "Runtime.getProperties") or
+                        std.mem.eql(u8, c.input.method, "Runtime.releaseObject") or
+                        std.mem.eql(u8, c.input.method, "Runtime.releaseObjectGroup"))
+                    {
+                        self.onMessage(c) catch |err| log.err(.cdp, "paused dispatch", .{ .err = err });
+                    } else {
+                        self.sendJSON(.{ .id = c.input.id, .sessionId = c.input.sessionId, .@"error" = .{ .code = -32000, .message = "Command unavailable while JavaScript is paused; resume first" } }, .{}) catch {};
+                    }
+                },
+                .ping => |body| driver.onPing(body),
+                .close, .disconnect, .quit => {
+                    self.browser.env.requestTerminate();
+                    break;
+                },
+                else => {},
+            }
+        } else {
+            // curl_multi_wakeup is called by the server when the inbox changes.
+            // Do not perform HTTP completions or run page tasks on this stack.
+            client.heartbeat.enterWait();
+            defer client.heartbeat.exitWait();
+            client.handles.poll(&.{}, 1000) catch break;
+        }
+    }
 }
 
 pub fn deinit(self: *CDP) void {
@@ -159,8 +202,8 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
         return;
     }
 
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
     return self.dispatchParsed(arena.allocator(), .{ .cdp = self }, c.raw, c.input);
 }
 
@@ -1413,7 +1456,7 @@ pub const BrowserContext = struct {
         env.inspector_control_session = self.session;
         defer env.inspector_control_session = previous;
         inspector_session.send(cmd.input.json);
-        env.runMicrotasks();
+        if (!env.inspector.?.in_pause_loop) env.runMicrotasks();
     }
 
     // This is hacky x 2. First, we create the JSON payload by gluing the

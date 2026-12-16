@@ -346,7 +346,8 @@ fn formatRejection(self: *Runtime, context: *const v8.Context, reason: *const v8
     const value = self.errorMessage(context, reason) orelse reason;
     const text = self.valueToString(self.call_arena.allocator(), context, value) catch
         return try self.dupeError("script failed");
-    return try self.dupeError(text);
+    const safe = self.session.secret_guard.scrubText(self.call_arena.allocator(), text) catch return error.OutOfMemory;
+    return try self.dupeError(safe);
 }
 
 /// The `.message` of a thrown Error (a string), or null when `reason` is not an
@@ -713,15 +714,20 @@ fn invokeConsole(self: *Runtime, method: ConsoleMethod, info: *const v8.Function
 }
 
 fn writeConsoleLine(self: *Runtime, method: ConsoleMethod, line: []const u8) void {
+    // Scrub BEFORE notifying any console_observer or streaming to sink/stdout/stderr.
+    if (self.session.secret_guard.isObservationLocked()) return;
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena.deinit();
+    const safe_line = self.session.secret_guard.scrubText(arena.allocator(), line) catch "[redacted]";
     if (self.console_observer) |obs| obs.notify(obs.context);
     if (self.console_sink) |sink| {
-        sink.print("{s}\n", .{line}) catch {};
+        sink.print("{s}\n", .{safe_line}) catch {};
         return;
     }
     var buf: [4096]u8 = undefined;
     const file = if (method.writesStderr()) std.Io.File.stderr() else std.Io.File.stdout();
     var writer = file.writerStreaming(lp.io, &buf);
-    writer.interface.print("{s}\n", .{line}) catch return;
+    writer.interface.print("{s}\n", .{safe_line}) catch return;
     writer.interface.flush() catch return;
 }
 
@@ -936,13 +942,14 @@ fn formatCaught(
     const arena = self.call_arena.allocator();
     if (v8.v8__TryCatch__StackTrace(try_catch, context)) |stack_value| {
         const stack = self.valueToString(arena, context, stack_value) catch "";
-        if (stack.len > 0) return stack;
+        if (stack.len > 0) return self.session.secret_guard.scrubText(arena, stack) catch return error.OutOfMemory;
     }
 
     const exception = if (v8.v8__TryCatch__Exception(try_catch)) |exception_value|
         self.valueToString(arena, context, exception_value) catch fallback
     else
         fallback;
+    const safe_exception = self.session.secret_guard.scrubText(arena, exception) catch return error.OutOfMemory;
 
     const line: ?u32 = blk: {
         const msg = v8.v8__TryCatch__Message(try_catch) orelse break :blk null;
@@ -950,9 +957,9 @@ fn formatCaught(
         break :blk if (n < 0) null else @as(u32, @intCast(n));
     };
     if (line) |n| {
-        return arena.print("line {d}: {s}", .{ n, exception }) catch return error.OutOfMemory;
+        return arena.print("line {d}: {s}", .{ n, safe_exception }) catch return error.OutOfMemory;
     }
-    return try self.dupeError(exception);
+    return try self.dupeError(safe_exception);
 }
 
 fn valueToString(
@@ -1617,4 +1624,46 @@ test "agent script runtime: top-level await runs in an async wrapper" {
         \\return x + 2;
     );
     try testing.expectString("42\n", sink.written());
+}
+
+test "agent script runtime: secret guard scrubs console stream and thrown errors before delivery" {
+    const guard_alloc = testing.test_session.secret_guard.allocator;
+    defer {
+        testing.test_session.secret_guard.deinit();
+        testing.test_session.secret_guard = lp.secret_guard.SessionSecretGuard.init(guard_alloc);
+    }
+
+    try testing.test_session.secret_guard.registerSecret("sec_stream", "lp_sec_test_StreamKey554433", null);
+    testing.test_session.secret_guard.isolation_mode = true;
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    runtime.console_sink = &sink.writer;
+
+    var notified: usize = 0;
+    const Obs = struct {
+        fn notify(ctx: *anyopaque) void {
+            const c: *usize = @ptrCast(@alignCast(ctx));
+            c.* += 1;
+        }
+    };
+    runtime.console_observer = .{ .context = &notified, .notify = Obs.notify };
+
+    // Console output and returned value must scrub registered secrets before observer/sink.
+    const err_msg = (try runtime.runSource(
+        \\console.log("leaked", "lp_sec_test_StreamKey554433");
+        \\throw new Error("boom lp_sec_test_StreamKey554433");
+    , "agent-runtime-secret-test.js")).?;
+
+    try testing.expect(notified == 1);
+    try testing.expect(std.mem.find(u8, sink.written(), "lp_sec_test_StreamKey554433") == null);
+    try testing.expect(std.mem.find(u8, sink.written(), "[REDACTED:sec_stream]") != null);
+    try testing.expect(std.mem.find(u8, err_msg, "lp_sec_test_StreamKey554433") == null);
+    try testing.expect(std.mem.find(u8, err_msg, "[REDACTED:sec_stream]") != null);
 }

@@ -3554,6 +3554,9 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
                     try self.addElementIdWithMaps(id_maps, el, id);
                 }
                 if (rootIsConnected(root)) {
+                    // Foreign-content elements are not always reported by the
+                    // HTML parser's ready callback when their tag closes.
+                    if (el.is(Element.Svg.Graphics.Use) != null) resource_load.svgUse(self, el);
                     // Build.connected, parser side (JS side is in nodeIsReady).
                     // Called here, not on pop, so void elements get it too.
                     // The document may have no frame (DOMParser).
@@ -3658,6 +3661,11 @@ pub fn attributeChange(self: *Frame, element: *Element, name: String, value: Str
     _ = Element.Build.call(element, "attributeChange", .{ element, name, value, self }) catch |err| {
         log.err(.bug, "build.attributeChange", .{ .tag = element.getTag(), .name = name, .value = value, .err = err, .type = self._type, .url = self.url });
     };
+    if (name.eqlSlice("href") or name.eqlSlice("xlink:href")) {
+        if (element.is(Element.Svg.Graphics.Use) != null and element.asNode().isConnected()) {
+            if (element.ownerFrame(self)) |owner| resource_load.svgUse(owner, element);
+        }
+    }
 
     Element.Html.Custom.enqueueAttributeChangedCallbackOnElement(element, name, old_value, value, null, self);
     if (self._form_associated.items.len != 0) {
@@ -3697,6 +3705,9 @@ pub fn attributeRemove(self: *Frame, element: *Element, name: String, old_value:
     _ = Element.Build.call(element, "attributeRemove", .{ element, name, self }) catch |err| {
         log.err(.bug, "build.attributeRemove", .{ .tag = element.getTag(), .name = name, .err = err, .type = self._type, .url = self.url });
     };
+    if (name.eqlSlice("href") and element.is(Element.Svg.Graphics.Use) != null and element.asNode().isConnected()) {
+        if (element.ownerFrame(self)) |owner| resource_load.svgUse(owner, element);
+    }
 
     Element.Html.Custom.enqueueAttributeChangedCallbackOnElement(element, name, old_value, null, null, self);
     if (self._form_associated.items.len != 0) {
@@ -3871,7 +3882,9 @@ fn nodeIsReady(self: *Frame, comptime from_parser: bool, node: *Node) !void {
         }
     }
 
-    if (node.is(Element.Html.Script)) |script| {
+    if (node.is(Element.Svg.Graphics.Use)) |use| {
+        if (node.ownerFrame(self)) |owner| resource_load.svgUse(owner, use.asElement());
+    } else if (node.is(Element.Html.Script)) |script| {
         if ((comptime from_parser == false) and script._src.len == 0) {
             // Script was added via JavaScript without a src attribute.
             // Only skip if it has no inline content either — scripts with

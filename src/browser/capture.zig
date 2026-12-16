@@ -25,8 +25,12 @@ const CaptureStyle = @import("CaptureStyle.zig");
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 const CSS = @import("webapi/CSS.zig");
+const CssParser = @import("css/Parser.zig");
+const TreeWalker = @import("webapi/TreeWalker.zig");
 const Slot = @import("webapi/element/html/Slot.zig");
 const URL = @import("URL.zig");
+const dump = @import("dump.zig");
+const Attribute = @import("webapi/element/Attribute.zig");
 
 // C ABI mirrored in rust/render/scene.rs. Parents precede children; 0 is
 // a synthetic document root. kind: 0 element, 1 text, 2 serialized SVG.
@@ -46,6 +50,66 @@ pub const Box = extern struct {
 };
 
 pub const Snapshot = struct { boxes: []const Box, elements: []const ?*Element };
+
+// Inline only resolved paint properties on the export, never on the live DOM.
+// Geometry, URLs, definitions and every unrelated declaration remain intact.
+fn formatSvgElement(el: *Element, writer: *std.Io.Writer, frame: *Frame) error{ WriteFailed, OutOfMemory }!void {
+    if (el._type != .svg) return el.format(writer);
+    const arena = frame.local_arena;
+    var style: std.Io.Writer.Allocating = .init(arena);
+    // usvg's tokenizer stops on a leading empty declaration. Serialize the
+    // parsed inline list, replacing paint declarations with their resolved
+    // values below rather than leaving duplicate !important declarations.
+    if (el.getAttributeInterned("style")) |raw| {
+        var declarations = CssParser.parseDeclarationsList(raw);
+        declarations: while (declarations.next()) |declaration| {
+            inline for (.{ "color", "fill", "stroke", "stop-color", "flood-color", "lighting-color" }) |name| {
+                if (std.ascii.eqlIgnoreCase(declaration.name, name)) continue :declarations;
+            }
+            try style.writer.print("{s}:{s}{s};", .{ declaration.name, declaration.value, if (declaration.important) "!important" else "" });
+        }
+    }
+    const color = try frame._style_manager.svgPaintValue(el, "color", arena);
+    inline for (.{ "color", "fill", "stroke", "stop-color", "flood-color", "lighting-color" }) |name| {
+        const raw = try frame._style_manager.svgPaintValue(el, name, arena);
+        const value = if (std.ascii.eqlIgnoreCase(raw, "currentcolor")) color else raw;
+        try style.writer.print("{s}:{s}!important;", .{ name, value });
+    }
+    try writer.writeByte('<');
+    try writer.writeAll(el.getTagNameDump());
+    const is_use = el.is(Element.Svg.Graphics.Use) != null;
+    for (el._attributes.entries()) |*attr| {
+        if (std.ascii.eqlIgnoreCase(attr.name(), "style")) continue;
+        if (is_use and std.mem.eql(u8, attr.name(), "xlink:href")) {
+            if (el.getAttributeInterned("href") == null) {
+                const href: Attribute = .{ ._name = .wrap("href"), ._value = .wrap(attr.value()), ._element = null };
+                try writer.print(" {f}", .{href});
+            }
+            continue;
+        }
+        try writer.print(" {f}", .{attr});
+    }
+    const attribute: Attribute = .{ ._name = .wrap("style"), ._value = .wrap(style.written()), ._element = null };
+    try writer.print(" {f}>", .{attribute});
+}
+
+fn appendSvgSprites(arena: std.mem.Allocator, frame: *Frame, svg: *Element, declarations: *std.ArrayList(CaptureStyle.Declaration)) !void {
+    if (frame.page.svg_sprites.count() == 0) return;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var walker = TreeWalker.FullExcludeSelf.init(svg.asNode(), .{});
+    while (walker.next()) |node| {
+        const use = node.is(Element.Svg.Graphics.Use) orelse continue;
+        const href = use.asElement().svgAnchorHref() orelse continue;
+        const url = Frame.resource_load.svgSpriteUrl(frame, arena, href) orelse continue;
+        const sprite = (frame.page.svg_sprites.get(url) orelse continue) orelse continue;
+        const path = URL.stripFragment(href);
+        const entry = try seen.getOrPut(arena, path);
+        if (entry.found_existing) continue;
+        const name = try arena.print("-lp-svg-sprite:{s}", .{path});
+        try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = sprite.ptr, .value_len = sprite.len });
+        if (seen.count() == 32) break;
+    }
+}
 
 pub fn collect(arena: std.mem.Allocator, state: RenderTree.State, frame: *Frame) ![]const Box {
     return (try snapshotInner(arena, state, frame, true)).boxes;
@@ -95,12 +159,19 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 var text: []const u8 = "";
                 var kind: u32 = 0;
                 var replaced = false;
+                var menu_select: ?*Element.Html.Select = null;
                 if (el.getTag() == .svg) {
                     var aw: std.Io.Writer.Allocating = .init(arena);
-                    try el.getOuterHTML(&aw.writer, owner);
+                    try dump.deep(el.asNode(), .{ .shadow = .skip, .format_element = formatSvgElement }, &aw.writer, owner);
                     text = aw.written();
                     kind = 2;
                     replaced = true;
+                } else if (el.is(Element.Html.Select)) |select| {
+                    if (select.isMenuList()) {
+                        text = select.selectedLabel(owner);
+                        menu_select = select;
+                        replaced = true;
+                    }
                 } else if (el.is(Element.Html.Input)) |input| {
                     text = input.getRedactedValue();
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
@@ -108,6 +179,10 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 } else if (el.is(Element.Html.TextArea)) |area| {
                     text = area.getValue();
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
+                    replaced = true;
+                } else if (el.is(Element.Html.Canvas)) |canvas| {
+                    text = try canvas.capturePng(arena);
+                    kind = 3;
                     replaced = true;
                 } else if (el.is(Element.Html.Image)) |image| {
                     if (owner.page.image_data.get(image)) |data| {
@@ -118,6 +193,13 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 }
                 // SVG and replaced-element dimensions often live in attributes.
                 var attrs: std.ArrayList(CaptureStyle.Declaration) = .empty;
+                if (include_frames and kind == 2) try appendSvgSprites(arena, owner, el, &attrs);
+                if (menu_select) |select| {
+                    const menu_state = if (el.isDisabled()) "disabled" else "enabled";
+                    try attrs.append(arena, .{ .name = "-lp-select-menu", .name_len = "-lp-select-menu".len, .value = menu_state.ptr, .value_len = menu_state.len });
+                    const labels = try select.captureLabels(owner, arena);
+                    try attrs.append(arena, .{ .name = "-lp-select-labels", .name_len = "-lp-select-labels".len, .value = labels.ptr, .value_len = labels.len });
+                }
                 if (replaced) inline for (.{ "width", "height" }) |name| {
                     if (el.getAttributeInterned(name)) |value| try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
                 };
@@ -127,6 +209,12 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                             const value = try arena.print("{d}px", .{size});
                             try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
                         }
+                    }
+                }
+                if (el.is(Element.Html.Canvas)) |canvas| {
+                    inline for (.{ "-lp-natural-width", "-lp-natural-height" }, .{ canvas.getWidth(), canvas.getHeight() }) |name, size| {
+                        const value = try arena.print("{d}px", .{size});
+                        try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
                     }
                 }
                 if (el.getTag() == .a) if (el.getAttributeInterned("href")) |href| {

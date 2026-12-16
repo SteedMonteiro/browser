@@ -28,6 +28,8 @@ const Template = @import("webapi/element/html/Template.zig");
 
 pub const Opts = struct {
     with_base: bool = false,
+    // Capture-only serialization; ordinary DOM serialization stays verbatim.
+    format_element: ?*const fn (*Node.Element, *std.Io.Writer, *Frame) Error!void = null,
     with_frames: bool = false,
     strip: Opts.Strip = .{},
     shadow: Opts.Shadow = .rendered,
@@ -285,7 +287,9 @@ const Walk = struct {
                     }
                 }
 
-                try el.format(writer);
+                if (opts.format_element) |format_element| {
+                    try format_element(el, writer, frame);
+                } else try el.format(writer);
 
                 if (opts.shadow == .rendered) {
                     if (el.is(Slot)) |slot| {

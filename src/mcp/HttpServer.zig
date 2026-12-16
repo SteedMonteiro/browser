@@ -56,6 +56,7 @@ const Job = struct {
     body: []const u8,
     peer_id: []const u8 = Server.default_session_id,
     events: bool = false,
+    trusted_runtime: bool = false,
     since: ?u64 = null,
     status: std.http.Status = .ok,
     /// Where the worker writes the response. The connection thread owns the
@@ -177,17 +178,40 @@ listener_ready: std.Io.Event = .unset,
 listener_error: ?anyerror = null,
 /// Backs minted session ids (`s1`, `s2`, …).
 session_seq: u32 = 0,
+/// Per-launch internal bearer token loaded from `LIGHTPANDA_INTERNAL_AUTH_TOKEN`
+/// (immediately unset from process env so no child/tool can read it).
+internal_auth_token: ?[]u8 = null,
 worker_wg: lp.WaitGroup = .{},
+
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+fn takeInternalAuthToken(allocator: std.mem.Allocator) !?[]u8 {
+    const raw = std.c.getenv("LIGHTPANDA_INTERNAL_AUTH_TOKEN") orelse return null;
+    const slice = std.mem.span(raw);
+    if (slice.len == 0) {
+        _ = unsetenv("LIGHTPANDA_INTERNAL_AUTH_TOKEN");
+        return null;
+    }
+    const copy = try allocator.dupe(u8, slice);
+    _ = unsetenv("LIGHTPANDA_INTERNAL_AUTH_TOKEN");
+    return copy;
+}
 
 /// Create the server and start the default session. Returns once that
 /// session is up (or errors if it failed to initialize).
 pub fn init(allocator: std.mem.Allocator, app: *App) !*HttpServer {
     const self = try allocator.create(HttpServer);
     errdefer allocator.destroy(self);
+    const auth_token = try takeInternalAuthToken(allocator);
+    errdefer if (auth_token) |t| {
+        std.crypto.secureZero(u8, t);
+        allocator.free(t);
+    };
     self.* = .{
         .allocator = allocator,
         .app = app,
         .session_timeout_ms = app.config.httpSessionTimeout(),
+        .internal_auth_token = auth_token,
     };
     errdefer self.workers.deinit(allocator);
 
@@ -253,6 +277,10 @@ pub fn deinit(self: *HttpServer) void {
     while (reaped.next()) |id| self.allocator.free(id.*);
     self.reaped.deinit(self.allocator);
     self.conns.deinit(self.allocator);
+    if (self.internal_auth_token) |t| {
+        std.crypto.secureZero(u8, t);
+        self.allocator.free(t);
+    }
     self.allocator.destroy(self);
 }
 
@@ -587,6 +615,8 @@ fn runWorker(worker: *Worker, start: ?*Start) void {
 
 fn process(server: *Server, arena: std.mem.Allocator, job: *Job) void {
     server.transport.retarget(job.out);
+    server.trusted_runtime_request = job.trusted_runtime;
+    defer server.trusted_runtime_request = false;
     server.usePeer(job.peer_id) catch {
         job.status = .internal_server_error;
         return;
@@ -741,12 +771,14 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
 
     // Read the headers and keep_alive before the body reader invalidates
     // the head's string memory.
-    const session_id = checkHeaders(arena, request) catch |err| switch (err) {
+    const checked = checkHeaders(arena, request, self.internal_auth_token) catch |err| switch (err) {
+        error.Unauthorized => return request.respond("Unauthorized\n", .{ .status = .unauthorized, .keep_alive = false }),
         error.ForbiddenOrigin => return request.respond("Origin not allowed\n", .{ .status = .forbidden, .keep_alive = false }),
         error.ForbiddenHost => return request.respond("Host not allowed, connect to the MCP endpoint by IP address or localhost\n", .{ .status = .forbidden, .keep_alive = false }),
         error.InvalidSession => return request.respond("Invalid session id\n", .{ .status = .bad_request, .keep_alive = false }),
         else => return err,
     };
+    const session_id = checked.session_id;
     const keep_alive = request.head.keep_alive;
 
     var since: ?u64 = null;
@@ -765,7 +797,7 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
         return request.respond("", .{ .status = .accepted, .keep_alive = keep_alive });
     }
 
-    var job: Job = .{ .body = body, .out = out, .events = method == .GET, .since = since };
+    var job: Job = .{ .body = body, .out = out, .events = method == .GET, .trusted_runtime = checked.trusted_runtime, .since = since };
     const routed = self.submit(arena, target(arena, session_id, body), &job) catch |err| switch (err) {
         error.SessionExpired => return request.respond("Session expired, start a new one\n", .{ .status = .not_found, .keep_alive = keep_alive }),
         else => {
@@ -788,11 +820,28 @@ fn serve(self: *HttpServer, out: *std.Io.Writer, arena: std.mem.Allocator, reque
     });
 }
 
+const CheckedHeaders = struct {
+    session_id: ?[]const u8 = null,
+    trusted_runtime: bool = false,
+};
+
+fn constantTimeBearerMatch(header_value: []const u8, expected_token: []const u8) bool {
+    const prefix = "Bearer ";
+    if (!std.mem.startsWith(u8, header_value, prefix)) return false;
+    const provided = header_value[prefix.len..];
+    if (provided.len != expected_token.len) return false;
+    var diff: u8 = 0;
+    for (provided, expected_token) |a, b| diff |= a ^ b;
+    return diff == 0;
+}
+
 /// One pass over the request headers: duplicate `Mcp-Session-Id` into
-/// `arena` (or null) and enforce the same browser-vector policy as the CDP
-/// handshake (see `cdp.Connection.upgrade`).
-fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request) !?[]const u8 {
+/// `arena` (or null), enforce optional internal bearer auth, and enforce the
+/// same browser-vector policy as the CDP handshake (see `cdp.Connection.upgrade`).
+fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request, internal_auth_token: ?[]const u8) !CheckedHeaders {
     var session_id: ?[]const u8 = null;
+    var auth_ok = internal_auth_token == null;
+    var wants_trusted = false;
     var it = request.iterateHeaders();
     while (it.next()) |header| {
         const key = header.name;
@@ -801,6 +850,12 @@ fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request) !?[
             if (value.len == 0 or value.len > 128) return error.InvalidSession;
             for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidSession;
             session_id = try arena.dupe(u8, value);
+        } else if (std.ascii.eqlIgnoreCase(key, "authorization")) {
+            if (internal_auth_token) |expected| {
+                if (constantTimeBearerMatch(value, expected)) auth_ok = true;
+            }
+        } else if (std.ascii.eqlIgnoreCase(key, "x-lp-trusted-runtime")) {
+            if (std.mem.eql(u8, value, "1")) wants_trusted = true;
         } else if (std.ascii.eqlIgnoreCase(key, "origin")) {
             log.warn(.mcp, "rejected request origin", .{
                 .origin = value[0..@min(value.len, 64)],
@@ -826,7 +881,11 @@ fn checkHeaders(arena: std.mem.Allocator, request: *std.http.Server.Request) !?[
             }
         }
     }
-    return session_id;
+    if (!auth_ok) return error.Unauthorized;
+    return .{
+        .session_id = session_id,
+        .trusted_runtime = wants_trusted and internal_auth_token != null and auth_ok,
+    };
 }
 
 /// `application/json`, case-insensitive, ignoring parameters (`; charset=`).

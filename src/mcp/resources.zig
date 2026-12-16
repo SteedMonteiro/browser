@@ -110,16 +110,21 @@ pub fn handleRead(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
         });
     }
 
+    const session = server.active_session.session;
+    if (session.secret_guard.isObservationLocked()) {
+        return server.sendError(req_id, .InvalidRequest, "Observations are locked during a private secret operation");
+    }
+
     if (uri == .@"mcp://page/diagnostics" or uri == .@"mcp://page/capabilities") {
-        const session = server.active_session.session;
-        const text = if (uri == .@"mcp://page/capabilities")
+        const raw_text = if (uri == .@"mcp://page/capabilities")
             try lp.tools.execCapabilities(arena, session)
         else
             try std.json.Stringify.valueAlloc(arena, try session.diagnostics.read(arena, .{ .minLevel = .warning }), .{ .emit_null_optional_fields = false });
+        const text = try session.secret_guard.scrubText(arena, raw_text);
         return server.sendResult(req_id, .{ .contents = &.{.{ .uri = params.uri, .mimeType = "application/json", .text = text }} });
     }
 
-    const frame = server.active_session.session.currentFrame() orelse {
+    const frame = session.currentFrame() orelse {
         return server.sendError(req_id, .FrameNotLoaded, "Page not loaded");
     };
 
@@ -133,6 +138,22 @@ pub fn handleRead(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
         .@"mcp://page/markdown" => "text/markdown",
         .@"mcp://skill/pandascript", .@"mcp://page/diagnostics", .@"mcp://page/capabilities" => unreachable,
     };
+
+    // When secret isolation or session secrets are active, buffer and scrub
+    // before sending so raw secrets never bypass `tools.call()` via resources/read.
+    if (session.secret_guard.isolation_mode or session.secret_guard.secrets.items.len > 0) {
+        var raw: std.Io.Writer.Allocating = .init(arena);
+        switch (format) {
+            .html => lp.dump.root(frame.document, .{}, &raw.writer, frame) catch {
+                return server.sendError(req_id, .InternalError, "Failed to serialize resource content");
+            },
+            .markdown => lp.markdown.dump(.{ .root = frame.document.asNode() }, .{}, &raw.writer, frame) catch {
+                return server.sendError(req_id, .InternalError, "Failed to serialize resource content");
+            },
+        }
+        const safe = try session.secret_guard.scrubText(arena, try lp.redact.text(arena, raw.written()));
+        return server.sendResult(req_id, .{ .contents = &.{.{ .uri = params.uri, .mimeType = mime_type, .text = safe }} });
+    }
 
     const result: ResourceStreamingResult = .{
         .contents = &.{.{

@@ -486,6 +486,7 @@ dependencies = [
  "parley",
  "png",
  "resvg",
+ "simplecss",
  "skrifa",
  "taffy",
  "tiny-skia",

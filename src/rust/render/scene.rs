@@ -6,18 +6,27 @@ use super::{
     Renderer, Rgb, Sink, LAYOUT_NONE, MAX_RASTER_DIM, MAX_RASTER_PIXELS, RC_ENCODE_FAILED,
     RC_INVALID, RC_NO_RASTER, RC_OK, RC_PANIC, RC_WRITE_REFUSED, RENDER_MEASURE_ONLY,
 };
+use fontique::{Attributes, QueryFamily, QueryStatus};
+use parley::style::FontFamilyName;
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty, TextStyle, WhiteSpaceCollapse,
 };
-use std::{borrow::Cow, os::raw::c_void};
+use skrifa::instance::Size as FontSize;
+use skrifa::{FontRef, MetadataProvider};
+use std::{borrow::Cow, collections::HashMap, os::raw::c_void};
+use taffy::compute::detailed_info::DetailedGridInfo;
 use taffy::geometry::Point;
 use taffy::prelude::*;
 use taffy::style::{BoxSizing, GridAutoTracks, GridTemplateTracks, Overflow};
+use taffy::tree::Cache;
 use tiny_skia::{
     Color, FillRule, GradientStop, IntRect, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
     PixmapPaint, Rect, Shader, SpreadMode, Transform,
 };
+
+mod layout;
+mod svg;
 
 #[repr(C)]
 pub struct Declaration {
@@ -77,7 +86,7 @@ impl Default for Typography {
             underline: false,
             strike: false,
             color: [0, 0, 0, 255],
-            line_height: LineHeight::FontSizeRelative(1.2),
+            line_height: LineHeight::MetricsRelative(1.0),
             spacing: 0.0,
             align: Alignment::Start,
             whitespace: "normal".into(),
@@ -85,6 +94,47 @@ impl Default for Typography {
         }
     }
 }
+impl Typography {
+    fn font_style(&self) -> FontStyle {
+        if self.italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        }
+    }
+
+    fn resolve_normal_line_height(&self, renderer: &mut Renderer) -> LineHeight {
+        let families: Vec<_> = FontFamilyName::parse_css_list(&self.family)
+            .map_while(Result::ok)
+            .collect();
+        let mut query = renderer.fcx.collection.query(&mut renderer.fcx.source_cache);
+        query.set_families(families.iter().map(|name| match name {
+            FontFamilyName::Named(name) => QueryFamily::Named(name),
+            FontFamilyName::Generic(generic) => QueryFamily::Generic(*generic),
+        }));
+        query.set_attributes(Attributes {
+            style: self.font_style(),
+            weight: FontWeight::new(self.weight),
+            ..Default::default()
+        });
+        let mut height = self.line_height;
+        query.matches_with(|matched| {
+            let Ok(font) = FontRef::from_index(matched.blob.as_ref(), matched.index) else {
+                return QueryStatus::Continue;
+            };
+            let variations = matched.synthesis.variation_settings().iter().copied();
+            let location = font.axes().location(variations);
+            let metrics = font.metrics(FontSize::new(self.size), &location);
+            // Blink rounds the three vertical font metrics separately in CSS
+            // pixels. Shape using that spacing before applying capture scale.
+            let spacing = metrics.ascent.round() + (-metrics.descent).round() + metrics.leading.round();
+            height = LineHeight::Absolute(spacing.max(0.0));
+            QueryStatus::Stop
+        });
+        height
+    }
+}
+
 #[derive(Clone)]
 struct Visual {
     text: Typography,
@@ -99,7 +149,7 @@ struct Visual {
     radius: [f32; 4],
     opacity: f32,
     visible: bool,
-    z: i32,
+    z: Option<i32>,
 }
 impl Default for Visual {
     fn default() -> Self {
@@ -116,7 +166,7 @@ impl Default for Visual {
             radius: [0.0; 4],
             opacity: 1.0,
             visible: true,
-            z: 0,
+            z: None,
         }
     }
 }
@@ -129,6 +179,7 @@ struct Node<'a> {
     atomic_inline: bool,
     text_background: Option<usize>,
     fixed: bool,
+    positioned: bool,
     frame_fixed: bool,
     scroll_x: f32,
     scroll_y: f32,
@@ -137,6 +188,10 @@ struct Node<'a> {
     tag: &'a str,
     text: &'a str,
     image: &'a [u8],
+    svg_sprites: Vec<(&'a str, &'a str)>,
+    menu_select: bool,
+    select_labels: &'a str,
+    select_indicator: bool,
     href: &'a str,
     viewport: Size<f32>,
     root_font: f32,
@@ -151,6 +206,25 @@ struct Gradient {
 }
 fn css_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
+// The SVG parser's CSS subset does not support :root. Seed the detached
+// document with a presentation attribute, whose priority stays below its own
+// CSS and inline styles, and leave an explicit root color untouched.
+fn svg_with_inherited_color(xml: &str, color: [u8; 4]) -> Cow<'_, str> {
+    let Ok(document) = resvg::usvg::roxmltree::Document::parse(xml) else { return Cow::Borrowed(xml) };
+    let root = document.root_element();
+    if root.attribute("color").is_some() { return Cow::Borrowed(xml); }
+    let start = root.range().start;
+    let Some(end) = xml[start + 1..].find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>') else {
+        return Cow::Borrowed(xml);
+    };
+    let offset = start + 1 + end;
+    let mut result = String::with_capacity(xml.len() + 20);
+    result.push_str(&xml[..offset]);
+    result.push_str(&format!(" color=\"#{:02x}{:02x}{:02x}\"", color[0], color[1], color[2]));
+    result.push_str(&xml[offset..]);
+    Cow::Owned(result)
 }
 
 fn gradient_stop(part: &str) -> Option<(&str, Option<f32>)> {
@@ -323,28 +397,35 @@ fn length(v: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<String> 
         }
         return Some(format!("{minimum}px"));
     }
-    if let Some(expression) = v.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
-        let (left, operator, right) = split_calc_expression(expression)?;
-        let left = px(left, font, root, viewport)?;
-        let right = px(right, font, root, viewport)?;
-        let result = if operator == b'+' { left + right } else { left - right };
-        return (result.is_finite() && result.abs() <= 1_000_000.0).then(|| format!("{result}px"));
+    if let Some(expression) = calc_expression(v) {
+        let value = calc_sum(expression, font, root, viewport, 0)?;
+        return (value.fraction == 0.0).then(|| format!("{}px", value.pixels));
     }
-    for (unit, factor) in [
-        ("rem", root),
-        ("em", font),
-        ("vw", viewport.width / 100.0),
-        ("vh", viewport.height / 100.0),
-        ("vmin", viewport.width.min(viewport.height) / 100.0),
-        ("vmax", viewport.width.max(viewport.height) / 100.0),
-        ("pt", 96.0 / 72.0),
-        ("in", 96.0),
-        ("cm", 96.0 / 2.54),
-        ("mm", 96.0 / 25.4),
-    ] {
-        if let Some(n) = v.strip_suffix(unit).and_then(|s| s.parse::<f32>().ok()) {
-            return n.is_finite().then(|| format!("{}px", n * factor));
+    let numeric = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    // Headless viewports have no collapsible browser chrome, so all four
+    // viewport sizes refer to the current document viewport.
+    let factor = match &v[numeric.len()..] {
+        "rem" => Some(f64::from(root)),
+        "em" => Some(f64::from(font)),
+        "vw" | "svw" | "lvw" | "dvw" => Some(f64::from(viewport.width) / 100.0),
+        "vh" | "svh" | "lvh" | "dvh" => Some(f64::from(viewport.height) / 100.0),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => {
+            Some(f64::from(viewport.width.min(viewport.height)) / 100.0)
         }
+        "vmax" | "svmax" | "lvmax" | "dvmax" => {
+            Some(f64::from(viewport.width.max(viewport.height)) / 100.0)
+        }
+        "pt" => Some(96.0 / 72.0),
+        "in" => Some(96.0),
+        "cm" => Some(96.0 / 2.54),
+        "mm" => Some(96.0 / 25.4),
+        _ => None,
+    };
+    if let Some(value) = factor
+        .zip(number(numeric))
+        .map(|(factor, n)| (f64::from(n) * factor) as f32)
+    {
+        return value.is_finite().then(|| format!("{value}px"));
     }
     if let Ok(n) = v.parse::<f32>() {
         return n.is_finite().then(|| format!("{n}px"));
@@ -374,24 +455,110 @@ fn split_math_arguments(value: &str) -> Option<Vec<&str>> {
     (!arguments.iter().any(|argument| argument.trim().is_empty())).then_some(arguments)
 }
 
-fn split_calc_expression(value: &str) -> Option<(&str, u8, &str)> {
-    let mut depth = 0_u32;
-    for (index, byte) in value.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' => depth = depth.checked_sub(1)?,
-            b'+' | b'-' if depth == 0 && index > 0 => {
-                let left = value[..index].trim();
-                let right = value[index + 1..].trim();
-                if left.is_empty() || right.is_empty() {
-                    return None;
-                }
-                return Some((left, byte, right));
-            }
-            _ => {}
+#[derive(Clone, Copy)]
+struct CalcLength {
+    pixels: f32,
+    fraction: f32,
+}
+
+struct LayoutCalculation {
+    length: CalcLength,
+    allow_negative: bool,
+}
+
+#[derive(Default)]
+struct LayoutCalculations(Vec<LayoutCalculation>);
+
+impl LayoutCalculations {
+    fn insert(&mut self, length: CalcLength, allow_negative: bool) -> *const () {
+        self.0.push(LayoutCalculation {
+            length,
+            allow_negative,
+        });
+        // Taffy reserves three low bits of each opaque, nonzero calc handle.
+        // Store a one-based index so moving the vector cannot invalidate it.
+        std::ptr::without_provenance(self.0.len() << 3)
+    }
+
+    fn resolve(&self, handle: *const (), basis: f32) -> f32 {
+        let value = &self.0[(handle.addr() >> 3) - 1];
+        let pixels =
+            (basis * value.length.fraction + value.length.pixels).clamp(-1_000_000.0, 1_000_000.0);
+        if value.allow_negative {
+            pixels
+        } else {
+            pixels.max(0.0)
         }
     }
-    None
+}
+
+fn calc_expression(value: &str) -> Option<&str> {
+    value.strip_prefix("calc(")?.strip_suffix(')')
+}
+
+fn calc_sum(
+    value: &str,
+    font: f32,
+    root: f32,
+    viewport: Size<f32>,
+    depth: u8,
+) -> Option<CalcLength> {
+    if depth >= 32 {
+        return None;
+    }
+    let term = |value: &str| {
+        let value = value.trim();
+        if let Some(nested) = calc_expression(value)
+            .or_else(|| value.strip_prefix('(').and_then(|v| v.strip_suffix(')')))
+        {
+            return calc_sum(nested, font, root, viewport, depth + 1);
+        }
+        if let Some(percent) = value.strip_suffix('%').and_then(number) {
+            return Some(CalcLength {
+                pixels: 0.0,
+                fraction: percent / 100.0,
+            });
+        }
+        // CSS math sums may combine lengths and percentages. A bare number
+        // is not a length here, even though HTML size attributes accept one.
+        if number(value).is_some() {
+            return None;
+        }
+        Some(CalcLength {
+            pixels: px(value, font, root, viewport)?,
+            fraction: 0.0,
+        })
+    };
+    let mut result = CalcLength {
+        pixels: 0.0,
+        fraction: 0.0,
+    };
+    let mut nesting = 0_u32;
+    let mut start = 0;
+    let mut sign = 1.0;
+    let bytes = value.as_bytes();
+    for (index, byte) in value.bytes().chain([b' ']).enumerate() {
+        match byte {
+            b'(' => nesting += 1,
+            b')' => nesting = nesting.checked_sub(1)?,
+            _ => {}
+        }
+        // A CSS sum operator requires surrounding whitespace. This also
+        // leaves signed values and exponents intact.
+        let operator = matches!(byte, b'+' | b'-')
+            && index > 0
+            && bytes[index - 1].is_ascii_whitespace()
+            && bytes.get(index + 1).is_some_and(u8::is_ascii_whitespace);
+        if nesting == 0 && (operator || index == bytes.len()) {
+            let next = term(&value[start..index])?;
+            result.pixels += sign * next.pixels;
+            result.fraction += sign * next.fraction;
+            start = index + 1;
+            sign = if byte == b'-' { -1.0 } else { 1.0 };
+        }
+    }
+    (nesting == 0 && result.pixels.abs() <= 1_000_000.0 && result.fraction.is_finite())
+        .then_some(result)
 }
 // Taffy's track parser requires length units even for CSS's unitless zero.
 fn track_lengths(v: &str, font: f32, root: f32, viewport: Size<f32>) -> String {
@@ -422,6 +589,16 @@ fn px(v: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<f32> {
 }
 fn number(v: &str) -> Option<f32> {
     v.parse::<f32>().ok().filter(|x| x.is_finite())
+}
+
+fn line_height_length(value: &str, font: f32, root: f32, viewport: Size<f32>) -> Option<f32> {
+    if let Some(expression) = calc_expression(value) {
+        let length = calc_sum(expression, font, root, viewport, 0)?;
+        return Some((length.pixels + font * length.fraction).clamp(0.0, 1_000_000.0));
+    }
+    value.strip_suffix('%').and_then(number).map(|ratio| font * (ratio / 100.0))
+        .or_else(|| px(value, font, root, viewport))
+        .filter(|height| height.is_finite() && *height >= 0.0)
 }
 fn color(v: &str, current: [u8; 4]) -> Option<[u8; 4]> {
     color_at(v, current, 0)
@@ -516,11 +693,12 @@ unsafe fn nodes_from_ffi<'a>(
     raw: *const BoxNode,
     len: usize,
     viewport: Size<f32>,
-) -> Option<Vec<Node<'a>>> {
+) -> Option<(Vec<Node<'a>>, LayoutCalculations)> {
     if len == 0 || len > 65536 || raw.is_null() {
         return None;
     }
     let mut nodes: Vec<Node> = Vec::with_capacity(len);
+    let mut calculations = LayoutCalculations::default();
     for (i, r) in std::slice::from_raw_parts(raw, len).iter().enumerate() {
         if i > 0 && r.parent as usize >= i {
             return None;
@@ -590,6 +768,7 @@ unsafe fn nodes_from_ffi<'a>(
                 parent.and_then(|p| p.text_background)
             },
             fixed: false,
+            positioned: false,
             frame_fixed: false,
             scroll_x: r.scroll_x,
             scroll_y: r.scroll_y,
@@ -602,6 +781,10 @@ unsafe fn nodes_from_ffi<'a>(
                 string(r.text, r.text_len)?
             },
             image,
+            svg_sprites: Vec::new(),
+            menu_select: false,
+            select_labels: "",
+            select_indicator: false,
             href: parent.map(|p| p.href).unwrap_or(""),
             viewport,
             root_font,
@@ -690,6 +873,25 @@ unsafe fn nodes_from_ffi<'a>(
         for d in declarations {
             props.push((string(d.name, d.name_len)?, string(d.value, d.value_len)?));
         }
+        let menu = props.iter().find(|(name, _)| *name == "-lp-select-menu");
+        let native_menu = menu.is_some() && !props.contains(&("appearance", "none"));
+        if let Some((_, state)) = menu {
+            node.menu_select = true;
+            node.inline = false;
+            node.style.item_is_replaced = true;
+            node.visual.text.size = 13.3333;
+            node.visual.text.color = if *state == "disabled" { [109, 109, 109, 255] } else { [0, 0, 0, 255] };
+            node.visual.text.whitespace = "nowrap".into();
+            node.visual.text.line_height = LineHeight::MetricsRelative(1.0);
+            node.style.overflow.x = Overflow::Hidden;
+            if native_menu {
+                node.select_indicator = true;
+                node.visual.background = if *state == "disabled" { [244, 244, 244, 255] } else { [255; 4] };
+                node.visual.radius = [2.0; 4];
+                node.style.padding.left = LengthPercentage::length(3.0);
+                node.style.padding.right = LengthPercentage::length(17.0);
+            }
+        }
         // Resolve font and currentColor before lengths and borders regardless
         // of author declaration order.
         for (name, v) in &props {
@@ -722,11 +924,18 @@ unsafe fn nodes_from_ffi<'a>(
         let font = node.visual.text.size;
         node.visual.border_colors = [node.visual.text.color; 4];
         node.visual.outline_color = node.visual.text.color;
-        let mut border_styles = ["none"; 4];
-        let mut border_width = [0.0; 4];
+        let mut border_styles = [if native_menu { "solid" } else { "none" }; 4];
+        let mut border_width = [if native_menu { 1.0 } else { 0.0 }; 4];
+        if native_menu {
+            node.visual.border_colors = [[118, 118, 118, 255]; 4];
+        }
         let mut inline_container = false;
         let mut floated = false;
         for (name, v) in props {
+            if let Some(path) = name.strip_prefix("-lp-svg-sprite:") {
+                node.svg_sprites.push((path, v));
+                continue;
+            }
             if matches!(v, "inherit" | "unset")
                 && matches!(
                     name,
@@ -742,10 +951,24 @@ unsafe fn nodes_from_ffi<'a>(
             {
                 continue;
             }
-            let l = length(v, font, root_font, viewport).unwrap_or_default();
             macro_rules! set {
-                ($field:expr) => {
-                    if let Ok(value) = l.parse() {
+                ($type:ident, $field:expr) => {
+                    set!($type, $field, false)
+                };
+                ($type:ident, $field:expr, $allow_negative:expr) => {
+                    if let Some(expression) = calc_expression(v.trim()) {
+                        if let Some(value) = calc_sum(expression, font, root_font, viewport, 0) {
+                            $field = if value.fraction != 0.0 {
+                                $type::calc(calculations.insert(value, $allow_negative))
+                            } else if $allow_negative {
+                                $type::length(value.pixels)
+                            } else {
+                                $type::length(value.pixels.max(0.0))
+                            };
+                        }
+                    } else if let Some(value) =
+                        length(v, font, root_font, viewport).and_then(|v| v.parse().ok())
+                    {
                         $field = value;
                     }
                 };
@@ -764,8 +987,10 @@ unsafe fn nodes_from_ffi<'a>(
                     };
                 }
                 "-lp-href" => node.href = v,
+                "-lp-select-labels" => node.select_labels = v,
                 "position" => {
                     node.fixed = v == "fixed";
+                    node.positioned = matches!(v, "relative" | "absolute" | "fixed" | "sticky");
                     if matches!(v, "absolute" | "fixed") {
                         node.inline = false;
                     }
@@ -776,31 +1001,31 @@ unsafe fn nodes_from_ffi<'a>(
                     };
                 }
                 "float" => floated = matches!(v, "left" | "right" | "inline-start" | "inline-end"),
-                "top" => set!(node.style.inset.top),
-                "right" => set!(node.style.inset.right),
-                "bottom" => set!(node.style.inset.bottom),
-                "left" => set!(node.style.inset.left),
-                "width" => set!(node.style.size.width),
-                "height" => set!(node.style.size.height),
-                "min-width" => set!(node.style.min_size.width),
-                "min-height" => set!(node.style.min_size.height),
-                "max-width" => set!(node.style.max_size.width),
-                "max-height" => set!(node.style.max_size.height),
+                "top" => set!(LengthPercentageAuto, node.style.inset.top, true),
+                "right" => set!(LengthPercentageAuto, node.style.inset.right, true),
+                "bottom" => set!(LengthPercentageAuto, node.style.inset.bottom, true),
+                "left" => set!(LengthPercentageAuto, node.style.inset.left, true),
+                "width" => set!(Dimension, node.style.size.width),
+                "height" => set!(Dimension, node.style.size.height),
+                "min-width" => set!(LengthPercentageAuto, node.style.min_size.width),
+                "min-height" => set!(LengthPercentageAuto, node.style.min_size.height),
+                "max-width" => set!(LengthPercentageAuto, node.style.max_size.width),
+                "max-height" => set!(LengthPercentageAuto, node.style.max_size.height),
                 "box-sizing" => {
                     if let Ok(b) = v.parse() {
                         node.style.box_sizing = b;
                     }
                 }
-                "margin-top" => set!(node.style.margin.top),
-                "margin-right" => set!(node.style.margin.right),
-                "margin-bottom" => set!(node.style.margin.bottom),
-                "margin-left" => set!(node.style.margin.left),
-                "padding-top" => set!(node.style.padding.top),
-                "padding-right" => set!(node.style.padding.right),
-                "padding-bottom" => set!(node.style.padding.bottom),
-                "padding-left" => set!(node.style.padding.left),
-                "row-gap" => set!(node.style.gap.height),
-                "column-gap" => set!(node.style.gap.width),
+                "margin-top" => set!(LengthPercentageAuto, node.style.margin.top, true),
+                "margin-right" => set!(LengthPercentageAuto, node.style.margin.right, true),
+                "margin-bottom" => set!(LengthPercentageAuto, node.style.margin.bottom, true),
+                "margin-left" => set!(LengthPercentageAuto, node.style.margin.left, true),
+                "padding-top" => set!(LengthPercentage, node.style.padding.top),
+                "padding-right" => set!(LengthPercentage, node.style.padding.right),
+                "padding-bottom" => set!(LengthPercentage, node.style.padding.bottom),
+                "padding-left" => set!(LengthPercentage, node.style.padding.left),
+                "row-gap" => set!(LengthPercentage, node.style.gap.height),
+                "column-gap" => set!(LengthPercentage, node.style.gap.width),
                 "flex-direction" => {
                     if let Ok(a) = v.parse() {
                         node.style.flex_direction = a;
@@ -821,7 +1046,7 @@ unsafe fn nodes_from_ffi<'a>(
                         node.style.flex_shrink = n;
                     }
                 }
-                "flex-basis" => set!(node.style.flex_basis),
+                "flex-basis" => set!(Dimension, node.style.flex_basis),
                 "justify-content" => {
                     if let Ok(a) = v.parse() {
                         node.style.justify_content = Some(a);
@@ -969,9 +1194,11 @@ unsafe fn nodes_from_ffi<'a>(
                 // Named fonts may be absent from the bundled font set.
                 "font-family" => node.visual.text.family = format!("{v}, sans-serif"),
                 "line-height" => {
-                    if let Some(n) = number(v).filter(|n| *n >= 0.0) {
+                    if v.eq_ignore_ascii_case("normal") || v == "initial" {
+                        node.visual.text.line_height = LineHeight::MetricsRelative(1.0);
+                    } else if let Some(n) = number(v).filter(|n| *n >= 0.0) {
                         node.visual.text.line_height = LineHeight::FontSizeRelative(n);
-                    } else if let Some(n) = px(v, font, root_font, viewport).filter(|n| *n >= 0.0) {
+                    } else if let Some(n) = line_height_length(v, font, root_font, viewport) {
                         node.visual.text.line_height = LineHeight::Absolute(n);
                     }
                 }
@@ -1000,7 +1227,7 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "visibility" => node.visual.visible = !matches!(v, "hidden" | "collapse"),
-                "z-index" => node.visual.z = v.parse().unwrap_or(0),
+                "z-index" => node.visual.z = v.parse().ok(),
                 _ => {
                     if let Some(border) = name.strip_prefix("border-") {
                         for (j, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
@@ -1068,6 +1295,9 @@ unsafe fn nodes_from_ffi<'a>(
             left: LengthPercentage::length(border_width[3]),
         };
         node.root_font = root_font;
+        if node.menu_select && matches!(node.visual.text.line_height, LineHeight::MetricsRelative(_)) {
+            node.visual.text.line_height = LineHeight::Absolute((font * 1.1875).round());
+        }
         if r.kind == 2 || r.kind == 3 {
             node.inline = false;
             node.style.item_is_replaced = true;
@@ -1163,12 +1393,13 @@ unsafe fn nodes_from_ffi<'a>(
         nodes[i].visual.background = background;
         nodes[source].visual.background = [0; 4];
     }
-    Some(nodes)
+    Some((nodes, calculations))
 }
 
 struct TextBox {
     layout: parley::Layout<Rgb>,
     nowrap: bool,
+    intrinsic_width: f32,
     intrinsic_height: f32,
     align: Alignment,
     source_parts: Vec<(String, String)>,
@@ -1182,8 +1413,12 @@ struct Placement {
     h: f32,
     clip: Rect,
 }
+#[derive(Default)]
 struct Item {
-    id: NodeId,
+    style: Style,
+    layout: Layout,
+    cache: Cache,
+    grid_info: Option<Box<DetailedGridInfo>>,
     source: usize,
     text: Option<usize>,
     text_sources: Vec<usize>,
@@ -1192,7 +1427,8 @@ struct Item {
 }
 struct Scene<'a> {
     nodes: Vec<Node<'a>>,
-    tree: TaffyTree<usize>,
+    calculations: LayoutCalculations,
+    line_heights: Vec<LineHeight>,
     texts: Vec<TextBox>,
     items: Vec<Item>,
     fixed: Vec<usize>,
@@ -1200,15 +1436,12 @@ struct Scene<'a> {
     paint_areas: Vec<Option<Rect>>,
 }
 impl<'a> Scene<'a> {
-    fn new(nodes: Vec<Node<'a>>) -> Self {
+    fn new((nodes, calculations): (Vec<Node<'a>>, LayoutCalculations)) -> Self {
         let len = nodes.len();
         Self {
             nodes,
-            tree: {
-                let mut tree = TaffyTree::new();
-                tree.disable_rounding();
-                tree
-            },
+            calculations,
+            line_heights: Vec::new(),
             texts: Vec::new(),
             items: Vec::new(),
             fixed: Vec::new(),
@@ -1229,6 +1462,7 @@ impl<'a> Scene<'a> {
             font_family: FontFamily::Source(Cow::Borrowed(&base.family)),
             font_size: base.size,
             font_weight: FontWeight::new(base.weight),
+            font_style: base.font_style(),
             brush: Rgb(
                 base.color[0],
                 base.color[1],
@@ -1240,7 +1474,7 @@ impl<'a> Scene<'a> {
                     0
                 },
             ),
-            line_height: base.line_height,
+            line_height: self.line_heights[source],
             overflow_wrap: OverflowWrap::Normal,
             ..Default::default()
         };
@@ -1272,11 +1506,7 @@ impl<'a> Scene<'a> {
                     StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(&t.family))),
                     StyleProperty::FontSize(t.size),
                     StyleProperty::FontWeight(FontWeight::new(t.weight)),
-                    StyleProperty::FontStyle(if t.italic {
-                        FontStyle::Italic
-                    } else {
-                        FontStyle::Normal
-                    }),
+                    StyleProperty::FontStyle(t.font_style()),
                     StyleProperty::Brush(Rgb(
                         t.color[0],
                         t.color[1],
@@ -1296,7 +1526,7 @@ impl<'a> Scene<'a> {
                             0
                         },
                     )),
-                    StyleProperty::LineHeight(t.line_height),
+                    StyleProperty::LineHeight(self.line_heights[i]),
                     StyleProperty::LetterSpacing(t.spacing),
                     StyleProperty::Underline(t.underline),
                     StyleProperty::Strikethrough(t.strike),
@@ -1339,13 +1569,26 @@ impl<'a> Scene<'a> {
             }
         }
         let (layout, _) = builder.build();
+        // A menulist keeps the width of its longest option when selection changes.
+        let labels = self.nodes[source].select_labels;
+        let intrinsic_width = if labels.is_empty() {
+            0.0
+        } else {
+            let mut measure = renderer.lcx.tree_builder(&mut renderer.fcx, scale, true, &root);
+            measure.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+            measure.push_text(labels);
+            let (mut measured, _) = measure.build();
+            measured.break_all_lines(None);
+            measured.width() / scale
+        };
         let index = self.texts.len();
         let control_rows = match self.nodes[source].tag {
             "input" => 1.0,
             "textarea" => 2.0,
+            "select" if self.nodes[source].menu_select => 1.0,
             _ => 0.0,
         };
-        let line_height = match base.line_height {
+        let line_height = match self.line_heights[source] {
             LineHeight::Absolute(value) => value,
             LineHeight::FontSizeRelative(value) | LineHeight::MetricsRelative(value) => {
                 value * base.size
@@ -1354,8 +1597,9 @@ impl<'a> Scene<'a> {
         self.texts.push(TextBox {
             source_parts,
             layout,
-            nowrap: self.nodes[source].tag == "input"
+            nowrap: self.nodes[source].tag == "input" || self.nodes[source].menu_select
                 || matches!(base.whitespace.as_str(), "nowrap" | "pre"),
+            intrinsic_width,
             intrinsic_height: control_rows * line_height,
             align: base.align,
         });
@@ -1367,25 +1611,21 @@ impl<'a> Scene<'a> {
         source: usize,
         indices: &[usize],
         scale: f32,
-    ) -> Result<usize, taffy::TaffyError> {
+    ) -> usize {
         let text = self.text_box(renderer, source, indices, scale);
-        let id = self.tree.new_leaf_with_context(
-            Style {
+        let index = self.items.len();
+        self.items.push(Item {
+            style: Style {
                 display: Display::Block,
                 ..Default::default()
             },
-            text,
-        )?;
-        let index = self.items.len();
-        self.items.push(Item {
-            id,
             source,
             text: Some(text),
             text_sources: indices.to_vec(),
             anonymous: true,
-            children: Vec::new(),
+            ..Default::default()
         });
-        Ok(index)
+        index
     }
     // Only the box tree is flattened: original DOM Nodes still own their
     // computed inheritance, source indices and frame boundaries. Snapshot
@@ -1450,36 +1690,27 @@ impl<'a> Scene<'a> {
         }
         x
     }
-    fn build(
-        &mut self,
-        renderer: &mut Renderer,
-        i: usize,
-        scale: f32,
-        depth: usize,
-    ) -> Result<usize, taffy::TaffyError> {
+    fn build(&mut self, renderer: &mut Renderer, i: usize, scale: f32, depth: usize) -> usize {
         // DOM snapshot already enforces depth <=256.
         assert!(depth <= 256);
         let children = self.flow_children(i);
         let n = &self.nodes[i];
-        let mut style = n.style.clone();
-        let kind = n.kind;
-        let inline_context = style.display == Display::Block;
-        let only_inline =
-            kind != 2 && children.iter().all(|c| self.nodes[*c].inline) && !children.is_empty();
-        let mut item_children = Vec::new();
-        let mut text = None;
-        let mut text_sources = Vec::new();
-        let id = if kind == 2 || kind == 3 {
-            self.tree.new_leaf(style)?
-        } else if kind == 1
+        let mut item = Item {
+            source: i,
+            style: n.style.clone(),
+            ..Default::default()
+        };
+        let inline_context = item.style.display == Display::Block;
+        let only_inline = children.iter().all(|c| self.nodes[*c].inline) && !children.is_empty();
+        if matches!(n.kind, 2 | 3) {
+            // SVG and raster images are replaced boxes with no layout children.
+        } else if n.kind == 1
             || only_inline && inline_context
             || !n.text.is_empty()
-            || matches!(n.tag, "input" | "textarea")
+            || matches!(n.tag, "input" | "textarea") || n.menu_select
         {
-            text_sources = children.clone();
-            let t = self.text_box(renderer, i, &children, scale);
-            text = Some(t);
-            self.tree.new_leaf_with_context(style, t)?
+            item.text = Some(self.text_box(renderer, i, &children, scale));
+            item.text_sources = children;
         } else {
             let mut run = Vec::new();
             for c in children {
@@ -1487,58 +1718,60 @@ impl<'a> Scene<'a> {
                     if run.first().is_some_and(|first| {
                         self.flow_translate(*first, i) != self.flow_translate(c, i)
                     }) {
-                        item_children.push(self.anonymous(renderer, i, &run, scale)?);
+                        item.children.push(self.anonymous(renderer, i, &run, scale));
                         run.clear();
                     }
                     run.push(c);
                     continue;
                 }
                 if !run.is_empty() {
-                    item_children.push(self.anonymous(renderer, i, &run, scale)?);
+                    item.children.push(self.anonymous(renderer, i, &run, scale));
                     run.clear();
                 }
-                let child = self.build(renderer, c, scale, depth + 1)?;
+                let child = self.build(renderer, c, scale, depth + 1);
                 if self.nodes[c].fixed {
                     self.fixed.push(child);
                 } else {
-                    item_children.push(child);
+                    item.children.push(child);
                 }
             }
             if !run.is_empty() {
-                item_children.push(self.anonymous(renderer, i, &run, scale)?);
+                item.children.push(self.anonymous(renderer, i, &run, scale));
             }
             // A synthetic root stretches to the viewport but keeps content
             // height automatic, so full-page captures include overflowing flow.
             if i == 0 {
-                style.size.width = Dimension::percent(1.0);
+                item.style.size.width = Dimension::percent(1.0);
             }
-            let ids: Vec<_> = item_children.iter().map(|c| self.items[*c].id).collect();
-            self.tree.new_with_children(style, &ids)?
-        };
+        }
         let index = self.items.len();
-        self.items.push(Item {
-            id,
-            source: i,
-            text,
-            text_sources,
-            anonymous: false,
-            children: item_children,
-        });
-        Ok(index)
+        self.items.push(item);
+        index
     }
     fn compute(
         &mut self,
         renderer: &mut Renderer,
         viewport: Size<f32>,
         scale: f32,
-    ) -> Result<(usize, u32), taffy::TaffyError> {
-        let root = self.build(renderer, 0, scale, 0)?;
+    ) -> (usize, u32) {
+        let mut normal_heights = HashMap::new();
+        self.line_heights = self.nodes.iter().map(|node| {
+            let text = &node.visual.text;
+            match text.line_height {
+                LineHeight::MetricsRelative(_) => {
+                    let key = (text.family.as_str(), text.size.to_bits(), text.weight.to_bits(), text.italic);
+                    *normal_heights.entry(key).or_insert_with(|| text.resolve_normal_line_height(renderer))
+                }
+                explicit => explicit,
+            }
+        }).collect();
+        let root = self.build(renderer, 0, scale, 0);
         if !self.fixed.is_empty() {
             // Fixed descendants use the viewport as their containing block,
             // even when the document is taller than the viewport.
-            let ids: Vec<_> = self.fixed.iter().map(|c| self.items[*c].id).collect();
-            let id = self.tree.new_with_children(
-                Style {
+            let index = self.items.len();
+            self.items.push(Item {
+                style: Style {
                     display: Display::Block,
                     position: Position::Absolute,
                     size: Size {
@@ -1553,76 +1786,37 @@ impl<'a> Scene<'a> {
                     },
                     ..Default::default()
                 },
-                &ids,
-            )?;
-            let index = self.items.len();
-            self.items.push(Item {
-                id,
-                source: 0,
-                text: None,
-                text_sources: Vec::new(),
                 anonymous: true,
-                children: self.fixed.clone(),
+                children: std::mem::take(&mut self.fixed),
+                ..Default::default()
             });
-            self.tree.add_child(self.items[root].id, id)?;
             self.items[root].children.push(index);
         }
-        let texts = &mut self.texts;
-        self.tree.compute_layout_with_measure(
-            self.items[root].id,
-            Size {
-                width: AvailableSpace::Definite(viewport.width),
-                height: AvailableSpace::Definite(viewport.height),
-            },
-            |inputs, _, ctx, style| {
-                taffy::compute_leaf_layout(
-                    inputs,
-                    style,
-                    |_, _| 0.0,
-                    |known, available| {
-                        let Some(index) = ctx.as_deref() else {
-                            return Size::ZERO;
-                        };
-                        let text = &mut texts[*index];
-                        let width = if text.nowrap {
-                            None
-                        } else {
-                            known.width.or(match available.width {
-                                AvailableSpace::Definite(w) => Some(w),
-                                AvailableSpace::MinContent => Some(0.0),
-                                _ => None,
-                            })
-                        };
-                        text.layout
-                            .break_all_lines(width.map(|w| w.max(0.0) * scale));
-                        Size {
-                            width: known.width.unwrap_or(text.layout.width() / scale),
-                            // Empty text controls retain their UA line/row box.
-                            height: known.height.unwrap_or(
-                                (text.layout.height() / scale).max(text.intrinsic_height),
-                            ),
-                        }
-                    },
-                )
-            },
-        )?;
-        let mut max_bottom = self.tree.layout(self.items[root].id)?.size.height;
+        layout::compute(
+            &mut self.items,
+            &mut self.texts,
+            &self.calculations,
+            root,
+            viewport,
+            scale,
+        );
+        let mut max_bottom = self.items[root].layout.size.height;
         let mut stack = vec![(root, 0.0, 0.0)];
         while let Some((i, px, py)) = stack.pop() {
-            let l = self.tree.layout(self.items[i].id)?;
-            let x = px + l.location.x;
-            let y = py + l.location.y;
-            max_bottom = max_bottom.max(y + l.size.height);
+            let item = &self.items[i];
+            let x = px + item.layout.location.x;
+            let y = py + item.layout.location.y;
+            max_bottom = max_bottom.max(y + item.layout.size.height);
             // A child document scrolls inside its owner; its overflowing flow
             // cannot enlarge the outer document's full-page capture.
-            if self.nodes[self.items[i].source].kind == 4 {
+            if self.nodes[item.source].kind == 4 {
                 continue;
             }
-            for c in &self.items[i].children {
+            for c in &item.children {
                 stack.push((*c, x, y));
             }
         }
-        Ok((root, max_bottom.ceil().max(1.0) as u32))
+        (root, max_bottom.ceil().max(1.0) as u32)
     }
     fn paint(&mut self, renderer: &mut Renderer, root: usize, pixmap: &mut Pixmap, scale: f32) {
         self.paint_scrolled(renderer, root, pixmap, scale, 0.0, 0.0);
@@ -1639,7 +1833,7 @@ impl<'a> Scene<'a> {
         let mut stack = vec![(root, -scroll_x * scale, -scroll_y * scale, bounds)];
         while let Some((i, px, py, clip)) = stack.pop() {
             let item = &self.items[i];
-            let l = self.tree.layout(item.id).unwrap();
+            let l = &item.layout;
             let node = &self.nodes[item.source];
             if node.style.display == Display::None || (node.kind == 4 && !node.visual.visible) {
                 continue;
@@ -1696,9 +1890,7 @@ impl<'a> Scene<'a> {
                 Some(clip)
             };
             if let Some(child_clip) = child_clip {
-                let mut children = item.children.clone();
-                children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
-                for child in children.into_iter().rev() {
+                for child in item.children.iter().copied().rev() {
                     let child_item = &self.items[child];
                     let source = if child_item.anonymous {
                         child_item
@@ -1730,7 +1922,40 @@ impl<'a> Scene<'a> {
                 }
             }
         }
-        out
+        // Positioned z-index contexts participate in their nearest ancestor
+        // context, even through ordinary wrappers. Preserve document order for
+        // ties and keep each nested context atomic.
+        let mut source_order = vec![usize::MAX; self.nodes.len()];
+        for (order, p) in out.iter().enumerate() {
+            let item = &self.items[p.item];
+            if !item.anonymous { source_order[item.source] = source_order[item.source].min(order); }
+        }
+        let is_context = |source: usize| {
+            let n = &self.nodes[source];
+            n.fixed || (n.visual.z.is_some() && (n.positioned || n.parent.is_some_and(|p|
+                matches!(self.nodes[p].style.display, Display::Flex | Display::Grid))))
+        };
+        let mut keyed: Vec<_> = out.into_iter().enumerate().map(|(order, p)| {
+            let item = &self.items[p.item];
+            let mut ancestors = Vec::new();
+            let mut parent = self.nodes[item.source].parent;
+            while let Some(source) = parent {
+                if is_context(source) && source_order[source] != usize::MAX {
+                    ancestors.push((self.nodes[source].visual.z.unwrap_or(0), source_order[source]));
+                }
+                parent = self.nodes[source].parent;
+            }
+            ancestors.reverse();
+            let z = if !item.anonymous && is_context(item.source) { self.nodes[item.source].visual.z.unwrap_or(0) } else { 0 };
+            ancestors.push((z, order));
+            (ancestors, p)
+        }).collect();
+        keyed.sort_by(|a, b| match (a.1.item == root, b.1.item == root) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.0.cmp(&b.0),
+        });
+        keyed.into_iter().map(|(_, p)| p).collect()
     }
     fn canvas_placement(&self, p: Placement, bounds: Rect) -> Placement {
         let item = &self.items[p.item];
@@ -1782,7 +2007,7 @@ impl<'a> Scene<'a> {
         for p in placements {
             let item = &self.items[p.item];
             let Some(t) = item.text else { continue };
-            let l = self.tree.layout(item.id).unwrap();
+            let l = &item.layout;
             let text = &mut self.texts[t];
             let cw = (p.w
                 - (l.padding.left + l.padding.right + l.border.left + l.border.right) * scale)
@@ -1834,7 +2059,7 @@ impl<'a> Scene<'a> {
         content_only: bool,
     ) {
         let item = &self.items[p.item];
-        let l = self.tree.layout(item.id).unwrap();
+        let l = &item.layout;
         let node = &self.nodes[item.source];
         let Placement {
             x, y, w, h, clip, ..
@@ -1869,7 +2094,35 @@ impl<'a> Scene<'a> {
                 }
                 paint_box(pixmap, x, y, w, h, l.border, scale, &visual, mask.as_ref());
             }
-            if let Some(t) = item.text.filter(|_| draw_text) {
+            if node.select_indicator && w >= 18.0 * scale && h >= 10.0 * scale {
+                let center = x + w - 9.0 * scale;
+                let middle = y + h / 2.0;
+                let mut arrow = PathBuilder::new();
+                arrow.move_to(center - 3.0 * scale, middle - scale);
+                arrow.line_to(center + 3.0 * scale, middle - scale);
+                arrow.line_to(center, middle + 2.0 * scale);
+                arrow.close();
+                if let Some(arrow) = arrow.finish() {
+                    let [r, g, b, a] = node.visual.text.color;
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(r, g, b, (f32::from(a) * node.visual.opacity).round() as u8);
+                    pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), mask.as_ref());
+                }
+            }
+            let text_clip = if node.menu_select {
+                Rect::from_ltrb(
+                    x + (l.border.left + l.padding.left) * scale,
+                    y + l.border.top * scale,
+                    x + w - (l.border.right + l.padding.right) * scale,
+                    y + h - l.border.bottom * scale,
+                ).and_then(|rect| rect.intersect(&clip))
+            } else {
+                Some(clip)
+            };
+            if let (Some(t), Some(text_clip)) = (item.text.filter(|_| draw_text), text_clip) {
+                let menu_mask = (text_clip != clip)
+                    .then(|| clip_mask(pixmap.width(), pixmap.height(), text_clip, bounds))
+                    .flatten();
                 let text = &mut self.texts[t];
                 let cw = (w
                     - (l.padding.left + l.padding.right + l.border.left + l.border.right) * scale)
@@ -1908,7 +2161,7 @@ impl<'a> Scene<'a> {
                                 &gr,
                                 ox,
                                 oy,
-                                mask.as_ref(),
+                                menu_mask.as_ref().or(mask.as_ref()),
                                 node.visual.opacity,
                                 background.map(|(paint, _)| (paint, background_mask.as_ref())),
                             );
@@ -1924,11 +2177,8 @@ impl<'a> Scene<'a> {
                     .and_then(|r| r.intersect(&clip))
                     .is_some()
             {
-                let c = node.visual.text.color;
-                let xml = node.text.replace(
-                    "currentColor",
-                    &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
-                );
+                let xml = svg::with_external_symbols(node.text, &node.svg_sprites);
+                let xml = svg_with_inherited_color(&xml, node.visual.text.color);
                 let options = resvg::usvg::Options {
                     image_href_resolver: resvg::usvg::ImageHrefResolver {
                         resolve_data: Box::new(|_, _, _| None),
@@ -2059,6 +2309,7 @@ pub struct SceneRect {
     content_y: f32,
     content_width: f32,
     content_height: f32,
+    css_line_height: f32,
 }
 
 impl Scene<'_> {
@@ -2071,7 +2322,7 @@ impl Scene<'_> {
             if node.style.display == Display::None {
                 continue;
             }
-            let l = self.tree.layout(item.id).unwrap();
+            let l = &item.layout;
             let (px, py) = if node.fixed && !item.anonymous {
                 (0.0, 0.0)
             } else {
@@ -2134,6 +2385,7 @@ impl Scene<'_> {
                     content_y: l.padding.top,
                     content_width: (client_width - l.padding.left - l.padding.right).max(0.0),
                     content_height: (client_height - l.padding.top - l.padding.bottom).max(0.0),
+                    css_line_height: -1.0,
                 };
                 order += 1;
             }
@@ -2159,10 +2411,16 @@ impl Scene<'_> {
                 }
                 order += 1;
             }
-            let mut children = item.children.clone();
-            children.sort_by_key(|c| self.nodes[self.items[*c].source].visual.z);
-            for child in children.into_iter().rev() {
+            for child in item.children.iter().copied().rev() {
                 stack.push((child, x, y, fixed));
+            }
+        }
+        let viewport = self.nodes[self.items[root].source].viewport;
+        if let Some(bounds) = Rect::from_xywh(0.0, 0.0, viewport.width.max(1.0), viewport.height.max(1.0)) {
+            for (order, placement) in self.placements(root, 1.0, 0.0, 0.0, bounds).iter().enumerate() {
+                let item = &self.items[placement.item];
+                if !item.anonymous { out[item.source].order = order as u32; }
+                for &source in &item.text_sources { out[source].order = order as u32; }
             }
         }
         // Split inline ancestors own fragments, not the boxes of their
@@ -2255,20 +2513,23 @@ pub unsafe extern "C" fn lp_scene_layout_grid(
             return RC_INVALID;
         };
         let mut scene = Scene::new(nodes);
-        let Ok((root, _)) = scene.compute(&mut *renderer, viewport, 1.0) else {
-            return RC_INVALID;
-        };
+        let (root, _) = scene.compute(&mut *renderer, viewport, 1.0);
         let out = std::slice::from_raw_parts_mut(out, len);
         out.fill(SceneRect::default());
         scene.rects(root, out);
+        for (rect, node) in out.iter_mut().zip(&scene.nodes) {
+            rect.css_line_height = match node.visual.text.line_height {
+                LineHeight::Absolute(height) => height,
+                LineHeight::FontSizeRelative(ratio) => ratio * node.visual.text.size,
+                LineHeight::MetricsRelative(_) => -1.0,
+            };
+        }
         if let Some(sink) = sink {
             for item in &scene.items {
                 if item.anonymous {
                     continue;
                 }
-                if let taffy::tree::DetailedLayoutInfo::Grid(grid) =
-                    scene.tree.detailed_layout_info(item.id)
-                {
+                if let Some(grid) = &item.grid_info {
                     for (rows, text) in [
                         (false, grid.grid_template_columns()),
                         (true, grid.grid_template_rows()),
@@ -2562,9 +2823,7 @@ pub unsafe extern "C" fn lp_scene_contentful_paint(
         };
         let mut scene = Scene::new(nodes);
         let renderer = &mut *renderer;
-        let Ok((root, _)) = scene.compute(renderer, viewport, 1.0) else {
-            return RC_INVALID;
-        };
+        let (root, _) = scene.compute(renderer, viewport, 1.0);
         let Some(mut pixmap) = Pixmap::new(width, height) else {
             return RC_NO_RASTER;
         };
@@ -2605,9 +2864,7 @@ pub unsafe extern "C" fn lp_render_scene_png(
         };
         let mut scene = Scene::new(nodes);
         let renderer = &mut *renderer;
-        let Ok((root, height)) = scene.compute(renderer, viewport, opts.scale) else {
-            return RC_INVALID;
-        };
+        let (root, height) = scene.compute(renderer, viewport, opts.scale);
         if !content_height.is_null() {
             *content_height = height;
         }
@@ -2722,13 +2979,7 @@ pub unsafe extern "C" fn lp_scene_pdf_layout(
         };
         let renderer = &mut *renderer;
         let mut scene = Scene::new(nodes);
-        let (root, content_height) = match scene.compute(renderer, viewport, 1.0) {
-            Ok(layout) => layout,
-            Err(err) => {
-                eprintln!("pdf scene: CSS layout failed: {:?}", err);
-                return std::ptr::null_mut();
-            }
-        };
+        let (root, content_height) = scene.compute(renderer, viewport, 1.0);
         let bounds = Rect::from_xywh(
             0.0,
             0.0,
@@ -2826,7 +3077,7 @@ pub unsafe extern "C" fn lp_scene_pdf_layout(
             let lines = h.lines.len() as u32;
             let mut parts = Vec::new();
             if let Some(t) = text {
-                let l = scene.tree.layout(scene.items[p.item].id).unwrap();
+                let l = &scene.items[p.item].layout;
                 let text = &mut scene.texts[t];
                 let cw = (p.w - l.padding.left - l.padding.right - l.border.left - l.border.right)
                     .max(0.0);
@@ -2972,6 +3223,7 @@ pub unsafe extern "C" fn lp_scene_rect_abi(out: *mut u32) {
         offset_of!(SceneRect, content_y),
         offset_of!(SceneRect, content_width),
         offset_of!(SceneRect, content_height),
+        offset_of!(SceneRect, css_line_height),
     ]
     .map(|n| n as u32);
     std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
@@ -2998,6 +3250,103 @@ mod tests {
             length("min(370px, calc(100vw - 1200px))", 16.0, 16.0, viewport).as_deref(),
             Some("80px")
         );
+    }
+
+    #[test]
+    fn line_height_inherits_lengths_and_recomputes_unitless_values() {
+        let percent = decls(&[("font-size", "20px"), ("line-height", "150%")]);
+        let unitless = decls(&[("font-size", "20px"), ("line-height", "1.5")]);
+        let small = decls(&[("font-size", "10px")]);
+        let reset = decls(&[("font-size", "10px"), ("line-height", "normal")]);
+        let mixed = decls(&[("font-size", "20px"), ("line-height", "calc(120% + 6px)")]);
+        let boxes = [
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &percent),
+            raw(1, 0, "div", "First line", &small),
+            raw(1, 0, "div", "Second line", &reset),
+            raw(0, 0, "div", "", &unitless),
+            raw(4, 0, "div", "Third line", &small),
+            raw(0, 0, "div", "Fourth line", &mixed),
+        ];
+        let (scene, _, root) = scene(&boxes);
+        let mut rects = [SceneRect::default(); 7];
+        scene.rects(root, &mut rects);
+        assert_eq!(rects[2].height, 30.0);
+        assert!((10.0..14.0).contains(&rects[3].height));
+        assert_eq!(rects[5].height, 15.0);
+        assert_eq!(rects[6].height, 30.0);
+    }
+
+    #[test]
+    fn normal_lines_use_rounded_font_metrics_at_each_capture_scale() {
+        let small_arial = decls(&[("font-family", "Arial"), ("font-size", "10px")]);
+        let arial = decls(&[("font-family", "Arial"), ("font-size", "20px")]);
+        let dejavu = decls(&[("font-family", "DejaVu Sans"), ("font-size", "20px")]);
+        let boxes = [
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "First line", &small_arial),
+            raw(0, 0, "div", "Second line", &arial),
+            raw(0, 0, "div", "Third line", &dejavu),
+        ];
+        let viewport = Size { width: 390.0, height: 844.0 };
+        let mut renderer = Renderer::new(&[]);
+        for scale in [1.0, 2.0] {
+            let nodes = unsafe { nodes_from_ffi(boxes.as_ptr(), boxes.len(), viewport) }.unwrap();
+            let mut scene = Scene::new(nodes);
+            let (root, _) = scene.compute(&mut renderer, viewport, scale);
+            let mut rects = [SceneRect::default(); 4];
+            scene.rects(root, &mut rects);
+            assert_eq!(rects[1].height, 11.0);
+            assert_eq!(rects[2].height, 23.0);
+            assert_eq!(rects[3].height, 24.0);
+        }
+    }
+
+    #[test]
+    fn viewport_lengths_and_mixed_calc_use_their_own_reference_boxes() {
+        let editor = decls(&[("height", "100dvh"), ("width", "100dvw")]);
+        let calendar = decls(&[
+            ("position", "relative"),
+            ("height", "280px"),
+            ("width", "200px"),
+        ]);
+        let first = decls(&[
+            ("position", "absolute"),
+            ("top", "calc(14.2857% - 8px)"),
+            ("left", "calc(25% - 60px)"),
+            ("height", "calc(50% - 10px)"),
+            ("width", "calc(50% - 10px)"),
+        ]);
+        let second = decls(&[
+            ("position", "absolute"),
+            ("top", "calc(28.5714% + 4px)"),
+            ("height", "calc(10% - 50px)"),
+            ("width", "calc((20% + 5px) - 2px - 3px)"),
+        ]);
+        let boxes = [
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &editor),
+            raw(0, 0, "div", "", &calendar),
+            raw(2, 0, "div", "", &first),
+            raw(2, 0, "div", "", &second),
+        ];
+        for (width, height) in [(390.0, 844.0), (768.0, 1024.0)] {
+            let viewport = Size { width, height };
+            let nodes = unsafe { nodes_from_ffi(boxes.as_ptr(), boxes.len(), viewport) }.unwrap();
+            let mut scene = Scene::new(nodes);
+            let (root, _) = scene.compute(&mut Renderer::new(&[]), viewport, 1.0);
+            let mut rects = [SceneRect::default(); 5];
+            scene.rects(root, &mut rects);
+            assert_eq!(rects[1].height, height);
+            assert_eq!(rects[1].width, width);
+            assert!((rects[3].y - rects[2].y - 32.0).abs() < 0.001);
+            assert!((rects[4].y - rects[2].y - 84.0).abs() < 0.001);
+            assert_eq!(rects[3].x - rects[2].x, -10.0);
+            assert_eq!(rects[3].height, 130.0);
+            assert_eq!(rects[3].width, 90.0);
+            assert_eq!(rects[4].height, 0.0);
+            assert_eq!(rects[4].width, 40.0);
+        }
     }
 
     #[test]
@@ -3086,7 +3435,7 @@ mod tests {
         let nodes = unsafe { nodes_from_ffi(raw.as_ptr(), raw.len(), viewport) }.unwrap();
         let mut scene = Scene::new(nodes);
         let mut renderer = Renderer::new(&[]);
-        let (root, _) = scene.compute(&mut renderer, viewport, 1.0).unwrap();
+        let (root, _) = scene.compute(&mut renderer, viewport, 1.0);
         (scene, renderer, root)
     }
     #[test]
@@ -3145,7 +3494,7 @@ mod tests {
             s.items
                 .iter()
                 .find(|i| i.source == source)
-                .map(|i| *s.tree.layout(i.id).unwrap())
+                .map(|i| i.layout)
                 .unwrap()
         };
         assert_eq!(get(2).location.x, 20.0);
@@ -3184,7 +3533,7 @@ mod tests {
             let nodes = unsafe { nodes_from_ffi(boxes.as_ptr(), boxes.len(), viewport) }.unwrap();
             let mut scene = Scene::new(nodes);
             let mut renderer = Renderer::new(&[]);
-            let (root, _) = scene.compute(&mut renderer, viewport, 1.0).unwrap();
+            let (root, _) = scene.compute(&mut renderer, viewport, 1.0);
             let mut rects = vec![SceneRect::default(); boxes.len()];
             scene.rects(root, &mut rects);
             assert_eq!(rects[1].height, expected, "viewport height {height}");
@@ -3216,7 +3565,7 @@ mod tests {
         ];
         let (mut s, mut r, root) = scene(&raw);
         let t = s.items.iter().find(|i| i.source == 2).unwrap();
-        let h = s.tree.layout(t.id).unwrap().size.height;
+        let h = t.layout.size.height;
         let text_index = t.text.unwrap();
         let mut p = Pixmap::new(600, 100).unwrap();
         s.paint(&mut r, root, &mut p, 1.0);
@@ -3282,6 +3631,28 @@ mod tests {
             .collect();
         assert!(brushes.iter().any(|b| b.3 == 0));
     }
+    #[test]
+    fn z_index_escapes_plain_wrappers_but_not_stacking_contexts() {
+        let wrapper = decls(&[("position", "relative")]);
+        let context = decls(&[("position", "relative"), ("z-index", "1")]);
+        let menu = decls(&[("position", "absolute"), ("left", "0px"), ("top", "0px"),
+            ("width", "40px"), ("height", "40px"), ("background-color", "red"), ("z-index", "10")]);
+        let cover = decls(&[("position", "absolute"), ("left", "0px"), ("top", "0px"),
+            ("width", "40px"), ("height", "40px"), ("background-color", "blue"), ("z-index", "2")]);
+        for (parent, expected) in [(&wrapper, [255, 0, 0]), (&context, [0, 0, 255])] {
+            let raw = vec![raw(0, 0, "document", "", &[]), raw(0, 0, "div", "", parent),
+                raw(1, 0, "div", "", &menu), raw(0, 0, "div", "", &cover)];
+            let (mut scene, mut renderer, root) = scene(&raw);
+            let mut pixmap = Pixmap::new(600, 400).unwrap();
+            scene.paint(&mut renderer, root, &mut pixmap, 1.0);
+            let pixel = pixmap.pixel(10, 10).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], expected);
+            let mut rects = vec![SceneRect::default(); raw.len()];
+            scene.rects(root, &mut rects);
+            assert_eq!(rects[2].order > rects[3].order, expected[0] == 255);
+        }
+    }
+
     #[test]
     fn fixed_position_uses_viewport_on_a_long_page() {
         let tall = decls(&[("height", "1200px")]);
@@ -3464,6 +3835,34 @@ mod tests {
         let (s, _, _) = scene(&raw);
         assert_eq!(s.nodes[1].visual.text.family, "Arial, sans-serif");
         assert!(s.texts[0].layout.width() > 0.0);
+    }
+
+    #[test]
+    fn external_svg_symbols_are_painted_from_capture_declarations() {
+        let host = r##"<svg viewBox="0 0 24 24" style="color:#124fce!important"><use href="/symbols.svg#mark"/></svg>"##;
+        let sprite = r#"<svg xmlns="http://www.w3.org/2000/svg"><symbol id="mark" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor"/></symbol></svg>"#;
+        let style = decls(&[("-lp-svg-sprite:/symbols.svg", sprite)]);
+        let boxes = [raw(0, 0, "document", "", &[]), raw(0, 2, "svg", host, &style)];
+        let (mut scene, mut renderer, root) = scene(&boxes);
+        let mut pixels = Pixmap::new(24, 24).unwrap();
+        scene.paint(&mut renderer, root, &mut pixels, 1.0);
+        assert_eq!(pixels.pixel(12, 12).unwrap().blue(), 206);
+    }
+
+    #[test]
+    fn svg_inherited_color_preserves_nested_and_explicit_colors() {
+        let style = decls(&[("width", "60px"), ("height", "20px"), ("color", "blue")]);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20"><rect width="20" height="20" fill="currentColor"/><g color="red"><rect x="20" width="20" height="20" fill="currentColor"/></g><rect x="40" width="20" height="20" style="fill:#00ff00"/></svg>"##;
+        let raw = vec![raw(0, 0, "document", "", &[]), raw(0, 2, "svg", svg, &style)];
+        let (mut scene, mut renderer, root) = scene(&raw);
+        let mut pixmap = Pixmap::new(600, 400).unwrap();
+        scene.paint(&mut renderer, root, &mut pixmap, 1.0);
+        for (x, expected) in [(10, [0, 0, 255]), (30, [255, 0, 0]), (50, [0, 255, 0])] {
+            let pixel = pixmap.pixel(x, 10).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], expected);
+        }
+        let explicit = r##"<svg xmlns="http://www.w3.org/2000/svg" color="red"/>"##;
+        assert_eq!(svg_with_inherited_color(explicit, [0, 0, 255, 255]), explicit);
     }
 
     #[test]
