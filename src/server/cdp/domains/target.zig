@@ -416,15 +416,6 @@ fn getTargetInfo(cmd: *CDP.Command) !void {
         }
     }
 
-    if (cmd.input.session_id) |session_id| {
-        if (cmd.browser_context) |bc| {
-            if (bc.attached_sessions.contains(session_id)) {
-                const info = pageTargetInfo(bc) orelse return error.TargetNotLoaded;
-                return cmd.sendResult(.{ .targetInfo = info }, .{});
-            }
-        }
-    }
-
     return cmd.sendResult(.{
         .targetInfo = TargetInfo{
             .targetId = "TID-STARTUP",

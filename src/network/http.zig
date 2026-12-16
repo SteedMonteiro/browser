@@ -397,7 +397,6 @@ pub const Connection = struct {
     /// Bind the validated DNS answer to this fresh direct connection (including literal IPs).
     pub fn approveNetwork(self: *Connection, arena: std.mem.Allocator, url: [:0]const u8, addresses: []const []const u8) !void {
         try IpFilter.validatePublicAddresses(addresses);
-        const URL = @import("../browser/URL.zig");
         const host = URL.getHostname(url);
         const port = URL.getPort(url);
         const scheme = URL.getProtocol(url);

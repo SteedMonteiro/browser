@@ -3,6 +3,7 @@
 const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Blob = @import("../Blob.zig");
 const Event = @import("../Event.zig");
 const BlobEvent = @This();
@@ -26,15 +27,8 @@ fn create(typ: lp.String, opts: Options, trusted: bool, page: *Page) !*BlobEvent
     Event.populatePrototypes(self, opts, trusted);
     return self;
 }
-pub fn deinit(self: *BlobEvent, page: *Page) void {
-    self._data.releaseRef(page);
-    self._proto.deinit(page);
-}
-pub fn acquireRef(self: *BlobEvent) void {
-    self._proto.acquireRef();
-}
-pub fn releaseRef(self: *BlobEvent, page: *Page) void {
-    self._proto._rc.release(self, page);
+pub fn deinit(self: *BlobEvent, group: *PageGroup) void {
+    self._data.releaseRef(group);
 }
 pub fn asEvent(self: *BlobEvent) *Event {
     return self._proto;

@@ -6,6 +6,7 @@ const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 const Frame = @import("../Frame.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Factory = @import("../Factory.zig");
 const EventTarget = @import("EventTarget.zig");
 const Event = @import("Event.zig");
@@ -62,10 +63,10 @@ pub const Owner = struct {
         };
         if (frame.window._closed) return error.InvalidStateError;
         if (frame._audio) |owner| return owner;
-        if (frame.page._audio_owners.items.len >= 64) return error.QuotaExceeded;
+        if (frame.page.group._audio_owners.items.len >= 64) return error.QuotaExceeded;
         const self = try frame.page.arena.create(Owner);
         self.* = .{ .page = frame.page, .frame = frame, .last_us = Performance.highResTimestamp() };
-        try frame.page._audio_owners.append(frame.page.arena, self);
+        try frame.page.group._audio_owners.append(frame.page.arena, self);
         frame._audio = self;
         return self;
     }
@@ -195,7 +196,7 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) void {
         self.shutdown();
         for (self.held.items) |value| switch (value) {
-            inline else => |object| object.releaseRef(self.page),
+            inline else => |object| object.releaseRef(self.page.group),
         };
         self.held = .empty;
     }
@@ -224,11 +225,11 @@ pub const AudioContext = struct {
     pub fn acquireRef(self: *AudioContext) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *AudioContext, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *AudioContext, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *AudioContext, page: *Page) void {
-        page.event_listeners.removeTarget(self.asEventTarget());
+    pub fn deinit(self: *AudioContext, group: *PageGroup) void {
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *AudioContext) *EventTarget {
         return self._proto;
@@ -352,12 +353,12 @@ pub const AudioNode = struct {
     pub fn acquireRef(self: *AudioNode) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *AudioNode, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *AudioNode, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *AudioNode, page: *Page) void {
+    pub fn deinit(self: *AudioNode, group: *PageGroup) void {
         if (self._type == .analyser) self._type.analyser.freeRing();
-        page.event_listeners.removeTarget(self.asEventTarget());
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *AudioNode) *EventTarget {
         return self._proto;
@@ -445,10 +446,10 @@ pub const AudioParam = struct {
     pub fn acquireRef(self: *AudioParam) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *AudioParam, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *AudioParam, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(_: *AudioParam, _: *Page) void {}
+    pub fn deinit(_: *AudioParam, _: *PageGroup) void {}
     fn getValue(self: *const AudioParam) f64 {
         return self.value;
     }
@@ -695,11 +696,11 @@ pub const MediaStream = struct {
     pub fn acquireRef(self: *MediaStream) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *MediaStream, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *MediaStream, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *MediaStream, page: *Page) void {
-        page.event_listeners.removeTarget(self.asEventTarget());
+    pub fn deinit(self: *MediaStream, group: *PageGroup) void {
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *MediaStream) *EventTarget {
         return self._proto;
@@ -751,11 +752,11 @@ pub const MediaStreamTrack = struct {
     pub fn acquireRef(self: *MediaStreamTrack) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *MediaStreamTrack, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *MediaStreamTrack, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *MediaStreamTrack, page: *Page) void {
-        page.event_listeners.removeTarget(self.asEventTarget());
+    pub fn deinit(self: *MediaStreamTrack, group: *PageGroup) void {
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *MediaStreamTrack) *EventTarget {
         return self._proto;
@@ -818,11 +819,11 @@ pub const MediaDevices = struct {
     pub fn acquireRef(self: *MediaDevices) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *MediaDevices, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *MediaDevices, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *MediaDevices, page: *Page) void {
-        page.event_listeners.removeTarget(self.asEventTarget());
+    pub fn deinit(self: *MediaDevices, group: *PageGroup) void {
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *MediaDevices) *EventTarget {
         return self._proto;
@@ -886,12 +887,12 @@ pub const MediaRecorder = struct {
     pub fn acquireRef(self: *MediaRecorder) void {
         self._rc.acquire();
     }
-    pub fn releaseRef(self: *MediaRecorder, page: *Page) void {
-        self._rc.release(self, page);
+    pub fn releaseRef(self: *MediaRecorder, group: *PageGroup) void {
+        self._rc.release(self, group);
     }
-    pub fn deinit(self: *MediaRecorder, page: *Page) void {
+    pub fn deinit(self: *MediaRecorder, group: *PageGroup) void {
         self.discard();
-        page.event_listeners.removeTarget(self.asEventTarget());
+        group.event_listeners.removeTarget(self.asEventTarget());
     }
     pub fn asEventTarget(self: *MediaRecorder) *EventTarget {
         return self._proto;
@@ -996,7 +997,7 @@ pub const MediaRecorder = struct {
         std.mem.writeInt(u32, bytes[40..44], @intCast(data_bytes), .little);
         const blob = try Blob.initFromBytes(bytes, "audio/wav", &ctx.execution);
         blob.acquireRef();
-        defer blob.releaseRef(self.owner.page);
+        defer blob.releaseRef(self.owner.page.group);
         if (failure) |err| try Notification.queue(self.owner, .{ .recorder = self }, ctx, .@"error", null, err);
         try Notification.queue(self.owner, .{ .recorder = self }, ctx, .dataavailable, blob, null);
         try Notification.queue(self.owner, .{ .recorder = self }, ctx, .stop, null, null);
@@ -1063,19 +1064,19 @@ const Notification = struct {
             inline else => |object| object.acquireRef(),
         }
         errdefer switch (target) {
-            inline else => |object| object.releaseRef(owner.page),
+            inline else => |object| object.releaseRef(owner.page.group),
         };
         if (blob) |value| value.acquireRef();
-        errdefer if (blob) |value| value.releaseRef(owner.page);
+        errdefer if (blob) |value| value.releaseRef(owner.page.group);
         try events.schedule();
         owner.pending_events += 1;
         events.append(self);
     }
     fn deinit(self: *Notification) void {
         self.owner.pending_events -= 1;
-        if (self.blob) |blob| blob.releaseRef(self.owner.page);
+        if (self.blob) |blob| blob.releaseRef(self.owner.page.group);
         switch (self.target) {
-            inline else => |object| object.releaseRef(self.owner.page),
+            inline else => |object| object.releaseRef(self.owner.page.group),
         }
         self.arena.release();
     }
@@ -1098,7 +1099,7 @@ const Notification = struct {
             else => try Event.initTrusted(try lp.String.init(page.arena, @tagName(self.kind), .{}), null, page),
         };
         event.acquireRef();
-        defer event.releaseRef(page);
+        defer event.releaseRef(page.group);
         const target = switch (self.target) {
             inline else => |object| object.asEventTarget(),
         };

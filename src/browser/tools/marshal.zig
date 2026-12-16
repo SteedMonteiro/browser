@@ -378,18 +378,26 @@ pub fn substituteEnvVars(arena: std.mem.Allocator, input: []const u8) error{OutO
 /// Inverse of `substituteEnvVars`, used by the recorder so a credential the
 /// agent retyped as a literal doesn't leak into the recording.
 pub fn reverseSubstituteEnvVars(arena: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]const u8 {
-    if (input.len < 4) return input;
-    return restorePlaceholders(arena, input, try lpEnvNames(arena));
+    return reverseSubstituteEnvVarsMin(arena, input, 4);
+}
+
+pub fn reverseSubstituteEnvVarsMin(arena: std.mem.Allocator, input: []const u8, minimum: usize) error{OutOfMemory}![]const u8 {
+    if (input.len < minimum) return input;
+    return restorePlaceholdersMin(arena, input, try lpEnvNames(arena), minimum);
 }
 
 /// Puts the `$NAME` placeholder back wherever the value of one of `names`
 /// shows in `input`. Values < 4 chars are skipped to avoid false-positive
 /// substring matches.
 pub fn restorePlaceholders(arena: std.mem.Allocator, input: []const u8, names: []const []const u8) error{OutOfMemory}![]const u8 {
-    if (input.len < 4 or names.len == 0) return input;
+    return restorePlaceholdersMin(arena, input, names, 4);
+}
+
+fn restorePlaceholdersMin(arena: std.mem.Allocator, input: []const u8, names: []const []const u8, minimum: usize) error{OutOfMemory}![]const u8 {
+    if (input.len < minimum or names.len == 0) return input;
 
     // Iterate by value length descending. With two LP_* values where one is a
-    // substring of the other (both ≥4 chars so neither is filtered), name-order
+    // substring of the other (both ≥minimum chars so neither is filtered), name-order
     // iteration would let the shorter value clobber part of the longer one
     // before its full match is found, leaking a suffix.
     const Pair = struct { name: []const u8, value: []const u8 };
@@ -397,7 +405,7 @@ pub fn restorePlaceholders(arena: std.mem.Allocator, input: []const u8, names: [
     try pairs.ensureTotalCapacityPrecise(arena, names.len);
     for (names) |name| {
         const value = lookupLpEnv(name) orelse continue;
-        if (value.len < 4) continue;
+        if (value.len < @max(1, minimum)) continue;
         pairs.appendAssumeCapacity(.{ .name = name, .value = value });
     }
     std.mem.sort(Pair, pairs.items, {}, struct {

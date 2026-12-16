@@ -689,13 +689,6 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{},
                     ),
-                    asUint("small") => return createHtmlElementT(
-                        document,
-                        Element.Html.Generic,
-                        namespace,
-                        attribute_iterator,
-                        .{ ._tag_name = comptime .wrap("small"), ._tag = .small },
-                    ),
                     else => {},
                 },
                 6 => switch (@as(u48, @bitCast(name[0..6].*))) {

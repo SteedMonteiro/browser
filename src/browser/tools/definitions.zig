@@ -487,12 +487,13 @@ pub fn of(tool: Tool) Definition {
             ),
         },
         .getCookies => .{
-            .description = "Cookies stored in the browser. Defaults to cookies whose domain matches the current page's host. Pass `url=<URL>` to filter for another host, or `all=true` to dump every cookie regardless of host. Useful for debugging authentication and session state.",
+            .description = "Cookie metadata stored in the browser. Values are redacted unless includeValues=true is explicitly requested. Defaults to cookies whose domain matches the current page's host. Pass `url=<URL>` to filter for another host, or `all=true` to dump every cookie regardless of host. Useful for debugging authentication and session state.",
             .summary = "Show stored cookies",
             .input_schema = minify(
                 \\{
                 \\  "type": "object",
                 \\  "properties": {
+                \\    "includeValues": { "type": "boolean", "default": false, "description": "Explicitly reveal cookie values. Defaults to redacted metadata." },
                 \\    "url": { "type": "string", "description": "Restrict output to cookies matching this URL's host. Defaults to the current page. An empty string is treated as omitted." },
                 \\    "all": { "type": "boolean", "default": false, "description": "If true, dump every cookie regardless of host. Overrides `url`." }
                 \\  }
@@ -521,6 +522,39 @@ pub fn of(tool: Tool) Definition {
                 \\    "follow": { "type": "integer", "description": "Id from a previous popups call. Makes that window current for subsequent tool calls." }
                 \\  }
                 \\}
+            ),
+        },
+        .reportDiagnostic => .{
+            .description = "Explicit application/backend integration: append a client-reported incident to this browser session. These are labeled client-reported, not browser-verified. Never send secrets; known credential fields and values are redacted. This changes the diagnostic journal only, not the page.",
+            .summary = "Report an application or backend incident",
+            .input_schema = minify(
+                \\{"type":"object","properties":{"message":{"type":"string","maxLength":2048},"level":{"type":"string","enum":["debug","info","warning","error"],"default":"error"},"url":{"type":"string"},"actionId":{"type":"integer"},"requestId":{"type":"integer"}},"required":["message"]}
+            ),
+        },
+        .diagnostics => .{
+            .description = "Read bounded, non-destructive console, JavaScript and network evidence. Pass the returned cursor as since on the next read; each reader keeps its own cursor. minLevel filters noise; includeBodies explicitly returns sanitized JSON error bodies. historyTruncated/droppedTotal report lost evidence. Temporal action correlation is not proof of causality. Pending requests are listed separately.",
+            .summary = "Read application incidents and pending requests",
+            .input_schema = minify(
+                \\{"type":"object","properties":{"since":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":128,"default":20},"maxBytes":{"type":"integer","minimum":512,"maximum":65536,"default":8192},"minLevel":{"type":"string","enum":["debug","info","warning","error"],"default":"debug"},"kind":{"type":"string","enum":["console","exception","rejection","network","navigation","action","application"]},"actionId":{"type":"integer"},"includeBodies":{"type":"boolean","default":false},"frameId":{"type":"integer"}}}
+            ),
+        },
+        .capabilities => .{
+            .description = "Report effective browser and diagnostic capabilities, loaded resource settings, visual approximations and unsupported DevTools domains. Use before claiming a visual, performance or accessibility check is complete.",
+            .summary = "Inspect effective browser capabilities",
+            .input_schema = "{\"type\":\"object\",\"properties\":{}}",
+        },
+        .verify => .{
+            .description = "Wait for a CSS selector or a JavaScript predicate, then return verified or failed with recent incidents. Exactly one of selector/script is required. A verified predicate proves only that condition, not all application behavior. The script is re-evaluated; use a side-effect-free expression.",
+            .summary = "Verify an expected application state",
+            .input_schema = minify(
+                \\{"type":"object","properties":{"selector":{"type":"string"},"script":{"type":"string"},"timeout":{"type":"integer","minimum":0,"maximum":30000,"default":5000}}}
+            ),
+        },
+        .snapshot => .{
+            .description = "Read a bounded semantic snapshot, or only added/removed lines since a snapshotId. Scope with backendNodeId. Baselines expire after four captures; an expired/different scope fails explicitly. Truncated snapshots do not prove there were no other changes.",
+            .summary = "Inspect a semantic snapshot or its changes",
+            .input_schema = minify(
+                \\{"type":"object","properties":{"backendNodeId":{"type":"integer"},"frameId":{"type":"integer"},"since":{"type":"integer"},"maxBytes":{"type":"integer","minimum":512,"maximum":65536,"default":8192},"maxDepth":{"type":"integer"}}}
             ),
         },
         .download => .{

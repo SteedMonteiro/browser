@@ -64,10 +64,6 @@ fn dispatchConsoleMessage(values: []const js.Value, console_type: Notification.C
         .local = local,
         .timestamp = ts,
         .url = exec.url.*,
-        .frame_id = switch (exec.js.global) {
-            .frame => |f| f._frame_id,
-            .worker => |w| w.page.frame._frame_id,
-        },
         .stack = stack,
     });
 }

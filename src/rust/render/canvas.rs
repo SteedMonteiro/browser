@@ -202,7 +202,7 @@ pub unsafe extern "C" fn lp_canvas_text(
             let Some(mut glyphs) = Pixmap::new(layout.width().ceil() as u32 + 2, height) else {
                 return;
             };
-            renderer.draw_layout(&mut glyphs, &layout, 0.0, y - offset_y);
+            renderer.draw_layout(&mut glyphs, &layout, 0.0, y - offset_y, f32::INFINITY, None);
             let scale = max_width / layout.width();
             bitmap.draw_pixmap(
                 0,

@@ -66,6 +66,7 @@ pages: std.DoublyLinkedList = .{},
 // Popups closed by window.close(). Their Window can still be used by the
 // other Pages' JS.
 closed_pages: std.ArrayList(*Page) = .empty,
+_audio_owners: std.ArrayList(*@import("webapi/audio.zig").Owner) = .empty,
 
 // Every live WorkerGlobalScope of the Pages in this group. A worker's
 // event manager can hold listeners for a target that is freed eagerly here.
@@ -348,6 +349,11 @@ fn deinit(self: *PageGroup) void {
         }
         self.finalizer_callbacks = .empty;
     }
+
+    // Audio wrappers can outlive a Frame in another realm. Retire their
+    // owner references only after all PageGroup finalizer callbacks above.
+    for (self._audio_owners.items) |audio| audio.deinit();
+    self._audio_owners = .empty;
 
     self.globals.deinit();
 

@@ -20,6 +20,7 @@
 // resolved and parsed only when a capture requests a CSS box tree.
 const std = @import("std");
 const color = @import("color.zig");
+const properties = @import("css/properties.zig");
 
 pub const Declared = struct {
     display: ??[]const u8 = null,
@@ -116,9 +117,9 @@ pub const Declared = struct {
 
     pub const names = std.meta.fieldNames(Declared);
 
-    pub fn apply(self: *Declared, name: []const u8, value: []const u8) void {
+    pub fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
         inline for (names) |field| {
-            if (std.ascii.eqlIgnoreCase(field, name)) {
+            if (id == @field(properties.Id, field)) {
                 @field(self, field) = value;
                 return;
             }
@@ -229,112 +230,129 @@ pub const Declaration = extern struct {
 // Expand shorthands before cascading so longhands compete individually,
 // including !important and declaration order. The hot headless path does not
 // call this: its property list and allocation behavior stay unchanged.
-pub fn expand(slots: anytype, name: []const u8, value: []const u8, important: bool) bool {
-    if (std.ascii.eqlIgnoreCase(name, "-webkit-background-clip")) {
-        slots.apply("background-clip", value, important);
-        return true;
-    }
-    // Legacy name alias (CSS Text 3).
-    if (std.ascii.eqlIgnoreCase(name, "word-wrap")) {
-        slots.apply("overflow-wrap", value, important);
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "background-image")) return !deferred(value) and !imageValue(value);
-    if (std.ascii.eqlIgnoreCase(name, "background-clip")) return !deferred(value) and !clipValue(value);
-    if (std.ascii.eqlIgnoreCase(name, "background-color")) return !deferred(value) and !colorValue(value);
-    if (std.ascii.eqlIgnoreCase(name, "padding")) return quad(slots, "padding", "", value, important);
-    if (std.ascii.eqlIgnoreCase(name, "margin")) return quad(slots, "margin", "", value, important);
-    if (std.ascii.eqlIgnoreCase(name, "inset")) return quad(slots, "", "", value, important);
-    inline for (.{ "width", "style", "color" }) |suffix| {
-        if (std.ascii.eqlIgnoreCase(name, "border-" ++ suffix)) return quad(slots, "border", "-" ++ suffix, value, important);
-    }
-    if (std.ascii.eqlIgnoreCase(name, "border-radius")) {
-        const v = words(value) orelse return true;
-        const corners = .{ "top-left", "top-right", "bottom-right", "bottom-left" };
-        const indexes = switch (v.len) {
-            1 => [4]usize{ 0, 0, 0, 0 },
-            2 => [4]usize{ 0, 1, 0, 1 },
-            3 => [4]usize{ 0, 1, 2, 1 },
-            else => [4]usize{ 0, 1, 2, 3 },
-        };
-        inline for (corners, 0..) |corner, i| slots.apply("border-" ++ corner ++ "-radius", v.values[indexes[i]], important);
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "gap") or std.ascii.eqlIgnoreCase(name, "grid-gap")) {
-        const v = words(value) orelse return true;
-        if (v.len > 2) return true;
-        slots.apply("row-gap", v.values[0], important);
-        slots.apply("column-gap", v.values[if (v.len == 2) 1 else 0], important);
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "outline")) {
-        inline for (.{ "inherit", "initial", "unset" }) |keyword| {
-            if (std.ascii.eqlIgnoreCase(value, keyword)) {
-                inline for (.{ "outline-width", "outline-style", "outline-color" }) |field| slots.apply(field, value, important);
+pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: bool) bool {
+    switch (id) {
+        .@"-webkit-background-clip" => {
+            slots.apply(.@"background-clip", value, important);
+            return true;
+        },
+        // Legacy name alias (CSS Text 3).
+        .@"word-wrap" => {
+            slots.apply(.@"overflow-wrap", value, important);
+            return true;
+        },
+        .@"background-image" => return !deferred(value) and !imageValue(value),
+        .@"background-clip" => return !deferred(value) and !clipValue(value),
+        .@"background-color" => return !deferred(value) and !colorValue(value),
+        .padding => return quad(slots, "padding", "", value, important),
+        .margin => return quad(slots, "margin", "", value, important),
+        .inset => return quad(slots, "", "", value, important),
+        .@"border-width" => return quad(slots, "border", "-width", value, important),
+        .@"border-style" => return quad(slots, "border", "-style", value, important),
+        .@"border-color" => return quad(slots, "border", "-color", value, important),
+        .@"border-radius" => {
+            const v = words(value) orelse return true;
+            const corners = .{
+                properties.Id.@"border-top-left-radius",
+                properties.Id.@"border-top-right-radius",
+                properties.Id.@"border-bottom-right-radius",
+                properties.Id.@"border-bottom-left-radius",
+            };
+            const indexes = switch (v.len) {
+                1 => [4]usize{ 0, 0, 0, 0 },
+                2 => [4]usize{ 0, 1, 0, 1 },
+                3 => [4]usize{ 0, 1, 2, 1 },
+                else => [4]usize{ 0, 1, 2, 3 },
+            };
+            inline for (corners, 0..) |corner, i| slots.apply(corner, v.values[indexes[i]], important);
+            return true;
+        },
+        .gap, .@"grid-gap" => {
+            const v = words(value) orelse return true;
+            if (v.len > 2) return true;
+            slots.apply(.@"row-gap", v.values[0], important);
+            slots.apply(.@"column-gap", v.values[if (v.len == 2) 1 else 0], important);
+            return true;
+        },
+        .outline => {
+            inline for (.{ "inherit", "initial", "unset" }) |keyword| {
+                if (std.ascii.eqlIgnoreCase(value, keyword)) {
+                    inline for (.{ properties.Id.@"outline-width", properties.Id.@"outline-style", properties.Id.@"outline-color" }) |field| slots.apply(field, value, important);
+                    return true;
+                }
+            }
+            slots.apply(.@"outline-width", "medium", important);
+            slots.apply(.@"outline-style", "none", important);
+            slots.apply(.@"outline-color", "auto", important);
+            const v = words(value) orelse return true;
+            for (v.values[0..v.len]) |word| {
+                if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "solid") or std.mem.eql(u8, word, "dashed") or std.mem.eql(u8, word, "dotted") or std.mem.eql(u8, word, "auto") or std.mem.eql(u8, word, "double") or std.mem.eql(u8, word, "groove") or std.mem.eql(u8, word, "ridge") or std.mem.eql(u8, word, "inset") or std.mem.eql(u8, word, "outset")) {
+                    slots.apply(.@"outline-style", word, important);
+                } else if (std.mem.eql(u8, word, "thin") or std.mem.eql(u8, word, "medium") or std.mem.eql(u8, word, "thick") or (word.len > 0 and (std.ascii.isDigit(word[0]) or word[0] == '.'))) {
+                    slots.apply(.@"outline-width", word, important);
+                } else slots.apply(.@"outline-color", word, important);
+            }
+            return true;
+        },
+        .border => {
+            inline for (.{ "top", "right", "bottom", "left" }) |side| border(slots, side, value, important);
+            return true;
+        },
+        .@"border-top" => {
+            border(slots, "top", value, important);
+            return true;
+        },
+        .@"border-right" => {
+            border(slots, "right", value, important);
+            return true;
+        },
+        .@"border-bottom" => {
+            border(slots, "bottom", value, important);
+            return true;
+        },
+        .@"border-left" => {
+            border(slots, "left", value, important);
+            return true;
+        },
+        .flex => {
+            if (std.ascii.eqlIgnoreCase(value, "none")) {
+                slots.apply(.@"flex-grow", "0", important);
+                slots.apply(.@"flex-shrink", "0", important);
+                slots.apply(.@"flex-basis", "auto", important);
                 return true;
             }
-        }
-        slots.apply("outline-width", "medium", important);
-        slots.apply("outline-style", "none", important);
-        slots.apply("outline-color", "auto", important);
-        const v = words(value) orelse return true;
-        for (v.values[0..v.len]) |word| {
-            if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "solid") or std.mem.eql(u8, word, "dashed") or std.mem.eql(u8, word, "dotted") or std.mem.eql(u8, word, "auto") or std.mem.eql(u8, word, "double") or std.mem.eql(u8, word, "groove") or std.mem.eql(u8, word, "ridge") or std.mem.eql(u8, word, "inset") or std.mem.eql(u8, word, "outset")) {
-                slots.apply("outline-style", word, important);
-            } else if (std.mem.eql(u8, word, "thin") or std.mem.eql(u8, word, "medium") or std.mem.eql(u8, word, "thick") or (word.len > 0 and (std.ascii.isDigit(word[0]) or word[0] == '.'))) {
-                slots.apply("outline-width", word, important);
-            } else slots.apply("outline-color", word, important);
-        }
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "border")) {
-        inline for (.{ "top", "right", "bottom", "left" }) |side| border(slots, side, value, important);
-        return true;
-    }
-    inline for (.{ "top", "right", "bottom", "left" }) |side| {
-        if (std.ascii.eqlIgnoreCase(name, "border-" ++ side)) {
-            border(slots, side, value, important);
+            if (std.ascii.eqlIgnoreCase(value, "auto")) {
+                slots.apply(.@"flex-grow", "1", important);
+                slots.apply(.@"flex-shrink", "1", important);
+                slots.apply(.@"flex-basis", "auto", important);
+                return true;
+            }
+            const v = words(value) orelse return true;
+            if (v.len == 1 and isNumber(v.values[0])) {
+                slots.apply(.@"flex-grow", v.values[0], important);
+                slots.apply(.@"flex-shrink", "1", important);
+                slots.apply(.@"flex-basis", "0%", important);
+            } else if (v.len == 3) {
+                slots.apply(.@"flex-grow", v.values[0], important);
+                slots.apply(.@"flex-shrink", v.values[1], important);
+                slots.apply(.@"flex-basis", v.values[2], important);
+            }
             return true;
-        }
-    }
-    if (std.ascii.eqlIgnoreCase(name, "flex")) {
-        if (std.ascii.eqlIgnoreCase(value, "none")) {
-            slots.apply("flex-grow", "0", important);
-            slots.apply("flex-shrink", "0", important);
-            slots.apply("flex-basis", "auto", important);
+        },
+        .background => {
+            if (backgroundLonghands(value)) |bg| {
+                slots.apply(.@"background-image", bg.image, important);
+                slots.apply(.@"background-color", bg.color, important);
+                slots.apply(.@"background-clip", bg.clip, important);
+            }
             return true;
-        }
-        if (std.ascii.eqlIgnoreCase(value, "auto")) {
-            slots.apply("flex-grow", "1", important);
-            slots.apply("flex-shrink", "1", important);
-            slots.apply("flex-basis", "auto", important);
+        },
+        .@"text-decoration" => {
+            slots.apply(.@"text-decoration-line", value, important);
             return true;
-        }
-        const v = words(value) orelse return true;
-        if (v.len == 1 and isNumber(v.values[0])) {
-            slots.apply("flex-grow", v.values[0], important);
-            slots.apply("flex-shrink", "1", important);
-            slots.apply("flex-basis", "0%", important);
-        } else if (v.len == 3) {
-            slots.apply("flex-grow", v.values[0], important);
-            slots.apply("flex-shrink", v.values[1], important);
-            slots.apply("flex-basis", v.values[2], important);
-        }
-        return true;
+        },
+        else => return false,
     }
-    if (std.ascii.eqlIgnoreCase(name, "background")) {
-        if (backgroundLonghands(value)) |bg| {
-            slots.apply("background-image", bg.image, important);
-            slots.apply("background-color", bg.color, important);
-            slots.apply("background-clip", bg.clip, important);
-        }
-        return true;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "text-decoration")) {
-        slots.apply("text-decoration-line", value, important);
-        return true;
-    }
-    return false;
 }
 
 pub fn deferred(value: []const u8) bool {
@@ -600,21 +618,21 @@ fn quad(slots: anytype, comptime prefix: []const u8, comptime suffix: []const u8
         3 => [4]usize{ 0, 1, 2, 1 },
         else => [4]usize{ 0, 1, 2, 3 },
     };
-    inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| slots.apply((if (prefix.len == 0) side else prefix ++ "-" ++ side) ++ suffix, v.values[indexes[i]], important);
+    inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| slots.apply(@field(properties.Id, (if (prefix.len == 0) side else prefix ++ "-" ++ side) ++ suffix), v.values[indexes[i]], important);
     return true;
 }
 
 fn border(slots: anytype, comptime side: []const u8, value: []const u8, important: bool) void {
-    slots.apply("border-" ++ side ++ "-width", "medium", important);
-    slots.apply("border-" ++ side ++ "-style", "none", important);
-    slots.apply("border-" ++ side ++ "-color", "currentcolor", important);
+    slots.apply(@field(properties.Id, "border-" ++ side ++ "-width"), "medium", important);
+    slots.apply(@field(properties.Id, "border-" ++ side ++ "-style"), "none", important);
+    slots.apply(@field(properties.Id, "border-" ++ side ++ "-color"), "currentcolor", important);
     const v = words(value) orelse return;
     for (v.values[0..v.len]) |word| {
         if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "solid") or std.mem.eql(u8, word, "dashed") or std.mem.eql(u8, word, "dotted") or std.mem.eql(u8, word, "hidden")) {
-            slots.apply("border-" ++ side ++ "-style", word, important);
+            slots.apply(@field(properties.Id, "border-" ++ side ++ "-style"), word, important);
         } else if (std.mem.eql(u8, word, "thin") or std.mem.eql(u8, word, "medium") or std.mem.eql(u8, word, "thick") or (word.len > 0 and std.ascii.isDigit(word[0]))) {
-            slots.apply("border-" ++ side ++ "-width", word, important);
-        } else slots.apply("border-" ++ side ++ "-color", word, important);
+            slots.apply(@field(properties.Id, "border-" ++ side ++ "-width"), word, important);
+        } else slots.apply(@field(properties.Id, "border-" ++ side ++ "-color"), word, important);
     }
 }
 

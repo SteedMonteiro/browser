@@ -177,7 +177,7 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
                     replaced = true;
                 } else if (el.is(Element.Html.TextArea)) |area| {
-                    text = area.getValue();
+                    text = try area.getValue(arena);
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
                     replaced = true;
                 } else if (el.is(Element.Html.Canvas)) |canvas| {
@@ -223,7 +223,7 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 };
                 try attrs.appendSlice(arena, declarations);
                 const index: u32 = @intCast(boxes.items.len);
-                const scroll = owner.page.element_scroll_positions.get(el);
+                const scroll = owner.page_group.element_scroll_positions.get(el);
                 var translate_x: f32 = 0;
                 for (declarations) |declaration| {
                     if (std.mem.eql(u8, declaration.name[0..declaration.name_len], "transform")) {
@@ -235,7 +235,7 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 try elements.append(arena, el);
                 if (include_frames) if (el.is(Element.Html.IFrame)) |iframe| {
                     if (iframe._window) |window| {
-                        const child_frame = window._frame;
+                        const child_frame = window._frame.get() orelse continue;
                         if (!child_frame.isGoingAway()) {
                             const rect = @import("screenshot.zig").elementLayout(owner, el) orelse continue;
                             const child_viewport = child_frame.getViewport();

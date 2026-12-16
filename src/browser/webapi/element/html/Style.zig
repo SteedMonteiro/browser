@@ -86,12 +86,7 @@ fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
 }
 
 pub fn textChanged(self: *Style, frame: *Frame) void {
-    const sheet = self._sheet orelse return;
-    // CSSOM rules and the cascade both came from the old child text.
-    sheet._css_rules = null;
-    if (!self.asNode().isConnected()) return;
-    const owner = self.asNode().ownerFrame(frame) orelse return;
-    owner._style_manager.sheetModified();
+    self.childrenChanged(frame);
 }
 
 pub fn styleAddedCallback(self: *Style, frame: *Frame) !void {

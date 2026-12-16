@@ -35,8 +35,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     if (!std.mem.eql(u8, cmd.input.action, "getEventListeners")) return error.UnknownMethod;
     const params = (try cmd.params(struct { objectId: []const u8, depth: i32 = 1, pierce: bool = false })) orelse return error.InvalidParams;
     if (params.depth == 0 or params.depth < -1) return error.InvalidParams;
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const inspector = try bc.inspectorSession(cmd.input.session_id);
+    const target = try cmd.target();
+    const inspector = try target.inspectorSession(cmd.routing_session_id);
     const resolved = try inspector.getEventTarget(cmd.arena, params.objectId);
     var listeners: std.ArrayList(EventListener) = .empty;
     const root = resolved.target orelse return cmd.sendResult(.{ .listeners = listeners.items }, .{});
@@ -46,7 +46,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
     var metadata: Metadata = .{ .arena = cmd.arena };
     var metadata_session: js.Inspector.Session = undefined;
-    metadata_session.init(bc.inspector(), &metadata);
+    metadata_session.init(target.bc.inspector(), target.group_id, &metadata);
     defer metadata_session.deinit();
 
     const Pending = struct { target: *EventTarget, depth: i32 };
@@ -54,14 +54,14 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     try pending.append(cmd.arena, .{ .target = root, .depth = params.depth });
     while (pending.pop()) |entry| {
         const node = entry.target.is(Node);
-        const frame = if (node) |n| n.ownerFrame(bc.mainFrame() orelse return error.FrameNotLoaded) else if (entry.target.is(Window)) |window|
-            (if (window._closed) null else window._frame)
+        const frame = if (node) |n| n.ownerFrame(target.mainFrame() orelse return error.FrameNotLoaded) else if (entry.target.is(Window)) |window|
+            (if (window._closed) null else window._frame.get())
         else switch (resolved.context.global) {
             .frame => |f| f,
             else => null,
         };
         const page = if (frame) |f| f.page else resolved.context.page;
-        if (page.event_listeners.lookup.get(@intFromPtr(entry.target))) |types| {
+        if (page.group.event_listeners.lookup.get(@intFromPtr(entry.target))) |types| {
             for (types.items) |typed| {
                 var link = typed.list.first;
                 while (link) |current| {
@@ -97,7 +97,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
                         .columnNumber = if (location) |l| l.columnNumber else -1,
                         .handler = handler,
                         .originalHandler = handler,
-                        .backendNodeId = if (node) |n| (try bc.node_registry.register(n)).id else null,
+                        .backendNodeId = if (node) |n| (try target.node_registry.register(n)).id else null,
                     });
                 }
             }

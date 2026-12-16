@@ -237,6 +237,7 @@ pub fn deinit(self: *Target) void {
 
     // abort all intercepted requests: some of these might callback into the
     // page/scriptmanager. intercept_state stores ids.
+    self.bc.notification.unregister(.http_request_fail, &self.intercept_state);
     for (self.intercept_state.pendingIntercepts()) |transfer_id| {
         if (http_client.findTransfer(transfer_id)) |transfer| {
             transfer.abortParked(error.ClientDisconnect);
@@ -247,6 +248,8 @@ pub fn deinit(self: *Target) void {
     // before the V8 context (and its promise callbacks) get torn down.
     @import("domains/webmcp.zig").cancelAllPending(self);
 
+    self.page_life_cycle_events = false;
+    self.updateContentfulPaintTracking();
     self.deinitIsolatedWorlds();
     self.bc.notification.unregisterAll(self);
     self.clearCapturedResponses();
@@ -282,6 +285,9 @@ pub fn close(self: *Target) !void {
         }
         self.deinitIsolatedWorlds();
         self.target_id = null;
+        if (self.bc.targets.items.len <= 1) {
+            self.session.script_execution_disabled = false;
+        }
     }
     try self.destroyed();
 }
@@ -591,7 +597,10 @@ pub fn fetchEnable(self: *Target, patterns: ?[]const fetch.RequestPattern, authR
     try self.intercept_state.setPatterns(patterns);
     self.fetch_session_id = session_id;
     const notification = self.bc.notification;
+    // Fetch cleanup has its own receiver, independent of Network.enable/disable.
+    try notification.register(.http_request_fail, &self.intercept_state, InterceptState.onRequestFail);
     try notification.register(.http_request_intercept, self, onHttpRequestIntercept);
+    try notification.register(.websocket_request_intercept, self, onWebSocketRequestIntercept);
     try notification.register(.http_response_intercept, self, onHttpResponseIntercept);
     if (authRequests) {
         try notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
@@ -608,27 +617,53 @@ pub fn fetchDisableForSession(self: *Target, session_id: []const u8) void {
 
 fn fetchDisable(self: *Target) void {
     const notification = self.bc.notification;
+    notification.unregister(.http_request_fail, &self.intercept_state);
     notification.unregister(.http_request_intercept, self);
+    notification.unregister(.websocket_request_intercept, self);
     notification.unregister(.http_response_intercept, self);
     notification.unregister(.http_request_auth_required, self);
+    self.intercept_state.cancelWebSockets();
     self.intercept_state.clearPatterns();
     self.fetch_session_id = null;
 }
 
-pub fn lifecycleEventsEnable(self: *Target) !void {
+pub fn lifecycleEventsEnable(self: *Target, attached: ?*AttachedSession) !void {
+    if (attached) |a| {
+        a.domains.insert(.lifecycle);
+    }
     self.page_life_cycle_events = true;
+    self.session.track_contentful_paint = true;
     const notification = self.bc.notification;
+    try notification.register(.frame_contentful_paint, self, onFrameContentfulPaint);
     try notification.register(.frame_network_idle, self, onFrameNetworkIdle);
     try notification.register(.frame_network_almost_idle, self, onFrameNetworkAlmostIdle);
     try notification.register(.frame_settled, self, onFrameSettled);
 }
 
-pub fn lifecycleEventsDisable(self: *Target) void {
+pub fn lifecycleEventsDisable(self: *Target, attached: ?*AttachedSession) void {
+    if (attached) |a| {
+        a.domains.remove(.lifecycle);
+        if (self.enabled(.lifecycle)) {
+            return;
+        }
+    }
     self.page_life_cycle_events = false;
+    self.updateContentfulPaintTracking();
     const notification = self.bc.notification;
+    notification.unregister(.frame_contentful_paint, self);
     notification.unregister(.frame_network_idle, self);
     notification.unregister(.frame_network_almost_idle, self);
     notification.unregister(.frame_settled, self);
+}
+
+fn updateContentfulPaintTracking(self: *const Target) void {
+    for (self.bc.targets.items) |target| {
+        if (target.page_life_cycle_events) {
+            self.session.track_contentful_paint = true;
+            return;
+        }
+    }
+    self.session.track_contentful_paint = false;
 }
 
 pub fn consoleEnable(self: *Target) !void {
@@ -726,8 +761,18 @@ pub fn inspectorSession(self: *const Target, session_id: ?[]const u8) !*js.Inspe
 /// Forwards `cmd`'s raw JSON to the inspector session of the session it was sent through.
 pub fn callInspector(self: *Target, cmd: *const CDP.Command) !void {
     const inspector_session = try self.inspectorSession(cmd.routing_session_id);
+    const env = &self.session.browser.env;
+    const previous = env.inspector_control_session;
+    env.inspector_control_session = self.session;
+    defer env.inspector_control_session = previous;
     inspector_session.send(cmd.input.json);
-    self.session.browser.env.runMicrotasks();
+    if (!env.inspector.?.in_pause_loop) env.runMicrotasks();
+}
+
+fn onFrameContentfulPaint(ctx: *anyopaque, msg: *const Notification.FrameContentfulPaint) !void {
+    const self: *Target = @ptrCast(@alignCast(ctx));
+    if (!self.ownsFrame(msg.frame_id)) return;
+    return @import("domains/page.zig").frameContentfulPaint(self, msg);
 }
 
 fn onFrameSettled(ctx: *anyopaque, msg: *const Notification.FrameSettled) !void {
@@ -775,6 +820,20 @@ fn onHttpRequestIntercept(ctx: *anyopaque, msg: *const Notification.RequestInter
     const arena = self.bc.acquireNotificationArena();
     defer self.bc.releaseNotificationArena();
     try fetch.requestIntercept(arena, self, msg);
+}
+
+fn onWebSocketRequestIntercept(ctx: *anyopaque, msg: *const Notification.WebSocketRequestIntercept) !void {
+    const self: *Target = @ptrCast(@alignCast(ctx));
+    const root_frame_id = msg.socket.ownerRootFrameId();
+    if (root_frame_id != 0) {
+        if (self.frame_id != root_frame_id) return;
+    } else {
+        const targets = self.bc.targets.items;
+        if (targets.len == 0 or targets[0] != self) return;
+    }
+    const arena = self.bc.acquireNotificationArena();
+    defer self.bc.releaseNotificationArena();
+    try fetch.websocketIntercept(arena, self, msg);
 }
 
 fn onHttpResponseIntercept(ctx: *anyopaque, msg: *const Notification.ResponseIntercept) !void {

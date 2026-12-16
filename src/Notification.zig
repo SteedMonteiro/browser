@@ -464,7 +464,6 @@ pub const ConsoleMessage = struct {
     url: ?[]const u8 = null,
     line: ?u32 = null,
     columns: ?u32 = null,
-    frame_id: ?u32 = null,
     stack: ?[]const u8 = null,
 };
 

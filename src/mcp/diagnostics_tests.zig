@@ -107,9 +107,10 @@ test "Diagnostics integration: actions distinguish dispatch, verification and di
     const failed = try call(server, &out, "verify", .{ .script = "false", .timeout = 1 });
     try testing.expect(failed.object.get("result").?.object.get("isError").?.bool);
     const disabled = try call(server, &out, "click", .{ .selector = "#disabled" });
-    try testing.expect(std.mem.find(u8, disabled.object.get("error").?.object.get("message").?.string, "ActionBlocked") != null);
+    try testing.expect(disabled.object.get("result").?.object.get("isError").?.bool);
+    try testing.expect(std.mem.find(u8, content(disabled), "ActionBlocked") != null);
     const invalid = try call(server, &out, "click", .{ .selector = "#save", .expect = 42 });
-    try testing.expect(invalid.object.get("error") != null);
+    try testing.expect(invalid.object.get("result").?.object.get("isError").?.bool);
 }
 
 test "Diagnostics integration: observers share the exact page, never acquire browser control, and retain independent cursors" {
