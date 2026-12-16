@@ -9,3 +9,4 @@ lightpanda.id
 /src/rust/target/
 src/snapshot.bin
 result
+.DS_Store

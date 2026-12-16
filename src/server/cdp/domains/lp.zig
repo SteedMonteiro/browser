@@ -21,9 +21,11 @@ const lp = @import("lightpanda");
 
 const CDP = @import("../CDP.zig");
 const dom = @import("dom.zig");
+const storage_domain = @import("storage.zig");
 const Base64Body = @import("network.zig").Base64Body;
 
 const Robots = @import("../../../network/Robots.zig");
+const URL = @import("../../../browser/URL.zig");
 const DOMNode = @import("../../../browser/webapi/Node.zig");
 const Selector = @import("../../../browser/webapi/selector/Selector.zig");
 const NodeRegistry = @import("../../../NodeRegistry.zig");
@@ -58,6 +60,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         debugCapabilities,
         configureDiagnostics,
         readDiagnostics,
+        importStorageState,
+        exportStorageState,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
@@ -81,7 +85,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .configureCDP => return configureCDP(cmd),
         .configureLoading => return configureLoading(cmd),
         .version => return version(cmd),
-        .debugCapabilities => return cmd.sendResult(.{ .version = lp.build_config.version, .pauseTransport = true, .conditionalBreakpoints = true, .exceptionPause = true, .exceptionPauseModes = &[_][]const u8{ "none", "uncaught", "all" }, .steps = true, .diagnostics = true }, .{}),
+        .debugCapabilities => return cmd.sendResult(.{ .version = lp.build_config.version, .pauseTransport = true, .conditionalBreakpoints = true, .exceptionPause = true, .exceptionPauseModes = &[_][]const u8{ "none", "uncaught", "all" }, .steps = true, .diagnostics = true, .storageState = true }, .{}),
         .configureDiagnostics => {
             const bc = cmd.browser_context orelse return error.NoBrowserContext;
             const params = (try cmd.params(struct { enabled: bool })) orelse return error.InvalidParams;
@@ -95,6 +99,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
             if (query.includeBodies) return error.InvalidParams;
             return cmd.sendResult(try bc.session.diagnostics.read(cmd.arena, query), .{});
         },
+        .importStorageState => return importStorageState(cmd),
+        .exportStorageState => return exportStorageState(cmd),
     }
 }
 
@@ -1445,4 +1451,216 @@ fn dumpContent(ctx: *testing.TestContext, id: i64, format: []const u8) ![]const 
     const result = (try dumpReply(ctx, id)).get("result").?.object;
     try testing.expectEqual(format, result.get("format").?.string);
     return result.get("content").?.string;
+}
+
+const StorageEntryInput = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+const OriginStateInput = struct {
+    origin: []const u8,
+    localStorage: []const StorageEntryInput = &.{},
+};
+
+const OriginsWriter = struct {
+    shed: *const @import("../../../browser/webapi/storage/storage.zig").Shed,
+
+    pub fn jsonStringify(self: *const OriginsWriter, w: anytype) !void {
+        try w.beginArray();
+        var origin_it = self.shed._origins.iterator();
+        while (origin_it.next()) |kv| {
+            const local = &kv.value_ptr.*.local;
+            if (local.getLength() == 0) continue;
+
+            try w.beginObject();
+            try w.objectField("origin");
+            try w.write(kv.key_ptr.*);
+            try w.objectField("localStorage");
+            try w.beginArray();
+            var entry_it = local.iterator();
+            while (entry_it.next()) |entry| {
+                try w.beginObject();
+                try w.objectField("name");
+                try w.write(entry.key_ptr.*);
+                try w.objectField("value");
+                try w.write(entry.value_ptr.*);
+                try w.endObject();
+            }
+            try w.endArray();
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+};
+
+fn normalizeHttpOriginKey(arena: std.mem.Allocator, raw_origin: []const u8) !?[]const u8 {
+    const raw_z = try arena.dupeSentinel(u8, raw_origin, 0);
+    const resolved = URL.resolve(arena, "", raw_z, .{}) catch return null;
+    return try URL.getOrigin(arena, resolved);
+}
+
+fn importStorageState(cmd: *CDP.Command) !void {
+    const Params = struct {
+        cookies: []const storage_domain.CdpCookie = &.{},
+        origins: []const OriginStateInput = &.{},
+        replace: bool = false,
+        browserContextId: ?[]const u8 = null,
+    };
+    const params = (try cmd.params(Params)) orelse return error.InvalidParams;
+
+    const bc = cmd.browser_context orelse blk: {
+        if (params.browserContextId != null) return error.BrowserContextNotLoaded;
+        break :blk try cmd.createBrowserContext();
+    };
+    if (params.browserContextId) |browser_context_id| {
+        if (!std.mem.eql(u8, browser_context_id, bc.id)) {
+            return error.UnknownBrowserContextId;
+        }
+    }
+
+    const normalized_origins = try cmd.arena.alloc([]const u8, params.origins.len);
+    for (params.origins, 0..) |origin_state, idx| {
+        normalized_origins[idx] = (try normalizeHttpOriginKey(cmd.arena, origin_state.origin)) orelse {
+            return cmd.sendError(-32602, "Invalid origin in storageState", .{});
+        };
+    }
+
+    if (params.replace) {
+        bc.session.cookie_jar.clearRetainingCapacity();
+        var origin_it = bc.session.storage_shed._origins.valueIterator();
+        while (origin_it.next()) |bucket_ptr| {
+            bucket_ptr.*.local.clear();
+        }
+    }
+
+    var imported_cookies: usize = 0;
+    if (params.cookies.len > 0) {
+        imported_cookies = storage_domain.setCdpCookies(&bc.session.cookie_jar, params.cookies) catch |err| {
+            _ = storage_domain.refusal(err) orelse return err;
+            return cmd.sendError(-32602, "Invalid cookie fields", .{});
+        };
+    }
+
+    var imported_items: usize = 0;
+    const alloc = bc.session.browser.app.allocator;
+    for (params.origins, normalized_origins) |origin_state, origin_key| {
+        const bucket = try bc.session.storage_shed.getOrPut(alloc, origin_key);
+        for (origin_state.localStorage) |entry| {
+            bucket.local.setItem(entry.name, entry.value) catch |err| switch (err) {
+                error.QuotaExceeded => return cmd.sendError(-32000, "localStorage quota exceeded", .{}),
+                else => return err,
+            };
+            imported_items += 1;
+        }
+    }
+
+    return cmd.sendResult(.{
+        .importedCookies = imported_cookies,
+        .importedOrigins = params.origins.len,
+        .importedLocalStorageItems = imported_items,
+    }, .{});
+}
+
+fn exportStorageState(cmd: *CDP.Command) !void {
+    const Params = struct {
+        includeCookieValues: bool = false,
+        browserContextId: ?[]const u8 = null,
+    };
+    const params = (try cmd.params(Params)) orelse Params{};
+
+    const bc = cmd.browser_context orelse {
+        if (params.browserContextId != null) return error.BrowserContextNotLoaded;
+        return cmd.sendResult(.{
+            .cookies = [_]storage_domain.ResCookie{},
+            .origins = [_]OriginStateInput{},
+        }, .{});
+    };
+    if (params.browserContextId) |browser_context_id| {
+        if (!std.mem.eql(u8, browser_context_id, bc.id)) {
+            return error.UnknownBrowserContextId;
+        }
+    }
+
+    bc.session.cookie_jar.removeExpired(null);
+    return cmd.sendResult(.{
+        .cookies = storage_domain.CookieWriter{
+            .jar = &bc.session.cookie_jar,
+            .include_values = params.includeCookieValues,
+        },
+        .origins = OriginsWriter{ .shed = &bc.session.storage_shed },
+    }, .{});
+}
+
+test "cdp.lp: importStorageState and exportStorageState round-trip cookies and multi-origin localStorage" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SS" });
+
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "LP.importStorageState",
+        .params = .{
+            .cookies = &[_]storage_domain.CdpCookie{
+                .{ .name = "sid", .value = "super-secret-cookie", .domain = "app.example.com", .secure = true, .httpOnly = true },
+            },
+            .origins = &[_]OriginStateInput{
+                .{
+                    .origin = "https://App.Example.com:443/dashboard",
+                    .localStorage = &[_]StorageEntryInput{
+                        .{ .name = "theme", .value = "studio-light" },
+                    },
+                },
+                .{
+                    .origin = "https://auth.example.com",
+                    .localStorage = &[_]StorageEntryInput{
+                        .{ .name = "tenant", .value = "rize" },
+                    },
+                },
+            },
+        },
+    });
+    try ctx.expectSentResult(.{
+        .importedCookies = 1,
+        .importedOrigins = 2,
+        .importedLocalStorageItems = 2,
+    }, .{ .id = 1 });
+
+    // Default exportStorageState redacts cookie values.
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "LP.exportStorageState",
+    });
+    const redacted = try dumpReply(&ctx, 2);
+    const redacted_res = redacted.get("result").?.object;
+    const redacted_cookies = redacted_res.get("cookies").?.array.items;
+    try testing.expectEqual(@as(usize, 1), redacted_cookies.len);
+    try testing.expectEqualSlices(u8, "[redacted]", redacted_cookies[0].object.get("value").?.string);
+    const origins = redacted_res.get("origins").?.array.items;
+    try testing.expectEqual(@as(usize, 2), origins.len);
+
+    // Explicit includeCookieValues reveals the actual stored cookie value.
+    try ctx.processMessage(.{
+        .id = 3,
+        .method = "LP.exportStorageState",
+        .params = .{ .includeCookieValues = true },
+    });
+    const full = try dumpReply(&ctx, 3);
+    const full_cookies = full.get("result").?.object.get("cookies").?.array.items;
+    try testing.expectEqualSlices(u8, "super-secret-cookie", full_cookies[0].object.get("value").?.string);
+
+    // Invalid origin fails before mutating storage_shed or cookie_jar.
+    try ctx.processMessage(.{
+        .id = 4,
+        .method = "LP.importStorageState",
+        .params = .{
+            .replace = true,
+            .origins = &[_]OriginStateInput{
+                .{ .origin = "javascript:alert(1)", .localStorage = &[_]StorageEntryInput{} },
+            },
+        },
+    });
+    try ctx.expectSentError(-32602, "Invalid origin in storageState", .{ .id = 4 });
+    try testing.expectEqual(@as(usize, 1), bc.session.cookie_jar.len);
 }
