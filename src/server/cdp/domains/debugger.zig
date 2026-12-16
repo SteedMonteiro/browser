@@ -113,7 +113,7 @@ test "cdp.debugger: a debugger statement handles resume from the inbox" {
     try ctx.processMessage(.{ .id = 20, .method = "Debugger.enable" });
     const arena = try testing.base.test_app.arena_pool.acquire(.tiny, "debugger resume");
     const raw = try arena.dupe(u8, "{\"id\":22,\"method\":\"Debugger.resume\",\"sessionId\":\"SID-PRIMARY\"}");
-    ctx.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = .{ .id = 22, .method = "Debugger.resume", .sessionId = "SID-PRIMARY" } } });
+    ctx.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = .{ .id = 22, .method = "Debugger.resume", .sessionId = "SID-PRIMARY" }, .link = &ctx.cdp().link } });
     try ctx.processMessage(.{ .id = 21, .method = "Runtime.evaluate", .params = .{ .expression = "debugger; 40 + 2", .returnByValue = true } });
     try ctx.expectSentEvent("Debugger.paused", .{ .reason = "other" }, .{ .session_id = "SID-PRIMARY" });
     try ctx.expectSentEvent("Debugger.resumed", null, .{ .session_id = "SID-PRIMARY" });

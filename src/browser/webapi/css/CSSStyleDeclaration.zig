@@ -258,7 +258,6 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
                         const pixels = @round(@as(f64, rect.css_line_height) * 1_000_000) / 1_000_000;
                         return frame.local_arena.print("{d}px", .{pixels}) catch "normal";
                     }
-                    return "normal";
                 }
             }
         }
@@ -278,6 +277,7 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
             },
             // Inherited: the nearest declaration up the tree wins.
             .@"text-transform" => return style_manager.textTransform(element).keyword(),
+            .@"white-space" => return style_manager.whiteSpaceKeyword(element),
             .position => return style_manager.position(element).keyword(),
             else => {},
         }
@@ -837,14 +837,23 @@ fn applyParsedDeclaration(self: *CSSStyleDeclaration, declaration: CssParser.Dec
 
 fn applyParsed(self: *CSSStyleDeclaration, id: properties.Id, value: []const u8, important: bool, frame: *Frame) !void {
     if (id == .background) {
-        if (CaptureStyle.backgroundLonghands(value)) |bg| {
+        if (CaptureStyle.deferred(value)) {
+            if (!important) {
+                inline for (background_ids) |longhand| {
+                    if (self.findProperty(longhand)) |stored| {
+                        if (stored._important) return;
+                    }
+                }
+            }
+        } else if (CaptureStyle.backgroundLonghands(value)) |bg| {
             _ = try self.removeDeclared(.background, frame);
             inline for (background_ids, .{ bg.image, bg.color, bg.clip }) |longhand, part| {
                 try self.applyParsed(longhand, part, important, frame);
             }
             return;
+        } else if (!shorthands.accepts(.background, value)) {
+            return;
         }
-        if (!shorthands.accepts(.background, value)) return;
     }
     if (properties.boxShorthand(id)) |shorthand| {
         if (!important) {
@@ -884,14 +893,19 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
     }
 
     if (id == .background) {
-        if (CaptureStyle.backgroundLonghands(value)) |bg| {
+        if (CaptureStyle.deferred(value)) {
+            inline for (background_ids) |longhand| {
+                _ = try self.removeDeclared(longhand, frame);
+            }
+        } else if (CaptureStyle.backgroundLonghands(value)) |bg| {
             var changed = (try self.removeDeclared(.background, frame)) != null;
             inline for (background_ids, .{ bg.image, bg.color, bg.clip }) |longhand, part| {
                 changed = (try self.setPropertyImpl(longhand, part, important, frame)) or changed;
             }
             return changed;
+        } else if (!shorthands.accepts(.background, value)) {
+            return false;
         }
-        if (!shorthands.accepts(.background, value)) return false;
     }
     if (properties.boxShorthand(id)) |shorthand| {
         if (color.usesSubstitution(value)) {
@@ -915,6 +929,12 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
         return x or y;
     }
 
+    if (id == .@"background-image" and !CaptureStyle.deferred(value) and !image.accepts(frame.local_arena, value)) {
+        return false;
+    }
+    if (id == .@"background-clip" and !CaptureStyle.validBackgroundDeclaration("background-clip", value)) {
+        return false;
+    }
     if (id == .display and color.usesSubstitution(value) == false and StyleManager.DisplayKeyword.isValid(value) == false) {
         // An invalid value leaves the declaration as it was
         return false;

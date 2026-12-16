@@ -716,7 +716,9 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
         if (maybe_tool) |tool| raw_result = restoreEchoedPlaceholders(arena, tool, arguments, raw_result);
     }
     var result = raw_result catch |err| {
-        session.recordDiagnostic(.{ .kind = .action, .level = .@"error", .message = errorMessage(err) });
+        if (err != error.Cancelled and err != error.InvalidParams) {
+            session.recordDiagnostic(.{ .kind = .action, .level = .@"error", .message = errorMessage(err) });
+        }
         return err;
     };
     result.operation_id = operation_id;
@@ -735,7 +737,7 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
     if (journal.enabled) {
         const batch = journal.read(arena, .{ .since = @min(since, journal.sequence), .limit = 3, .maxBytes = 2048, .minLevel = .warning }) catch return error.OutOfMemory;
         result.diagnostics = batch;
-        if (opts.nav_note and tool != .diagnostics and tool != .capabilities and batch.events.len > 0) {
+        if (opts.nav_note and tool != .diagnostics and tool != .capabilities and result.failure != .invalid_params and result.failure != .cancelled and batch.events.len > 0) {
             result.data_text = result.text;
             var summary: std.Io.Writer.Allocating = .init(arena);
             summary.writer.writeAll(result.text) catch return error.OutOfMemory;
@@ -744,7 +746,7 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
             if (batch.hasMore or batch.historyTruncated) summary.writer.writeAll("\nMore or lost evidence: read diagnostics with a cursor.") catch return error.OutOfMemory;
             result.text = summary.written();
         }
-        if (opts.nav_note) session.diagnostic_cursor = batch.cursor;
+        if (opts.nav_note and result.failure != .invalid_params and result.failure != .cancelled) session.diagnostic_cursor = batch.cursor;
     }
     if (result.page_state) |*state| {
         state.operationId = result.operation_id;
@@ -753,7 +755,7 @@ fn callObserved(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
     }
     // Scrub BEFORE diagnostics, tool_observer (traces), and model/MCP return.
     try scrubToolResult(arena, session, &result);
-    if (tool != .diagnostics and tool != .capabilities and tool != .snapshot) {
+    if (tool != .diagnostics and tool != .capabilities and tool != .snapshot and result.failure != .invalid_params and result.failure != .cancelled) {
         session.recordDiagnostic(.{ .kind = .action, .level = if (result.is_error) .@"error" else .debug, .message = if (result.is_error) result.text else tool_name, .durationMs = lp.datetime.milliTimestamp(.boot) - started });
     }
     return result;
@@ -2259,7 +2261,7 @@ fn waitForPromise(page: *lp.Frame, promise: lp.js.Promise, timeout_ms: u32) ?Too
     };
     var runner = page._session.runner(.{});
     runner.waitUntil(page._frame_id, timeout_ms, PromiseSettled{ .promise = promise }) catch |err| return switch (err) {
-        error.Cancelled => .{ .text = "promise: cancelled", .is_error = true },
+        error.Cancelled => .{ .text = "promise: cancelled", .is_error = true, .failure = .cancelled },
         error.Timeout => .{ .text = "promise: timed out waiting for resolution", .is_error = true },
         else => .{ .text = "promise: tick failed", .is_error = true },
     };
@@ -3520,9 +3522,10 @@ test "click: the result says when the target is disabled or hidden" {
     defer page.close();
 
     const aa = testing.arena_allocator;
+    const disabled_args = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"selector\":\"#btnDisabled\"}", .{});
+    try std.testing.expectError(error.ActionBlocked, call(aa, page.session, &registry, "click", disabled_args, .{ .source = .user }));
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "{\"selector\":\"#btn\"}", null },
-        .{ "{\"selector\":\"#btnDisabled\"}", "but it is disabled" },
         .{ "{\"selector\":\"#btnHidden\"}", "but it is hidden" },
         .{ "{\"selector\":\"#btnInvisible\"}", "but it is hidden" },
     }) |case| {

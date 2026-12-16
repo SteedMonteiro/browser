@@ -946,10 +946,14 @@ test "cdp.dom: scrollIntoViewIfNeeded brings the node's quads into the viewport"
     });
     try ctx.expectSentResult(.{ .nodeIds = &.{1} }, .{ .id = 2 });
 
-    // Push the target below the fold.
+    // Push the target below the fold (empty <p> margins collapse in CSS layout).
     _ = try ls.local.compileAndRun(
         \\const far = document.getElementById('btn');
-        \\for (let i = 0; i < 300; i++) document.body.insertBefore(document.createElement('p'), far);
+        \\for (let i = 0; i < 300; i++) {
+        \\  const p = document.createElement('p');
+        \\  p.style.height = '10px';
+        \\  document.body.insertBefore(p, far);
+        \\}
     , null);
     try testing.expect((try ls.local.compileAndRun("far.getBoundingClientRect().top > window.innerHeight", null)).isTrue());
 
@@ -1691,14 +1695,13 @@ test "cdp.dom: getBoxModel" {
         .method = "DOM.getBoxModel",
         .params = .{ .nodeId = 3 },
     });
-    // A block in normal flow is as wide as the body, and the first block
-    // starts at its parent's top. Its text makes it one line tall.
+    // Body has an 8px UA margin, so the explicitly sized 80x20 <p> starts at (8, 8).
     try ctx.expectSentResult(.{ .model = BoxModel{
-        .content = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .padding = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .border = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .margin = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .width = 1920,
+        .content = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .padding = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .border = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .margin = Quad{ 8.0, 8.0, 88.0, 8.0, 88.0, 28.0, 8.0, 28.0 },
+        .width = 80,
         .height = 20,
     } }, .{ .id = 5 });
 }

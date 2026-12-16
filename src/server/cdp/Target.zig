@@ -237,9 +237,8 @@ pub fn deinit(self: *Target) void {
 
     // abort all intercepted requests: some of these might callback into the
     // page/scriptmanager. intercept_state stores ids.
-    self.bc.notification.unregister(.http_request_fail, &self.intercept_state);
     for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-        if (http_client.findTransfer(transfer_id)) |transfer| {
+        if (fetch.pausedTransfer(http_client, transfer_id)) |transfer| {
             transfer.abortParked(error.ClientDisconnect);
         }
     }
@@ -597,8 +596,6 @@ pub fn fetchEnable(self: *Target, patterns: ?[]const fetch.RequestPattern, authR
     try self.intercept_state.setPatterns(patterns);
     self.fetch_session_id = session_id;
     const notification = self.bc.notification;
-    // Fetch cleanup has its own receiver, independent of Network.enable/disable.
-    try notification.register(.http_request_fail, &self.intercept_state, InterceptState.onRequestFail);
     try notification.register(.http_request_intercept, self, onHttpRequestIntercept);
     try notification.register(.websocket_request_intercept, self, onWebSocketRequestIntercept);
     try notification.register(.http_response_intercept, self, onHttpResponseIntercept);
@@ -617,7 +614,6 @@ pub fn fetchDisableForSession(self: *Target, session_id: []const u8) void {
 
 fn fetchDisable(self: *Target) void {
     const notification = self.bc.notification;
-    notification.unregister(.http_request_fail, &self.intercept_state);
     notification.unregister(.http_request_intercept, self);
     notification.unregister(.websocket_request_intercept, self);
     notification.unregister(.http_response_intercept, self);

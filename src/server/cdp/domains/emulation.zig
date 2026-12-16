@@ -143,9 +143,9 @@ fn setDeviceMetricsOverride(cmd: *CDP.Command) !void {
     // Same convention for deviceScaleFactor: 0 means "don't override".
     const dsf: f32 = if (params.deviceScaleFactor) |v| @floatCast(v) else current.scale;
     browser.setViewportOverride(.{
-        .width = if (params.width > 0) params.width else Viewport.default.width,
-        .height = if (params.height > 0) params.height else Viewport.default.height,
-        .scale = if (dsf > 0) dsf else Viewport.default.scale,
+        .width = if (params.width > 0) params.width else current.width,
+        .height = if (params.height > 0) params.height else current.height,
+        .scale = if (dsf > 0) dsf else current.scale,
         .screen_width = if (params.screenWidth orelse 0 > 0) params.screenWidth else current.screen_width,
         .screen_height = if (params.screenHeight orelse 0 > 0) params.screenHeight else current.screen_height,
     });

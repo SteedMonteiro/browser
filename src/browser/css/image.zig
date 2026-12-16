@@ -44,6 +44,51 @@ pub fn computed(arena: Allocator, value: []const u8, base: []const u8) []const u
     return buf.written();
 }
 
+/// Whether `value` is a valid CSS `<image>` list (or `none`) for `background-image`.
+pub fn accepts(arena: Allocator, value: []const u8) bool {
+    var it: grammar.Components = .init(value);
+    var expect_item = true;
+    var count: usize = 0;
+    while (it.next()) |c| {
+        if (c.token == .comma) {
+            if (expect_item) return false;
+            expect_item = true;
+            continue;
+        }
+        if (!expect_item) return false;
+        if (!acceptsImage(arena, c)) return false;
+        expect_item = false;
+        count += 1;
+    }
+    return count > 0 and !expect_item;
+}
+
+fn acceptsImage(arena: Allocator, c: Component) bool {
+    if (c.isKeyword(&.{"none"})) return true;
+    switch (c.token) {
+        .url => return true,
+        .function => |name| {
+            const args = functionArgs(c);
+            if (std.ascii.eqlIgnoreCase(name, "url") or std.ascii.eqlIgnoreCase(name, "src")) {
+                if (grammar.single(args)) |arg| {
+                    return arg.token == .string;
+                }
+                return false;
+            }
+            if (Gradient.of(name)) |gradient| {
+                var aw = Writer.Allocating.init(arena);
+                gradient.write(arena, args, &aw.writer) catch return false;
+                return true;
+            }
+            if (std.ascii.eqlIgnoreCase(name, "image-set") or std.ascii.eqlIgnoreCase(name, "-webkit-image-set")) {
+                return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn writeList(arena: Allocator, value: []const u8, base: []const u8, w: *Writer) Writer.Error!void {
     var it: grammar.Components = .init(value);
     while (it.next()) |c| {

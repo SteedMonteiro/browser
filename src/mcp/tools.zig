@@ -749,14 +749,14 @@ test "MCP - a search result names its engine in _meta" {
     const server = try testLoadPage("about:blank", &out.writer);
     defer server.deinit();
 
-    try sendToolResult(server, .{ .integer = 1 }, .{ .text = "1. **a** — https://a.test", .search_engine = "brave" });
+    try sendToolResult(server, .{ .integer = 1 }, .{ .text = "1. **a** — https://a.test", .search_engine = "brave" }, false);
     try testing.expectJson(.{ .id = 1, .result = .{
         .content = &.{.{ .type = "text", .text = "1. **a** — https://a.test" }},
         ._meta = .{ .@"io.lightpanda/searchEngine" = "brave" },
     } }, out.written());
 
     out.clearRetainingCapacity();
-    try sendToolResult(server, .{ .integer = 2 }, .{ .text = "No results." });
+    try sendToolResult(server, .{ .integer = 2 }, .{ .text = "No results." }, false);
     try testing.expect(std.mem.find(u8, out.written(), "_meta") == null);
 }
 

@@ -575,9 +575,15 @@ pub fn bodyHeight(self: *Document, body: *Element) f64 {
 /// What the viewport scrolls over: the document, at least viewport-sized.
 pub fn scrollSize(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
+    const viewport = frame.getViewport();
+    if (screenshot.geometryFor(frame)) |geometry| {
+        return .{
+            .width = @max(@ceil(geometry.extent_width), @as(f64, @floatFromInt(viewport.width))),
+            .height = @max(@ceil(geometry.extent_height), @as(f64, @floatFromInt(viewport.height))),
+        };
+    } else |_| {}
     const size = self.extent();
     const positioned = self.positionedScrollExtent(frame);
-    const viewport = frame.getViewport();
     return .{
         .width = @max(size.width, positioned.width, @as(f64, @floatFromInt(viewport.width))),
         .height = @max(size.height, positioned.height, @as(f64, @floatFromInt(viewport.height))),
@@ -1222,7 +1228,7 @@ fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.
                     // elements contained by the vertical band
                     const l = HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
                     const shown_left = l - shift.x;
-                    inside = x >= shown_left and x <= shown_left + element.boxAxis(frame, .width);
+                    inside = x >= shown_left and x <= shown_left + layout.boxWidth(element, owner);
                     left = l;
                 }
                 // Read for a hit only: most boxes the walk visits aren't
@@ -1376,7 +1382,7 @@ const HitLevel = struct {
         const y_out = point.y < top or point.y > top + layout.boxHeight(element, owner);
         const x_out = if (point.ignore_x) false else blk: {
             const left = leftOfLevel(levels, index, owner, frame) - moved.x;
-            break :blk point.x < left or point.x > left + element.boxAxis(frame, .width);
+            break :blk point.x < left or point.x > left + layout.boxWidth(element, owner);
         };
         if (y_out == false and x_out == false) {
             return false;

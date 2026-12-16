@@ -160,6 +160,9 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 var kind: u32 = 0;
                 var replaced = false;
                 var menu_select: ?*Element.Html.Select = null;
+                var control_width: ?f64 = null;
+                var control_height: ?f64 = null;
+                var textarea_control = false;
                 if (el.getTag() == .svg) {
                     var aw: std.Io.Writer.Allocating = .init(arena);
                     try dump.deep(el.asNode(), .{ .shadow = .skip, .format_element = formatSvgElement }, &aw.writer, owner);
@@ -175,10 +178,17 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                 } else if (el.is(Element.Html.Input)) |input| {
                     text = input.getRedactedValue();
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
+                    const font_size = owner._style_manager.computedFontSize(el);
+                    control_width = input.widgetSize(.width) orelse input.naturalSize(.width, font_size);
+                    control_height = input.widgetSize(.height) orelse input.naturalSize(.height, font_size);
                     replaced = true;
                 } else if (el.is(Element.Html.TextArea)) |area| {
                     text = try area.getValue(arena);
                     if (text.len == 0) text = el.getAttributeInterned("placeholder") orelse "";
+                    const font_size = owner._style_manager.computedFontSize(el);
+                    control_width = area.naturalSize(.width, font_size);
+                    control_height = area.naturalSize(.height, font_size);
+                    textarea_control = true;
                     replaced = true;
                 } else if (el.is(Element.Html.Canvas)) |canvas| {
                     text = try canvas.capturePng(arena);
@@ -190,9 +200,30 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                         kind = 3;
                     } else text = el.getAttributeInterned("alt") orelse "";
                     replaced = true;
+                } else if (el.is(Element.Html.IFrame) != null) {
+                    replaced = true;
                 }
                 // SVG and replaced-element dimensions often live in attributes.
                 var attrs: std.ArrayList(CaptureStyle.Declaration) = .empty;
+                if (el._type != .html and kind == 0) {
+                    try attrs.append(arena, .{ .name = "-lp-foreign", .name_len = "-lp-foreign".len, .value = "1", .value_len = 1 });
+                }
+                if (control_width) |w| {
+                    const value = try arena.print("{d}px", .{w});
+                    try attrs.append(arena, .{ .name = "-lp-control-width", .name_len = "-lp-control-width".len, .value = value.ptr, .value_len = value.len });
+                }
+                if (control_height) |h| {
+                    const value = try arena.print("{d}px", .{h});
+                    try attrs.append(arena, .{ .name = "-lp-control-height", .name_len = "-lp-control-height".len, .value = value.ptr, .value_len = value.len });
+                }
+                if (textarea_control) {
+                    try attrs.append(arena, .{ .name = "-lp-textarea", .name_len = "-lp-textarea".len, .value = "1", .value_len = 1 });
+                }
+                switch (owner._style_manager.sizeContainment(el)) {
+                    .normal => {},
+                    .inline_size => try attrs.append(arena, .{ .name = "-lp-contain-size", .name_len = "-lp-contain-size".len, .value = "inline", .value_len = 6 }),
+                    .size => try attrs.append(arena, .{ .name = "-lp-contain-size", .name_len = "-lp-contain-size".len, .value = "size", .value_len = 4 }),
+                }
                 if (include_frames and kind == 2) try appendSvgSprites(arena, owner, el, &attrs);
                 if (menu_select) |select| {
                     const menu_state = if (el.isDisabled()) "disabled" else "enabled";

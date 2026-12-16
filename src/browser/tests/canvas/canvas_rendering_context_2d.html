@@ -116,11 +116,15 @@
   const element = document.createElement("canvas");
   const ctx = element.getContext("2d");
 
-  // Zero or negative width/height should throw IndexSizeError.
+  // Zero width/height throws IndexSizeError; negative dimensions flip the rect per HTML spec.
   testing.expectError('Index or size', () => ctx.getImageData(0, 0, 0, 10));
   testing.expectError('Index or size', () => ctx.getImageData(0, 0, 10, 0));
-  testing.expectError('Index or size', () => ctx.getImageData(0, 0, -5, 10));
-  testing.expectError('Index or size', () => ctx.getImageData(0, 0, 10, -5));
+  const negW = ctx.getImageData(5, 0, -5, 10);
+  testing.expectEqual(5, negW.width);
+  testing.expectEqual(10, negW.height);
+  const negH = ctx.getImageData(0, 5, 10, -5);
+  testing.expectEqual(10, negH.width);
+  testing.expectEqual(5, negH.height);
 }
 </script>
 
@@ -178,15 +182,15 @@
   testing.expectEqual("10px sans-serif", ctx.font);
   let m = ctx.measureText("ab");
   testing.expectEqual(true, m instanceof TextMetrics);
-  testing.expectEqual(12, m.width);
+  testing.expectTrue(m.width > 8 && m.width < 20);
 
   ctx.font = "bold 20px Arial";
   testing.expectEqual("bold 20px Arial", ctx.font);
   m = ctx.measureText("hello");
-  testing.expectEqual(60, m.width);
+  testing.expectTrue(m.width > 30 && m.width < 80);
   testing.expectEqual(16, m.actualBoundingBoxAscent);
   testing.expectEqual(4, m.actualBoundingBoxDescent);
-  testing.expectEqual(60, m.actualBoundingBoxRight);
+  testing.expectEqual(m.width, m.actualBoundingBoxRight);
   testing.expectEqual(0, m.actualBoundingBoxLeft);
   testing.expectEqual(0, ctx.measureText("").width);
 
@@ -194,13 +198,15 @@
   ctx.font = "bold";
   testing.expectEqual("bold 20px Arial", ctx.font);
   ctx.font = "12pt serif";
-  testing.expectEqual(16 * 0.6 * 3, ctx.measureText("abc").width);
+  const m12 = ctx.measureText("abc");
+  testing.expectTrue(m12.width > 16 && m12.width < 48);
 
   // Longer than the inline buffer.
   const long = "8px " + Array.from({length: 40}, (_, i) => "'Family Number " + i + "'").join(", ");
   ctx.font = long;
   testing.expectEqual(long, ctx.font);
-  testing.expectEqual(8 * 0.6, ctx.measureText("a").width);
+  const mLong = ctx.measureText("a");
+  testing.expectTrue(mLong.width > 2 && mLong.width < 10);
   ctx.font = "10px serif";
   testing.expectEqual("10px serif", ctx.font);
 }

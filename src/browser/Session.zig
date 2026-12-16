@@ -661,7 +661,6 @@ pub fn createPage(self: *Session) !PageHandle {
     const frame = try self.installNewActivePage(frame_id, null, null);
 
     frame.document._ready_state = .complete;
-    frame._parse_state = .complete;
     try self.createNavigation(frame);
 
     return .{ .session = self, .frame_id = frame_id };

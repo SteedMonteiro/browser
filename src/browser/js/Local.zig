@@ -1716,7 +1716,7 @@ pub fn rejectPromise(self: *const Local, err: js.PromiseResolver.RejectError) js
 
 pub fn resolvePromise(self: *const Local, value: anytype) !js.Promise {
     var resolver = js.PromiseResolver.init(self);
-    try resolver.resolveValue(try self.zigValueToJs(value, .{}));
+    resolver.resolve("Local.resolvePromise", value);
     return resolver.promise();
 }
 

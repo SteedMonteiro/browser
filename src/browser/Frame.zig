@@ -699,7 +699,7 @@ fn queueWindowResize(self: *Frame) void {
 }
 
 pub fn invalidateMediaStyles(self: *Frame) void {
-    self._style_manager.sheetModified();
+    self._style_manager.viewportChanged();
     for (self.child_frames.items) |child| child.invalidateMediaStyles();
 }
 

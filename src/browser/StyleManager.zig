@@ -79,6 +79,7 @@ capture: Group(CaptureStyle) = .{},
 pseudo_capture: [3]Group(CaptureStyle) = .{ .{}, .{}, .{} },
 // Painting is opt-in: ordinary DOM automation never buckets visual rules.
 paint_enabled: bool = false,
+visual_version: usize = 0,
 
 layout_memo: LayoutMemo = .{},
 
@@ -971,6 +972,9 @@ fn addSelectorRules(
             if (lazy.animation.important.get(property)) |value| {
                 try rules.append(arena, selector_text, value, important_priority, self.current_container, self.current_tree);
             }
+        }
+        if (self.paint_enabled and lazy.declared.len != 0) {
+            self.clearVisualMemos();
         }
     }
 
@@ -3523,6 +3527,7 @@ fn knownId(name: []const u8) ?properties.Id {
 fn clearVisualMemos(self: *StyleManager) void {
     self.paint.memo.clear();
     self.capture.memo.clear();
+    self.visual_version +%= 1;
 }
 
 /// Every box is sized against the viewport, so nothing laid out is kept.
@@ -4869,6 +4874,20 @@ pub fn whiteSpace(self: *StyleManager, el: *Element) text_measure.WhiteSpace {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{};
     return self.textWrap(el).whiteSpace();
+}
+
+/// The CSSOM computed `white-space` shorthand value for `el`.
+pub fn whiteSpaceKeyword(self: *StyleManager, el: *Element) []const u8 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return "normal";
+    const resolved = self.textWrap(el);
+    return switch (resolved.white_space_collapse) {
+        .inherit, .collapse => if (resolved.text_wrap_mode == .nowrap) "nowrap" else "normal",
+        .preserve => if (resolved.text_wrap_mode == .nowrap) "pre" else "pre-wrap",
+        .preserve_breaks => if (resolved.text_wrap_mode == .nowrap) "preserve-breaks nowrap" else "pre-line",
+        .break_spaces => if (resolved.text_wrap_mode == .nowrap) "break-spaces nowrap" else "break-spaces",
+        .preserve_spaces => if (resolved.text_wrap_mode == .nowrap) "preserve-spaces nowrap" else "preserve-spaces",
+    };
 }
 
 /// For tree walks that already know the parent's value, this returns null
@@ -10277,9 +10296,7 @@ const Paint = struct {
         }
 
         fn parseColor(value: []const u8) ?u32 {
-            var buf: [32]u8 = undefined;
-            if (value.len > buf.len) return null;
-            const c = color.RGBA.parse(std.ascii.lowerString(buf[0..value.len], value)) catch return null;
+            const c = color.parseRGBA(value) orelse return null;
             return (@as(u32, c.a) << 24) | (@as(u32, c.r) << 16) | (@as(u32, c.g) << 8) | c.b;
         }
     };
@@ -11393,6 +11410,14 @@ fn Slots(comptime Declared: type) type {
                 self.apply(longhands.y, values.y, important);
                 return;
             }
+            self.applySlot(id, value, .direct, important);
+        }
+
+        pub fn applyPicked(self: *Self, id: properties.Id, value: []const u8, pick: CaptureStyle.Pick, important: bool) void {
+            self.applySlot(id, value, pick, important);
+        }
+
+        fn applySlot(self: *Self, id: properties.Id, value: []const u8, pick: CaptureStyle.Pick, important: bool) void {
             const index = @backingInt(id);
             if (index >= slot_of.len) {
                 // a custom property
@@ -11413,7 +11438,7 @@ fn Slots(comptime Declared: type) type {
             if (self.set.isSet(slot) == false) {
                 self.slots[slot] = .{};
             }
-            self.slots[slot].apply(value, important);
+            self.slots[slot].applyPicked(value, pick, important);
             self.set.setValue(slot, self.slots[slot].value != null);
             self.uses_var = self.uses_var or uses_var;
         }
@@ -11444,7 +11469,11 @@ fn Slots(comptime Declared: type) type {
                     .normal => if (s.important) continue,
                     .important => if (s.important == false) continue,
                 }
-                p.apply(ids[slot], s.value.?);
+                if (comptime Declared == CaptureStyle.Declared) {
+                    p.applyPicked(ids[slot], s.value.?, s.pick);
+                } else {
+                    p.apply(ids[slot], s.value.?);
+                }
             }
             return p;
         }
@@ -11543,8 +11572,13 @@ fn trackedId(name: []const u8) ?properties.Id {
 const Slot = struct {
     value: ?[]const u8 = null,
     important: bool = false,
+    pick: CaptureStyle.Pick = .direct,
 
     fn apply(self: *Slot, value: []const u8, important: bool) void {
+        self.applyPicked(value, .direct, important);
+    }
+
+    fn applyPicked(self: *Slot, value: []const u8, pick: CaptureStyle.Pick, important: bool) void {
         if (self.important and !important) {
             return;
         }
@@ -11554,6 +11588,7 @@ const Slot = struct {
         }
         self.value = value;
         self.important = important;
+        self.pick = pick;
     }
 };
 
@@ -12243,7 +12278,7 @@ pub fn computedCaptureValue(self: *StyleManager, el: *Element, pseudo: Element.P
         inline for (CaptureStyle.Declared.names) |field| {
             if (std.mem.eql(u8, name, field)) {
                 if (@field(own, field)) |raw| {
-                    const value = (try self.resolveCaptureValue(arena, current, raw, 0)) orelse if (std.mem.startsWith(u8, name, "outline-")) "unset" else return null;
+                    const value = (try self.resolveCaptureValue(arena, current, raw.text, 0)) orelse if (std.mem.startsWith(u8, name, "outline-")) "unset" else return null;
                     if (std.ascii.eqlIgnoreCase(value, "currentcolor")) {
                         if (std.mem.eql(u8, name, "outline-color")) return "currentcolor";
                         if (!std.mem.eql(u8, name, "color")) return (try self.computedCaptureValue(current, current_pseudo, "color", arena)) orelse "currentcolor";
@@ -12254,7 +12289,7 @@ pub fn computedCaptureValue(self: *StyleManager, el: *Element, pseudo: Element.P
                     } else if (!std.ascii.eqlIgnoreCase(value, "unset")) {
                         if (std.mem.eql(u8, name, "outline-color") and std.ascii.eqlIgnoreCase(value, "auto")) return try self.computedOutlineColor(current, current_pseudo, arena);
                         if (std.mem.eql(u8, name, "outline-width") or std.mem.eql(u8, name, "outline-offset")) return try self.computedOutlineLength(current, name, value, arena);
-                        return CaptureStyle.resolvedBackground(name, value);
+                        return CaptureStyle.resolve(name, value, raw.pick);
                     }
                 }
                 break;
@@ -12318,7 +12353,7 @@ pub fn svgPaintValue(self: *StyleManager, el: *Element, comptime name: []const u
         depth += 1;
         if (depth > 256) return initial;
         const own = self.capture.ownProps(self.arena.allocator(), elem, self.frame);
-        const raw = @field(own, name) orelse if (elem._type == .svg) elem.getAttributeSafe(.wrap(name)) else null;
+        const raw = (if (@field(own, name)) |v| v.text else null) orelse if (elem._type == .svg) elem.getAttributeSafe(.wrap(name)) else null;
         if (raw) |declared| {
             const value = (try self.resolveCaptureValue(arena, elem, declared, 0)) orelse "unset";
             if (std.ascii.eqlIgnoreCase(value, "inherit") or
@@ -12338,17 +12373,20 @@ pub fn captureDeclarations(self: *StyleManager, arena: Allocator, el: *Element) 
     var declarations: std.ArrayList(CaptureStyle.Declaration) = .empty;
     inline for (CaptureStyle.Declared.names) |name| {
         if (@field(own, name)) |raw| {
-            if (try self.resolveCaptureValue(arena, el, raw, 0)) |resolved| {
-                if (CaptureStyle.resolvedBackground(name, resolved)) |value| {
-                    var captured = value;
-                    if (std.mem.eql(u8, name, "background-color") and std.ascii.startsWithIgnoreCase(value, "color(display-p3")) {
-                        if (color.RGBA.parse(value)) |parsed| {
-                            var formatted: std.Io.Writer.Allocating = .init(arena);
-                            try parsed.format(&formatted.writer);
-                            captured = formatted.written();
-                        } else |_| {}
+            if (try self.resolveCaptureValue(arena, el, raw.text, 0)) |resolved| {
+                const trimmed = std.mem.trim(u8, resolved, &std.ascii.whitespace);
+                if (trimmed.len != 0) {
+                    if (CaptureStyle.resolve(name, trimmed, raw.pick)) |value| {
+                        var captured = value;
+                        if (std.mem.eql(u8, name, "background-color") and std.ascii.startsWithIgnoreCase(value, "color(display-p3")) {
+                            if (color.RGBA.parse(value)) |parsed| {
+                                var formatted: std.Io.Writer.Allocating = .init(arena);
+                                try parsed.format(&formatted.writer);
+                                captured = formatted.written();
+                            } else |_| {}
+                        }
+                        try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = captured.ptr, .value_len = captured.len });
                     }
-                    try declarations.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = captured.ptr, .value_len = captured.len });
                 }
             }
         }
@@ -12358,10 +12396,10 @@ pub fn captureDeclarations(self: *StyleManager, arena: Allocator, el: *Element) 
 
 fn resolveCaptureValue(self: *StyleManager, arena: Allocator, el: *Element, raw: []const u8, depth: u8) !?[]const u8 {
     if (depth >= 16 or raw.len > 65536) return null;
-    if (std.mem.find(u8, raw, "var(") == null) return raw;
+    if (CaptureStyle.findVar(raw) == null) return raw;
     var out: std.Io.Writer.Allocating = .init(arena);
     var rest = raw;
-    while (std.mem.find(u8, rest, "var(")) |start| {
+    while (CaptureStyle.findVar(rest)) |start| {
         try out.writer.writeAll(rest[0..start]);
         var nesting: usize = 1;
         var end = start + 4;
@@ -15870,7 +15908,7 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
                     .top = top,
                     .left = left,
                     .bottom = top + layout.boxHeight(el, frame),
-                    .right = left + el.boxAxis(frame, .width),
+                    .right = left + layout.boxWidth(el, frame),
                 });
             }
             for (0..24) |_| {

@@ -272,7 +272,7 @@ fn pausedResponse(target: *CDP.Target, request_id: []const u8) !?*HttpClient.Tra
 }
 
 // The transfer behind an interception pause, or null once it's no longer paused.
-fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
+pub fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
     const transfer = client.findTransfer(transfer_id) orelse return null;
     if (transfer.state != .parked) {
         // the transfer can be aborted and still findable.
@@ -418,6 +418,7 @@ fn continueRequest(cmd: *CDP.Command) !void {
     // (e.g. frame shutdown). Treat as a no-op rather than an error — the CDP
     // client's view of "this request still exists" is just stale.
     const transfer = pausedTransfer(client, transfer_id) orelse {
+        _ = intercept_state.remove(intercept_id);
         log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "continue" });
         return cmd.sendResult(null, .{});
     };

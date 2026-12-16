@@ -470,7 +470,49 @@ const Value = union(enum) {
             .mix => |mix| mix.resolve(),
         };
     }
+
+    pub fn toRGBA(self: Value) ?RGBA {
+        switch (self) {
+            .named => |n| return .{
+                .r = channelByte(n.rgb.r),
+                .g = channelByte(n.rgb.g),
+                .b = channelByte(n.rgb.b),
+                .a = channelByte(n.rgb.alpha * 255),
+            },
+            .rgb => |rgb| return .{
+                .r = channelByte(rgb.r),
+                .g = channelByte(rgb.g),
+                .b = channelByte(rgb.b),
+                .a = channelByte(rgb.alpha * 255),
+            },
+            else => {},
+        }
+        const absolute = self.resolve() orelse return null;
+        const srgb = color_space.convert(absolute, .srgb);
+        return .{
+            .r = channelByte((srgb.channels[0] orelse 0) * 255),
+            .g = channelByte((srgb.channels[1] orelse 0) * 255),
+            .b = channelByte((srgb.channels[2] orelse 0) * 255),
+            .a = channelByte((srgb.alpha orelse 0) * 255),
+        };
+    }
 };
+
+/// Parses any supported CSS `<color>` into 8-bit sRGB RGBA without heap
+/// allocation, returning null for unresolved keywords or invalid syntax.
+pub fn parseRGBA(input: []const u8) ?RGBA {
+    var lower_buf: [64]u8 = undefined;
+    if (input.len <= lower_buf.len) {
+        if (RGBA.parse(std.ascii.lowerString(lower_buf[0..input.len], input))) |c| return c else |_| {}
+    }
+    var stack_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const parsed = parse(fba.allocator(), input) catch return null;
+    return switch (parsed) {
+        .value => |v| v.toRGBA(),
+        .invalid, .unsupported => null,
+    };
+}
 
 /// Channels 0-255 and alpha 0-1, both clamped.
 const Rgb = struct {

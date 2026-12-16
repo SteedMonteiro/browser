@@ -144,9 +144,10 @@ pub fn scriptReturns(tool: BrowserTool) ?[]const u8 {
         .waitForSelector => "`Element found. backendNodeId: <id>`",
         .waitForScript => "`Script returned truthy.`",
         .waitForState => "`Page reached <state>.`",
+        .verify => "A JSON object with `status` (`verified` or `failed`) and `reason` when failed",
         .callPageTool => "The tool's result as a string: the text of an MCP-style `content` array, otherwise the value as text, JSON-encoded when it is an object or array. When the tool navigates, a last line `(Navigated to <url>, HTTP <status>, title: <title>)` follows",
         .getCookies => "An array of cookie objects (`name`, `value`, `domain`, `path`, `expires`, `secure`, `httpOnly`, `sameSite`), empty when none match",
-        .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getEnv, .popups, .pageTools, .diagnostics, .capabilities, .verify, .snapshot, .reportDiagnostic => null,
+        .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getEnv, .popups, .pageTools, .diagnostics, .capabilities, .snapshot, .reportDiagnostic => null,
     };
 }
 

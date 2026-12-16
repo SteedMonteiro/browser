@@ -24,6 +24,7 @@ const js = @import("../js/js.zig");
 const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 const layout = @import("../layout.zig");
+const screenshot = @import("../screenshot.zig");
 const Factory = @import("../Factory.zig");
 
 const Element = @import("Element.zig");
@@ -84,11 +85,32 @@ const Boxes = struct {
         if (owner._style_manager.isPlainInline(target)) {
             return .{};
         }
+        const scale: f64 = owner.page.getViewport().scale;
+        if (screenshot.elementLayout(owner, target)) |raw| {
+            if (raw.flags & 1 != 0) {
+                const content: Size = .{
+                    .width = raw.content_width,
+                    .height = raw.content_height,
+                };
+                return .{
+                    .x = raw.content_x,
+                    .y = raw.content_y,
+                    .content = content,
+                    .border = .{
+                        .width = raw.width,
+                        .height = raw.height,
+                    },
+                    .device_pixel = .{
+                        .width = @round(content.width * scale),
+                        .height = @round(content.height * scale),
+                    },
+                };
+            }
+        }
         const content: Size = .{
             .width = layout.innerWidth(target, owner),
             .height = layout.innerHeight(target, owner),
         };
-        const scale: f64 = frame.page.getViewport().scale;
         return .{
             .x = layout.contentStart(target, .width, owner),
             .y = layout.contentStart(target, .height, owner),

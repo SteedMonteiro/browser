@@ -22,202 +22,221 @@ const std = @import("std");
 const color = @import("color.zig");
 const properties = @import("css/properties.zig");
 
+pub const Pick = enum(u4) {
+    direct,
+    top,
+    right,
+    bottom,
+    left,
+    pair_first,
+    pair_second,
+};
+
+pub const Value = struct {
+    text: []const u8,
+    pick: Pick = .direct,
+};
+
 pub const Declared = struct {
-    display: ??[]const u8 = null,
-    position: ??[]const u8 = null,
-    float: ??[]const u8 = null,
-    top: ??[]const u8 = null,
-    right: ??[]const u8 = null,
-    bottom: ??[]const u8 = null,
-    left: ??[]const u8 = null,
-    width: ??[]const u8 = null,
-    height: ??[]const u8 = null,
-    @"min-width": ??[]const u8 = null,
-    @"min-height": ??[]const u8 = null,
-    @"max-width": ??[]const u8 = null,
-    @"max-height": ??[]const u8 = null,
-    @"box-sizing": ??[]const u8 = null,
-    appearance: ??[]const u8 = null,
-    @"margin-top": ??[]const u8 = null,
-    @"margin-right": ??[]const u8 = null,
-    @"margin-bottom": ??[]const u8 = null,
-    @"margin-left": ??[]const u8 = null,
-    @"padding-top": ??[]const u8 = null,
-    @"padding-right": ??[]const u8 = null,
-    @"padding-bottom": ??[]const u8 = null,
-    @"padding-left": ??[]const u8 = null,
-    @"flex-direction": ??[]const u8 = null,
-    @"flex-wrap": ??[]const u8 = null,
-    @"flex-grow": ??[]const u8 = null,
-    @"flex-shrink": ??[]const u8 = null,
-    @"flex-basis": ??[]const u8 = null,
-    @"justify-content": ??[]const u8 = null,
-    @"align-items": ??[]const u8 = null,
-    @"align-content": ??[]const u8 = null,
-    @"align-self": ??[]const u8 = null,
-    @"justify-items": ??[]const u8 = null,
-    @"justify-self": ??[]const u8 = null,
-    @"row-gap": ??[]const u8 = null,
-    @"column-gap": ??[]const u8 = null,
-    @"grid-template-columns": ??[]const u8 = null,
-    @"grid-template-rows": ??[]const u8 = null,
-    @"grid-auto-columns": ??[]const u8 = null,
-    @"grid-auto-rows": ??[]const u8 = null,
-    @"grid-auto-flow": ??[]const u8 = null,
-    @"grid-column": ??[]const u8 = null,
-    @"grid-row": ??[]const u8 = null,
-    @"aspect-ratio": ??[]const u8 = null,
-    @"overflow-x": ??[]const u8 = null,
-    @"overflow-y": ??[]const u8 = null,
-    color: ??[]const u8 = null,
-    fill: ??[]const u8 = null,
-    stroke: ??[]const u8 = null,
-    @"stop-color": ??[]const u8 = null,
-    @"flood-color": ??[]const u8 = null,
-    @"lighting-color": ??[]const u8 = null,
-    @"background-color": ??[]const u8 = null,
-    @"background-image": ??[]const u8 = null,
-    @"background-clip": ??[]const u8 = null,
-    @"outline-width": ??[]const u8 = null,
-    @"outline-style": ??[]const u8 = null,
-    @"outline-color": ??[]const u8 = null,
-    @"outline-offset": ??[]const u8 = null,
-    @"border-top-width": ??[]const u8 = null,
-    @"border-right-width": ??[]const u8 = null,
-    @"border-bottom-width": ??[]const u8 = null,
-    @"border-left-width": ??[]const u8 = null,
-    @"border-top-color": ??[]const u8 = null,
-    @"border-right-color": ??[]const u8 = null,
-    @"border-bottom-color": ??[]const u8 = null,
-    @"border-left-color": ??[]const u8 = null,
-    @"border-top-style": ??[]const u8 = null,
-    @"border-right-style": ??[]const u8 = null,
-    @"border-bottom-style": ??[]const u8 = null,
-    @"border-left-style": ??[]const u8 = null,
-    @"border-top-left-radius": ??[]const u8 = null,
-    @"border-top-right-radius": ??[]const u8 = null,
-    @"border-bottom-right-radius": ??[]const u8 = null,
-    @"border-bottom-left-radius": ??[]const u8 = null,
-    @"font-size": ??[]const u8 = null,
-    @"font-weight": ??[]const u8 = null,
-    @"font-style": ??[]const u8 = null,
-    @"font-family": ??[]const u8 = null,
-    @"line-height": ??[]const u8 = null,
-    @"letter-spacing": ??[]const u8 = null,
-    @"text-align": ??[]const u8 = null,
-    @"text-decoration-line": ??[]const u8 = null,
-    @"text-transform": ??[]const u8 = null,
-    transform: ??[]const u8 = null,
-    @"white-space": ??[]const u8 = null,
-    @"overflow-wrap": ??[]const u8 = null,
-    @"word-break": ??[]const u8 = null,
-    opacity: ??[]const u8 = null,
-    visibility: ??[]const u8 = null,
-    @"z-index": ??[]const u8 = null,
+    display: ??Value = null,
+    position: ??Value = null,
+    float: ??Value = null,
+    top: ??Value = null,
+    right: ??Value = null,
+    bottom: ??Value = null,
+    left: ??Value = null,
+    width: ??Value = null,
+    height: ??Value = null,
+    @"min-width": ??Value = null,
+    @"min-height": ??Value = null,
+    @"max-width": ??Value = null,
+    @"max-height": ??Value = null,
+    @"box-sizing": ??Value = null,
+    appearance: ??Value = null,
+    @"margin-top": ??Value = null,
+    @"margin-right": ??Value = null,
+    @"margin-bottom": ??Value = null,
+    @"margin-left": ??Value = null,
+    @"padding-top": ??Value = null,
+    @"padding-right": ??Value = null,
+    @"padding-bottom": ??Value = null,
+    @"padding-left": ??Value = null,
+    @"flex-direction": ??Value = null,
+    @"flex-wrap": ??Value = null,
+    @"flex-grow": ??Value = null,
+    @"flex-shrink": ??Value = null,
+    @"flex-basis": ??Value = null,
+    @"justify-content": ??Value = null,
+    @"align-items": ??Value = null,
+    @"align-content": ??Value = null,
+    @"align-self": ??Value = null,
+    @"justify-items": ??Value = null,
+    @"justify-self": ??Value = null,
+    @"row-gap": ??Value = null,
+    @"column-gap": ??Value = null,
+    @"grid-template-columns": ??Value = null,
+    @"grid-template-rows": ??Value = null,
+    @"grid-auto-columns": ??Value = null,
+    @"grid-auto-rows": ??Value = null,
+    @"grid-auto-flow": ??Value = null,
+    @"grid-column": ??Value = null,
+    @"grid-row": ??Value = null,
+    @"aspect-ratio": ??Value = null,
+    @"overflow-x": ??Value = null,
+    @"overflow-y": ??Value = null,
+    color: ??Value = null,
+    fill: ??Value = null,
+    stroke: ??Value = null,
+    @"stop-color": ??Value = null,
+    @"flood-color": ??Value = null,
+    @"lighting-color": ??Value = null,
+    @"background-color": ??Value = null,
+    @"background-image": ??Value = null,
+    @"background-clip": ??Value = null,
+    @"outline-width": ??Value = null,
+    @"outline-style": ??Value = null,
+    @"outline-color": ??Value = null,
+    @"outline-offset": ??Value = null,
+    @"border-top-width": ??Value = null,
+    @"border-right-width": ??Value = null,
+    @"border-bottom-width": ??Value = null,
+    @"border-left-width": ??Value = null,
+    @"border-top-color": ??Value = null,
+    @"border-right-color": ??Value = null,
+    @"border-bottom-color": ??Value = null,
+    @"border-left-color": ??Value = null,
+    @"border-top-style": ??Value = null,
+    @"border-right-style": ??Value = null,
+    @"border-bottom-style": ??Value = null,
+    @"border-left-style": ??Value = null,
+    @"border-top-left-radius": ??Value = null,
+    @"border-top-right-radius": ??Value = null,
+    @"border-bottom-right-radius": ??Value = null,
+    @"border-bottom-left-radius": ??Value = null,
+    @"font-size": ??Value = null,
+    @"font-weight": ??Value = null,
+    @"font-style": ??Value = null,
+    @"font-family": ??Value = null,
+    @"line-height": ??Value = null,
+    @"letter-spacing": ??Value = null,
+    @"text-align": ??Value = null,
+    @"text-decoration-line": ??Value = null,
+    @"text-transform": ??Value = null,
+    transform: ??Value = null,
+    @"white-space": ??Value = null,
+    @"overflow-wrap": ??Value = null,
+    @"word-break": ??Value = null,
+    opacity: ??Value = null,
+    visibility: ??Value = null,
+    @"z-index": ??Value = null,
 
     pub const names = std.meta.fieldNames(Declared);
 
     pub fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
+        self.applyPicked(id, value, .direct);
+    }
+
+    pub fn applyPicked(self: *Declared, id: properties.Id, value: []const u8, pick: Pick) void {
         inline for (names) |field| {
             if (id == @field(properties.Id, field)) {
-                @field(self, field) = value;
+                @field(self, field) = .{ .text = value, .pick = pick };
                 return;
             }
         }
     }
 };
 pub const Computed = struct {
-    display: ?[]const u8 = null,
-    position: ?[]const u8 = null,
-    float: ?[]const u8 = null,
-    top: ?[]const u8 = null,
-    right: ?[]const u8 = null,
-    bottom: ?[]const u8 = null,
-    left: ?[]const u8 = null,
-    width: ?[]const u8 = null,
-    height: ?[]const u8 = null,
-    @"min-width": ?[]const u8 = null,
-    @"min-height": ?[]const u8 = null,
-    @"max-width": ?[]const u8 = null,
-    @"max-height": ?[]const u8 = null,
-    @"box-sizing": ?[]const u8 = null,
-    appearance: ?[]const u8 = null,
-    @"margin-top": ?[]const u8 = null,
-    @"margin-right": ?[]const u8 = null,
-    @"margin-bottom": ?[]const u8 = null,
-    @"margin-left": ?[]const u8 = null,
-    @"padding-top": ?[]const u8 = null,
-    @"padding-right": ?[]const u8 = null,
-    @"padding-bottom": ?[]const u8 = null,
-    @"padding-left": ?[]const u8 = null,
-    @"flex-direction": ?[]const u8 = null,
-    @"flex-wrap": ?[]const u8 = null,
-    @"flex-grow": ?[]const u8 = null,
-    @"flex-shrink": ?[]const u8 = null,
-    @"flex-basis": ?[]const u8 = null,
-    @"justify-content": ?[]const u8 = null,
-    @"align-items": ?[]const u8 = null,
-    @"align-content": ?[]const u8 = null,
-    @"align-self": ?[]const u8 = null,
-    @"justify-items": ?[]const u8 = null,
-    @"justify-self": ?[]const u8 = null,
-    @"row-gap": ?[]const u8 = null,
-    @"column-gap": ?[]const u8 = null,
-    @"grid-template-columns": ?[]const u8 = null,
-    @"grid-template-rows": ?[]const u8 = null,
-    @"grid-auto-columns": ?[]const u8 = null,
-    @"grid-auto-rows": ?[]const u8 = null,
-    @"grid-auto-flow": ?[]const u8 = null,
-    @"grid-column": ?[]const u8 = null,
-    @"grid-row": ?[]const u8 = null,
-    @"aspect-ratio": ?[]const u8 = null,
-    @"overflow-x": ?[]const u8 = null,
-    @"overflow-y": ?[]const u8 = null,
-    color: ?[]const u8 = null,
-    fill: ?[]const u8 = null,
-    stroke: ?[]const u8 = null,
-    @"stop-color": ?[]const u8 = null,
-    @"flood-color": ?[]const u8 = null,
-    @"lighting-color": ?[]const u8 = null,
-    @"background-color": ?[]const u8 = null,
-    @"background-image": ?[]const u8 = null,
-    @"background-clip": ?[]const u8 = null,
-    @"outline-width": ?[]const u8 = null,
-    @"outline-style": ?[]const u8 = null,
-    @"outline-color": ?[]const u8 = null,
-    @"outline-offset": ?[]const u8 = null,
-    @"border-top-width": ?[]const u8 = null,
-    @"border-right-width": ?[]const u8 = null,
-    @"border-bottom-width": ?[]const u8 = null,
-    @"border-left-width": ?[]const u8 = null,
-    @"border-top-color": ?[]const u8 = null,
-    @"border-right-color": ?[]const u8 = null,
-    @"border-bottom-color": ?[]const u8 = null,
-    @"border-left-color": ?[]const u8 = null,
-    @"border-top-style": ?[]const u8 = null,
-    @"border-right-style": ?[]const u8 = null,
-    @"border-bottom-style": ?[]const u8 = null,
-    @"border-left-style": ?[]const u8 = null,
-    @"border-top-left-radius": ?[]const u8 = null,
-    @"border-top-right-radius": ?[]const u8 = null,
-    @"border-bottom-right-radius": ?[]const u8 = null,
-    @"border-bottom-left-radius": ?[]const u8 = null,
-    @"font-size": ?[]const u8 = null,
-    @"font-weight": ?[]const u8 = null,
-    @"font-style": ?[]const u8 = null,
-    @"font-family": ?[]const u8 = null,
-    @"line-height": ?[]const u8 = null,
-    @"letter-spacing": ?[]const u8 = null,
-    @"text-align": ?[]const u8 = null,
-    @"text-decoration-line": ?[]const u8 = null,
-    @"text-transform": ?[]const u8 = null,
-    transform: ?[]const u8 = null,
-    @"white-space": ?[]const u8 = null,
-    @"overflow-wrap": ?[]const u8 = null,
-    @"word-break": ?[]const u8 = null,
-    opacity: ?[]const u8 = null,
-    visibility: ?[]const u8 = null,
-    @"z-index": ?[]const u8 = null,
+    display: ?Value = null,
+    position: ?Value = null,
+    float: ?Value = null,
+    top: ?Value = null,
+    right: ?Value = null,
+    bottom: ?Value = null,
+    left: ?Value = null,
+    width: ?Value = null,
+    height: ?Value = null,
+    @"min-width": ?Value = null,
+    @"min-height": ?Value = null,
+    @"max-width": ?Value = null,
+    @"max-height": ?Value = null,
+    @"box-sizing": ?Value = null,
+    appearance: ?Value = null,
+    @"margin-top": ?Value = null,
+    @"margin-right": ?Value = null,
+    @"margin-bottom": ?Value = null,
+    @"margin-left": ?Value = null,
+    @"padding-top": ?Value = null,
+    @"padding-right": ?Value = null,
+    @"padding-bottom": ?Value = null,
+    @"padding-left": ?Value = null,
+    @"flex-direction": ?Value = null,
+    @"flex-wrap": ?Value = null,
+    @"flex-grow": ?Value = null,
+    @"flex-shrink": ?Value = null,
+    @"flex-basis": ?Value = null,
+    @"justify-content": ?Value = null,
+    @"align-items": ?Value = null,
+    @"align-content": ?Value = null,
+    @"align-self": ?Value = null,
+    @"justify-items": ?Value = null,
+    @"justify-self": ?Value = null,
+    @"row-gap": ?Value = null,
+    @"column-gap": ?Value = null,
+    @"grid-template-columns": ?Value = null,
+    @"grid-template-rows": ?Value = null,
+    @"grid-auto-columns": ?Value = null,
+    @"grid-auto-rows": ?Value = null,
+    @"grid-auto-flow": ?Value = null,
+    @"grid-column": ?Value = null,
+    @"grid-row": ?Value = null,
+    @"aspect-ratio": ?Value = null,
+    @"overflow-x": ?Value = null,
+    @"overflow-y": ?Value = null,
+    color: ?Value = null,
+    fill: ?Value = null,
+    stroke: ?Value = null,
+    @"stop-color": ?Value = null,
+    @"flood-color": ?Value = null,
+    @"lighting-color": ?Value = null,
+    @"background-color": ?Value = null,
+    @"background-image": ?Value = null,
+    @"background-clip": ?Value = null,
+    @"outline-width": ?Value = null,
+    @"outline-style": ?Value = null,
+    @"outline-color": ?Value = null,
+    @"outline-offset": ?Value = null,
+    @"border-top-width": ?Value = null,
+    @"border-right-width": ?Value = null,
+    @"border-bottom-width": ?Value = null,
+    @"border-left-width": ?Value = null,
+    @"border-top-color": ?Value = null,
+    @"border-right-color": ?Value = null,
+    @"border-bottom-color": ?Value = null,
+    @"border-left-color": ?Value = null,
+    @"border-top-style": ?Value = null,
+    @"border-right-style": ?Value = null,
+    @"border-bottom-style": ?Value = null,
+    @"border-left-style": ?Value = null,
+    @"border-top-left-radius": ?Value = null,
+    @"border-top-right-radius": ?Value = null,
+    @"border-bottom-right-radius": ?Value = null,
+    @"border-bottom-left-radius": ?Value = null,
+    @"font-size": ?Value = null,
+    @"font-weight": ?Value = null,
+    @"font-style": ?Value = null,
+    @"font-family": ?Value = null,
+    @"line-height": ?Value = null,
+    @"letter-spacing": ?Value = null,
+    @"text-align": ?Value = null,
+    @"text-decoration-line": ?Value = null,
+    @"text-transform": ?Value = null,
+    transform: ?Value = null,
+    @"white-space": ?Value = null,
+    @"overflow-wrap": ?Value = null,
+    @"word-break": ?Value = null,
+    opacity: ?Value = null,
+    visibility: ?Value = null,
+    @"z-index": ?Value = null,
 };
 
 pub const Declaration = extern struct {
@@ -245,8 +264,62 @@ pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: b
         .@"background-clip" => return !deferred(value) and !clipValue(value),
         .@"background-color" => return !deferred(value) and !colorValue(value),
         .padding => return quad(slots, "padding", "", value, important),
+        .@"padding-inline" => return pair(slots, .@"padding-left", .@"padding-right", value, important),
+        .@"padding-block" => return pair(slots, .@"padding-top", .@"padding-bottom", value, important),
+        .@"padding-inline-start" => {
+            slots.apply(.@"padding-left", value, important);
+            return true;
+        },
+        .@"padding-inline-end" => {
+            slots.apply(.@"padding-right", value, important);
+            return true;
+        },
+        .@"padding-block-start" => {
+            slots.apply(.@"padding-top", value, important);
+            return true;
+        },
+        .@"padding-block-end" => {
+            slots.apply(.@"padding-bottom", value, important);
+            return true;
+        },
         .margin => return quad(slots, "margin", "", value, important),
+        .@"margin-inline" => return pair(slots, .@"margin-left", .@"margin-right", value, important),
+        .@"margin-block" => return pair(slots, .@"margin-top", .@"margin-bottom", value, important),
+        .@"margin-inline-start" => {
+            slots.apply(.@"margin-left", value, important);
+            return true;
+        },
+        .@"margin-inline-end" => {
+            slots.apply(.@"margin-right", value, important);
+            return true;
+        },
+        .@"margin-block-start" => {
+            slots.apply(.@"margin-top", value, important);
+            return true;
+        },
+        .@"margin-block-end" => {
+            slots.apply(.@"margin-bottom", value, important);
+            return true;
+        },
         .inset => return quad(slots, "", "", value, important),
+        .@"inset-inline" => return pair(slots, .left, .right, value, important),
+        .@"inset-block" => return pair(slots, .top, .bottom, value, important),
+        .@"inset-inline-start" => {
+            slots.apply(.left, value, important);
+            return true;
+        },
+        .@"inset-inline-end" => {
+            slots.apply(.right, value, important);
+            return true;
+        },
+        .@"inset-block-start" => {
+            slots.apply(.top, value, important);
+            return true;
+        },
+        .@"inset-block-end" => {
+            slots.apply(.bottom, value, important);
+            return true;
+        },
         .@"border-width" => return quad(slots, "border", "-width", value, important),
         .@"border-style" => return quad(slots, "border", "-style", value, important),
         .@"border-color" => return quad(slots, "border", "-color", value, important),
@@ -258,6 +331,12 @@ pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: b
                 properties.Id.@"border-bottom-right-radius",
                 properties.Id.@"border-bottom-left-radius",
             };
+            if (v.len == 1 and hasVar(value)) {
+                inline for (corners, .{ Pick.top, Pick.right, Pick.bottom, Pick.left }) |corner, pick| {
+                    slots.applyPicked(corner, value, pick, important);
+                }
+                return true;
+            }
             const indexes = switch (v.len) {
                 1 => [4]usize{ 0, 0, 0, 0 },
                 2 => [4]usize{ 0, 1, 0, 1 },
@@ -267,13 +346,7 @@ pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: b
             inline for (corners, 0..) |corner, i| slots.apply(corner, v.values[indexes[i]], important);
             return true;
         },
-        .gap, .@"grid-gap" => {
-            const v = words(value) orelse return true;
-            if (v.len > 2) return true;
-            slots.apply(.@"row-gap", v.values[0], important);
-            slots.apply(.@"column-gap", v.values[if (v.len == 2) 1 else 0], important);
-            return true;
-        },
+        .gap, .@"grid-gap" => return pair(slots, .@"row-gap", .@"column-gap", value, important),
         .outline => {
             inline for (.{ "inherit", "initial", "unset" }) |keyword| {
                 if (std.ascii.eqlIgnoreCase(value, keyword)) {
@@ -355,8 +428,26 @@ pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: b
     }
 }
 
+pub fn hasVar(value: []const u8) bool {
+    return findVar(value) != null;
+}
+
+pub fn findVar(value: []const u8) ?usize {
+    if (value.len < 4) return null;
+    for (0..value.len - 3) |i| {
+        if (value[i + 3] == '(' and
+            (value[i] == 'v' or value[i] == 'V') and
+            (value[i + 1] == 'a' or value[i + 1] == 'A') and
+            (value[i + 2] == 'r' or value[i + 2] == 'R'))
+        {
+            return i;
+        }
+    }
+    return null;
+}
+
 pub fn deferred(value: []const u8) bool {
-    if (std.mem.find(u8, value, "var(") != null) return true;
+    if (hasVar(value)) return true;
     inline for (.{ "inherit", "initial", "unset", "revert", "revert-layer" }) |keyword| {
         if (std.ascii.eqlIgnoreCase(value, keyword)) return true;
     }
@@ -520,6 +611,35 @@ fn background(value: []const u8) ?Background {
 
 // Shorthand var() values have competed as longhands already. Separate them
 // after substitution; an invalid computed value falls back to its initial value.
+pub fn resolve(name: []const u8, value: []const u8, pick: Pick) ?[]const u8 {
+    const picked = switch (pick) {
+        .direct => value,
+        .top, .right, .bottom, .left => blk: {
+            const v = words(value) orelse return null;
+            const indexes = switch (v.len) {
+                1 => [4]usize{ 0, 0, 0, 0 },
+                2 => [4]usize{ 0, 1, 0, 1 },
+                3 => [4]usize{ 0, 1, 2, 1 },
+                else => [4]usize{ 0, 1, 2, 3 },
+            };
+            const side: usize = switch (pick) {
+                .top => 0,
+                .right => 1,
+                .bottom => 2,
+                .left => 3,
+                else => unreachable,
+            };
+            break :blk v.values[indexes[side]];
+        },
+        .pair_first, .pair_second => blk: {
+            const v = words(value) orelse return null;
+            if (v.len > 2) return null;
+            break :blk v.values[if (pick == .pair_second and v.len == 2) 1 else 0];
+        },
+    };
+    return resolvedBackground(name, picked);
+}
+
 pub fn resolvedBackground(name: []const u8, value: []const u8) ?[]const u8 {
     if (deferred(value)) return value;
     if (std.mem.eql(u8, name, "background-image")) return if (background(value)) |bg| bg.image else null;
@@ -610,8 +730,27 @@ fn words(value: []const u8) ?Words {
     return if (result.len == 0) null else result;
 }
 
+fn pair(slots: anytype, first: properties.Id, second: properties.Id, value: []const u8, important: bool) bool {
+    const v = words(value) orelse return true;
+    if (v.len == 1 and hasVar(value)) {
+        slots.applyPicked(first, value, .pair_first, important);
+        slots.applyPicked(second, value, .pair_second, important);
+        return true;
+    }
+    if (v.len > 2) return true;
+    slots.apply(first, v.values[0], important);
+    slots.apply(second, v.values[if (v.len == 2) 1 else 0], important);
+    return true;
+}
+
 fn quad(slots: anytype, comptime prefix: []const u8, comptime suffix: []const u8, value: []const u8, important: bool) bool {
     const v = words(value) orelse return true;
+    if (v.len == 1 and hasVar(value)) {
+        inline for (.{ "top", "right", "bottom", "left" }, .{ Pick.top, Pick.right, Pick.bottom, Pick.left }) |side, pick| {
+            slots.applyPicked(@field(properties.Id, (if (prefix.len == 0) side else prefix ++ "-" ++ side) ++ suffix), value, pick, important);
+        }
+        return true;
+    }
     const indexes = switch (v.len) {
         1 => [4]usize{ 0, 0, 0, 0 },
         2 => [4]usize{ 0, 1, 0, 1 },

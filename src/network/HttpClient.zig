@@ -6835,6 +6835,7 @@ test "HttpClient: fulfillIntercepted follows a 3xx redirect" {
     // network.cache, network.web_bot_auth and the (empty) connection pool are
     // read on this path.
     var net: Network = undefined;
+    net.config = &testing.test_config;
     net.cache = Cache.noop;
     net.adblocker = null;
     net.web_bot_auth = null;
@@ -7186,6 +7187,7 @@ test "HttpClient: throttled navigations wait for their per-host slot" {
     defer pool.deinit();
 
     var net: Network = undefined;
+    net.config = &testing.test_config;
     net.cache = Cache.noop;
     net.adblocker = null;
     net.web_bot_auth = null;

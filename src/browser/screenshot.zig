@@ -264,8 +264,28 @@ test "screenshot geometry: rust ABI" {
 // The scene is computed once per style/viewport revision, shared by CSSOM,
 // hit-testing and scroll limits. Offsets are applied at read time.
 pub const GeometryCache = struct {
+    const Version = struct {
+        dom: usize,
+        parser: usize,
+        style: usize,
+        cascade: usize,
+        layout: usize,
+        visual: usize,
+
+        fn of(frame: *const Frame) Version {
+            return .{
+                .dom = frame.page_group.dom_version,
+                .parser = frame.page_group.parser_inserts,
+                .style = frame.page_group.style_version,
+                .cascade = frame.page_group.cascade_version,
+                .layout = frame._style_manager.layout_bumps,
+                .visual = frame._style_manager.visual_version,
+            };
+        }
+    };
+
     arena: ?std.heap.ArenaAllocator = null,
-    version: ?usize = null,
+    version: ?Version = null,
     width: u32 = 0,
     height: u32 = 0,
     boxes: []const capture.Box = &.{},
@@ -320,9 +340,9 @@ pub const GeometryCache = struct {
             const element = maybe_element orelse continue;
             const raw = self.rects[i];
             if (raw.flags & 1 == 0 or (hit != null and raw.order < order)) continue;
-            if (frame._style_manager.hasVisibilityHiddenInherited(element) or frame._style_manager.hasPointerEventsNone(element)) continue;
+            if (element.asNode().isInert(frame) or frame._style_manager.hasVisibilityHiddenInherited(element) or frame._style_manager.hasPointerEventsNone(element)) continue;
             const rect = self.clientRect(i, frame);
-            if (rect.width <= 0 or rect.height <= 0 or y < rect.y or y >= rect.y + rect.height or (!ignore_x and (x < rect.x or x >= rect.x + rect.width))) continue;
+            if (rect.width <= 0 or rect.height <= 0 or y < rect.y or y > rect.y + rect.height or (!ignore_x and (x < rect.x or x > rect.x + rect.width))) continue;
             var clipped = false;
             if (raw.flags & 16 == 0) {
                 var parent = self.boxes[i].parent;
@@ -350,7 +370,8 @@ pub const GeometryCache = struct {
 pub fn geometryFor(frame: *Frame) !*GeometryCache {
     const cache = &frame._geometry;
     const viewport = frame.getViewport();
-    if (cache.version == frame.page_group.style_version and cache.width == viewport.width and cache.height == viewport.height) return cache;
+    const version: GeometryCache.Version = .of(frame);
+    if (cache.version != null and std.meta.eql(cache.version.?, version) and cache.width == viewport.width and cache.height == viewport.height) return cache;
     cache.deinit();
     cache.arena = .init(frame._session.browser.allocator);
     errdefer cache.deinit();
@@ -367,7 +388,7 @@ pub fn geometryFor(frame: *Frame) !*GeometryCache {
     }
     cache.extent_width = rects[0].scroll_width;
     cache.extent_height = rects[0].scroll_height;
-    cache.version = frame.page_group.style_version;
+    cache.version = .of(frame);
     cache.width = viewport.width;
     cache.height = viewport.height;
     return cache;
@@ -393,7 +414,14 @@ pub fn gridTracks(frame: *Frame, element: *Element, rows: bool) ?[]const u8 {
 pub fn elementRect(frame: *Frame, element: *Element) ?DOMRect.Data {
     if (!element.asNode().isConnected()) return null;
     const cache = geometryFor(frame) catch return .{};
-    const index = cache.indices.get(element) orelse return .{};
+    const index = cache.indices.get(element) orelse {
+        // Skipped contents (`content-visibility: hidden` descendants) are pruned
+        // from paint snapshots, but still keep layout geometry when queried.
+        if (!frame._style_manager.isHidden(element, .{}) and frame._style_manager.isHidden(element, .{ .check_skipped = true })) {
+            return null;
+        }
+        return .{};
+    };
     return cache.clientRect(index, frame);
 }
 
@@ -405,7 +433,12 @@ pub fn elementAxis(frame: *Frame, element: *Element, comptime axis: Element.Axis
 pub fn elementLayout(frame: *Frame, element: *Element) ?SceneRect {
     if (!element.asNode().isConnected()) return null;
     const cache = geometryFor(frame) catch return .{};
-    const index = cache.indices.get(element) orelse return .{};
+    const index = cache.indices.get(element) orelse {
+        if (!frame._style_manager.isHidden(element, .{}) and frame._style_manager.isHidden(element, .{ .check_skipped = true })) {
+            return null;
+        }
+        return .{};
+    };
     return cache.rects[index];
 }
 

@@ -185,6 +185,7 @@ struct Node<'a> {
     fixed: bool,
     positioned: bool,
     frame_fixed: bool,
+    foreign: bool,
     scroll_x: f32,
     scroll_y: f32,
     translate_x: f32,
@@ -497,49 +498,128 @@ impl LayoutCalculations {
 }
 
 fn calc_expression(value: &str) -> Option<&str> {
-    value.strip_prefix("calc(")?.strip_suffix(')')
+    let value = value.trim();
+    if value.len() >= 6 && value[..5].eq_ignore_ascii_case("calc(") {
+        value[5..].strip_suffix(')')
+    } else {
+        None
+    }
 }
 
-fn calc_sum(
+#[derive(Clone, Copy)]
+enum CalcValue {
+    Number(f32),
+    Length(CalcLength),
+}
+
+fn calc_atom(
     value: &str,
     font: f32,
     root: f32,
     viewport: Size<f32>,
     depth: u8,
-) -> Option<CalcLength> {
+) -> Option<CalcValue> {
+    let value = value.trim();
+    if let Some(nested) = calc_expression(value)
+        .or_else(|| value.strip_prefix('(').and_then(|v| v.strip_suffix(')')))
+    {
+        return calc_value(nested, font, root, viewport, depth + 1);
+    }
+    if let Some(percent) = value.strip_suffix('%').and_then(number) {
+        return Some(CalcValue::Length(CalcLength {
+            pixels: 0.0,
+            fraction: percent / 100.0,
+        }));
+    }
+    if let Some(n) = number(value) {
+        return Some(CalcValue::Number(n));
+    }
+    Some(CalcValue::Length(CalcLength {
+        pixels: px(value, font, root, viewport)?,
+        fraction: 0.0,
+    }))
+}
+
+fn calc_product(
+    value: &str,
+    font: f32,
+    root: f32,
+    viewport: Size<f32>,
+    depth: u8,
+) -> Option<CalcValue> {
     if depth >= 32 {
         return None;
     }
-    let term = |value: &str| {
-        let value = value.trim();
-        if let Some(nested) = calc_expression(value)
-            .or_else(|| value.strip_prefix('(').and_then(|v| v.strip_suffix(')')))
-        {
-            return calc_sum(nested, font, root, viewport, depth + 1);
-        }
-        if let Some(percent) = value.strip_suffix('%').and_then(number) {
-            return Some(CalcLength {
-                pixels: 0.0,
-                fraction: percent / 100.0,
-            });
-        }
-        // CSS math sums may combine lengths and percentages. A bare number
-        // is not a length here, even though HTML size attributes accept one.
-        if number(value).is_some() {
-            return None;
-        }
-        Some(CalcLength {
-            pixels: px(value, font, root, viewport)?,
-            fraction: 0.0,
-        })
-    };
-    let mut result = CalcLength {
-        pixels: 0.0,
-        fraction: 0.0,
-    };
+    let bytes = value.as_bytes();
     let mut nesting = 0_u32;
     let mut start = 0;
-    let mut sign = 1.0;
+    let mut op: Option<u8> = None;
+    let mut acc: Option<CalcValue> = None;
+    for (index, byte) in value.bytes().chain([b' ']).enumerate() {
+        match byte {
+            b'(' => nesting += 1,
+            b')' => nesting = nesting.checked_sub(1)?,
+            _ => {}
+        }
+        let operator = matches!(byte, b'*' | b'/') && nesting == 0;
+        if nesting == 0 && (operator || index == bytes.len()) {
+            let rhs = calc_atom(&value[start..index], font, root, viewport, depth)?;
+            acc = Some(match (acc, op) {
+                (None, None) => rhs,
+                (Some(lhs), Some(b'*')) => match (lhs, rhs) {
+                    (CalcValue::Number(a), CalcValue::Number(b)) => CalcValue::Number(a * b),
+                    (CalcValue::Length(l), CalcValue::Number(n))
+                    | (CalcValue::Number(n), CalcValue::Length(l)) => CalcValue::Length(CalcLength {
+                        pixels: l.pixels * n,
+                        fraction: l.fraction * n,
+                    }),
+                    (CalcValue::Length(_), CalcValue::Length(_)) => return None,
+                },
+                (Some(lhs), Some(b'/')) => {
+                    let CalcValue::Number(n) = rhs else {
+                        return None;
+                    };
+                    if n == 0.0 || !n.is_finite() {
+                        return None;
+                    }
+                    match lhs {
+                        CalcValue::Number(a) => CalcValue::Number(a / n),
+                        CalcValue::Length(l) => CalcValue::Length(CalcLength {
+                            pixels: l.pixels / n,
+                            fraction: l.fraction / n,
+                        }),
+                    }
+                }
+                _ => return None,
+            });
+            start = index + 1;
+            op = operator.then_some(byte);
+        }
+    }
+    let result = acc?;
+    match result {
+        CalcValue::Number(n) => n.is_finite().then_some(result),
+        CalcValue::Length(l) => {
+            (l.pixels.is_finite() && l.pixels.abs() <= 1_000_000.0 && l.fraction.is_finite())
+                .then_some(result)
+        }
+    }
+}
+
+fn calc_value(
+    value: &str,
+    font: f32,
+    root: f32,
+    viewport: Size<f32>,
+    depth: u8,
+) -> Option<CalcValue> {
+    if depth >= 32 {
+        return None;
+    }
+    let mut acc: Option<CalcValue> = None;
+    let mut nesting = 0_u32;
+    let mut start = 0;
+    let mut sign = 1.0_f32;
     let bytes = value.as_bytes();
     for (index, byte) in value.bytes().chain([b' ']).enumerate() {
         match byte {
@@ -554,15 +634,52 @@ fn calc_sum(
             && bytes[index - 1].is_ascii_whitespace()
             && bytes.get(index + 1).is_some_and(u8::is_ascii_whitespace);
         if nesting == 0 && (operator || index == bytes.len()) {
-            let next = term(&value[start..index])?;
-            result.pixels += sign * next.pixels;
-            result.fraction += sign * next.fraction;
+            let next = calc_product(&value[start..index], font, root, viewport, depth)?;
+            acc = Some(match (acc, next) {
+                (None, CalcValue::Number(n)) => CalcValue::Number(sign * n),
+                (None, CalcValue::Length(l)) => CalcValue::Length(CalcLength {
+                    pixels: sign * l.pixels,
+                    fraction: sign * l.fraction,
+                }),
+                (Some(CalcValue::Number(a)), CalcValue::Number(b)) => {
+                    CalcValue::Number(a + sign * b)
+                }
+                (Some(CalcValue::Length(a)), CalcValue::Length(b)) => {
+                    CalcValue::Length(CalcLength {
+                        pixels: a.pixels + sign * b.pixels,
+                        fraction: a.fraction + sign * b.fraction,
+                    })
+                }
+                _ => return None,
+            });
             start = index + 1;
             sign = if byte == b'-' { -1.0 } else { 1.0 };
         }
     }
-    (nesting == 0 && result.pixels.abs() <= 1_000_000.0 && result.fraction.is_finite())
-        .then_some(result)
+    if nesting != 0 {
+        return None;
+    }
+    let result = acc?;
+    match result {
+        CalcValue::Number(n) => n.is_finite().then_some(result),
+        CalcValue::Length(l) => {
+            (l.pixels.is_finite() && l.pixels.abs() <= 1_000_000.0 && l.fraction.is_finite())
+                .then_some(result)
+        }
+    }
+}
+
+fn calc_sum(
+    value: &str,
+    font: f32,
+    root: f32,
+    viewport: Size<f32>,
+    depth: u8,
+) -> Option<CalcLength> {
+    match calc_value(value, font, root, viewport, depth)? {
+        CalcValue::Length(l) => Some(l),
+        CalcValue::Number(_) => None,
+    }
 }
 // Taffy's track parser requires length units even for CSS's unitless zero.
 fn track_lengths(v: &str, font: f32, root: f32, viewport: Size<f32>) -> String {
@@ -774,6 +891,7 @@ unsafe fn nodes_from_ffi<'a>(
             fixed: false,
             positioned: false,
             frame_fixed: false,
+            foreign: false,
             scroll_x: r.scroll_x,
             scroll_y: r.scroll_y,
             translate_x: r.translate_x,
@@ -799,8 +917,30 @@ unsafe fn nodes_from_ffi<'a>(
             },
             children: Vec::new(),
         };
+        let declarations = if r.declarations_len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(r.declarations, r.declarations_len)
+        };
+        let mut props = Vec::with_capacity(declarations.len());
+        for d in declarations {
+            props.push((string(d.name, d.name_len)?, string(d.value, d.value_len)?));
+        }
+        let foreign = props.iter().any(|(name, _)| *name == "-lp-foreign");
+        node.foreign = foreign;
+        if foreign {
+            node.inline = false;
+            node.style.size.width = Dimension::fit_content();
+        }
         // Small UA defaults; author declarations below override each property.
-        if tag == "body" {
+        let is_root_body = !foreign
+            && tag == "body"
+            && parent.is_some_and(|p| {
+                p.tag == "html"
+                    && p.parent
+                        .is_some_and(|gp| gp == 0 || nodes[gp].kind == 4)
+            });
+        if is_root_body {
             node.style.margin = taffy::geometry::Rect::length(8.0);
         }
         if r.kind == 4 {
@@ -814,10 +954,12 @@ unsafe fn nodes_from_ffi<'a>(
             node.visual.background = [255, 255, 255, 255];
             node.href = "";
         }
-        if matches!(
-            tag,
-            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "blockquote"
-        ) {
+        if !foreign
+            && matches!(
+                tag,
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "blockquote"
+            )
+        {
             let size = match tag {
                 "h1" => 32.0,
                 "h2" => 24.0,
@@ -835,47 +977,61 @@ unsafe fn nodes_from_ffi<'a>(
                 LengthPercentageAuto::length(size * if tag.starts_with('h') { 0.67 } else { 1.0 });
             node.style.margin.bottom = node.style.margin.top;
         }
-        if matches!(tag, "b" | "strong" | "th") {
+        if !foreign && matches!(tag, "b" | "strong" | "th") {
             node.visual.text.weight = 700.0;
         }
-        if matches!(tag, "i" | "em") {
+        if !foreign && matches!(tag, "i" | "em") {
             node.visual.text.italic = true;
         }
-        if matches!(tag, "code" | "pre") {
+        if !foreign && matches!(tag, "code" | "pre") {
             node.visual.text.family = "monospace".into();
         }
-        if tag == "pre" {
+        if !foreign && tag == "pre" {
             node.visual.text.whitespace = "pre".into();
         }
-        if matches!(tag, "u" | "ins") {
+        if !foreign && matches!(tag, "u" | "ins") {
             node.visual.text.underline = true;
         }
-        if matches!(tag, "s" | "del") {
+        if !foreign && matches!(tag, "s" | "del") {
             node.visual.text.strike = true;
         }
-        if tag == "small" {
+        if !foreign && tag == "small" {
             node.visual.text.size *= 0.8333;
         }
-        if tag == "button" {
+        if !foreign && tag == "button" {
             node.inline = false;
             node.style.display = Display::Flex;
             node.style.align_items = Some("center".parse().unwrap());
             node.style.justify_content = Some("center".parse().unwrap());
         }
-        if matches!(tag, "input" | "textarea") {
+        if !foreign && tag == "iframe" {
+            node.inline = false;
+            node.style.item_is_replaced = true;
+            node.style.size.width = Dimension::length(300.0);
+            node.style.size.height = Dimension::length(150.0);
+        }
+        if !foreign && matches!(tag, "input" | "textarea") {
             node.inline = false;
             node.style.size.width = Dimension::length(185.0);
             node.style.item_is_replaced = true;
             node.visual.text.whitespace = if tag == "input" { "pre" } else { "pre-wrap" }.into();
+            if props.iter().any(|(name, _)| *name == "-lp-textarea") {
+                node.style.overflow = Point {
+                    x: Overflow::Hidden,
+                    y: Overflow::Hidden,
+                };
+            }
         }
-        let declarations = if r.declarations_len == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(r.declarations, r.declarations_len)
-        };
-        let mut props = Vec::with_capacity(declarations.len());
-        for d in declarations {
-            props.push((string(d.name, d.name_len)?, string(d.value, d.value_len)?));
+        for (name, v) in &props {
+            if *name == "-lp-control-width" {
+                if let Some(w) = px(v, 16.0, root_font, viewport) {
+                    node.style.size.width = Dimension::length(w.max(0.0));
+                }
+            } else if *name == "-lp-control-height" {
+                if let Some(h) = px(v, 16.0, root_font, viewport) {
+                    node.style.size.height = Dimension::length(h.max(0.0));
+                }
+            }
         }
         let menu = props.iter().find(|(name, _)| *name == "-lp-select-menu");
         let native_menu = menu.is_some() && !props.contains(&("appearance", "none"));
@@ -935,6 +1091,7 @@ unsafe fn nodes_from_ffi<'a>(
         }
         let mut inline_container = false;
         let mut floated = false;
+        let mut contain_inline = false;
         for (name, v) in props {
             if let Some(path) = name.strip_prefix("-lp-svg-sprite:") {
                 node.svg_sprites.push((path, v));
@@ -981,9 +1138,11 @@ unsafe fn nodes_from_ffi<'a>(
             }
             match name {
                 "display" => {
+                    let is_doc_root =
+                        tag == "html" && parent.is_some_and(|p| p.tag == "document");
                     inline_container = matches!(v, "inline-block" | "inline-flex" | "inline-grid");
                     node.inline = v == "inline";
-                    node.contents = v == "contents";
+                    node.contents = v == "contents" && !is_doc_root;
                     node.atomic_inline = inline_container;
                     node.style.display = match v {
                         "flex" | "inline-flex" => Display::Flex,
@@ -994,6 +1153,7 @@ unsafe fn nodes_from_ffi<'a>(
                 }
                 "-lp-href" => node.href = v,
                 "-lp-select-labels" => node.select_labels = v,
+                "-lp-contain-size" => contain_inline = matches!(v, "inline" | "size"),
                 "position" => {
                     node.fixed = v == "fixed";
                     node.positioned = matches!(v, "relative" | "absolute" | "fixed" | "sticky");
@@ -1253,7 +1413,20 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "visibility" => node.visual.visible = !matches!(v, "hidden" | "collapse"),
-                "z-index" => node.visual.z = v.parse().ok(),
+                "z-index" => {
+                    node.visual.z = v.trim().parse::<i32>().ok().or_else(|| {
+                        let expr = calc_expression(v.trim())?;
+                        match calc_value(expr, font, root_font, viewport, 0)? {
+                            CalcValue::Number(n) => Some(
+                                (n + 0.5)
+                                    .floor()
+                                    .clamp(i32::MIN as f32, i32::MAX as f32)
+                                    as i32,
+                            ),
+                            CalcValue::Length(_) => None,
+                        }
+                    });
+                }
                 _ => {
                     if let Some(border) = name.strip_prefix("border-") {
                         for (j, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
@@ -1301,9 +1474,25 @@ unsafe fn nodes_from_ffi<'a>(
                 }
             }
         }
+        // CSS Overflow 3: hidden/scroll on one axis turns visible on the other into auto (Scroll).
+        // clip leaves visible untouched.
+        if matches!(node.style.overflow.x, Overflow::Hidden | Overflow::Scroll)
+            && node.style.overflow.y == Overflow::Visible
+        {
+            node.style.overflow.y = Overflow::Scroll;
+        }
+        if matches!(node.style.overflow.y, Overflow::Hidden | Overflow::Scroll)
+            && node.style.overflow.x == Overflow::Visible
+        {
+            node.style.overflow.x = Overflow::Scroll;
+        }
         // Auto widths of inline containers and floats shrink to their content.
         if (inline_container || floated) && node.style.size.width.is_auto() {
-            node.style.size.width = Dimension::fit_content();
+            node.style.size.width = if contain_inline {
+                Dimension::length(0.0)
+            } else {
+                Dimension::fit_content()
+            };
         }
         if floated {
             // shortcut: floats are blockified and sized; add float placement when needed.
@@ -1360,6 +1549,18 @@ unsafe fn nodes_from_ffi<'a>(
         }
         let parent_index = if node.fixed {
             node.frame_root.unwrap_or(r.parent as usize)
+        } else if node.style.position == Position::Absolute
+            && r.kind != 4
+            && (!node.style.inset.left.is_auto()
+                || !node.style.inset.right.is_auto()
+                || !node.style.inset.top.is_auto()
+                || !node.style.inset.bottom.is_auto())
+        {
+            let mut cb = r.parent as usize;
+            while cb != 0 && !nodes[cb].positioned && nodes[cb].kind != 4 {
+                cb = nodes[cb].parent.unwrap_or(0);
+            }
+            cb
         } else {
             r.parent as usize
         };
@@ -1612,11 +1813,15 @@ impl<'a> Scene<'a> {
             measured.width() / scale
         };
         let index = self.texts.len();
-        let control_rows = match self.nodes[source].tag {
-            "input" => 1.0,
-            "textarea" => 2.0,
-            "select" if self.nodes[source].menu_select => 1.0,
-            _ => 0.0,
+        let control_rows = if self.nodes[source].foreign {
+            0.0
+        } else {
+            match self.nodes[source].tag {
+                "input" => 1.0,
+                "textarea" => 2.0,
+                "select" if self.nodes[source].menu_select => 1.0,
+                _ => 0.0,
+            }
         };
         let line_height = match self.line_heights[source] {
             LineHeight::Absolute(value) => value,
@@ -1737,7 +1942,7 @@ impl<'a> Scene<'a> {
         } else if n.kind == 1
             || only_inline && inline_context
             || !n.text.is_empty()
-            || matches!(n.tag, "input" | "textarea") || n.menu_select
+            || (!n.foreign && matches!(n.tag, "input" | "textarea")) || n.menu_select
         {
             item.text = Some(self.text_box(renderer, i, &children, scale));
             item.text_sources = children;
@@ -1813,6 +2018,10 @@ impl<'a> Scene<'a> {
                         top: LengthPercentageAuto::length(0.0),
                         right: LengthPercentageAuto::AUTO,
                         bottom: LengthPercentageAuto::AUTO,
+                    },
+                    overflow: Point {
+                        x: Overflow::Hidden,
+                        y: Overflow::Hidden,
                     },
                     ..Default::default()
                 },
@@ -1969,15 +2178,34 @@ impl<'a> Scene<'a> {
             let item = &self.items[p.item];
             let mut ancestors = Vec::new();
             let mut parent = self.nodes[item.source].parent;
+            let mut in_positioned = !item.anonymous && self.nodes[item.source].positioned && !is_context(item.source);
+            let mut saw_context = false;
             while let Some(source) = parent {
                 if is_context(source) && source_order[source] != usize::MAX {
-                    ancestors.push((self.nodes[source].visual.z.unwrap_or(0), source_order[source]));
+                    let z = self.nodes[source].visual.z.unwrap_or(0);
+                    let layer: u8 = if z < 0 { 0 } else { 1 };
+                    ancestors.push((z, layer, source, source_order[source]));
+                    saw_context = true;
+                } else if !saw_context && self.nodes[source].positioned {
+                    in_positioned = true;
                 }
                 parent = self.nodes[source].parent;
             }
             ancestors.reverse();
-            let z = if !item.anonymous && is_context(item.source) { self.nodes[item.source].visual.z.unwrap_or(0) } else { 0 };
-            ancestors.push((z, order));
+            let (z, layer): (i32, u8) = if !item.anonymous && is_context(item.source) {
+                let z = self.nodes[item.source].visual.z.unwrap_or(0);
+                (z, if z < 0 { 0 } else { 1 })
+            } else if in_positioned {
+                (0, 1)
+            } else {
+                (0, 0)
+            };
+            let dom_source = if item.anonymous {
+                item.text_sources.first().copied().unwrap_or(item.source)
+            } else {
+                item.source
+            };
+            ancestors.push((z, layer, dom_source, order));
             (ancestors, p)
         }).collect();
         keyed.sort_by(|a, b| match (a.1.item == root, b.1.item == root) {
@@ -2344,9 +2572,18 @@ pub struct SceneRect {
 
 impl Scene<'_> {
     fn rects(&self, root: usize, out: &mut [SceneRect]) {
-        let mut stack = vec![(root, 0.0, 0.0, false)];
+        let mut stack = vec![(
+            root,
+            0.0_f32,
+            0.0_f32,
+            false,
+            None::<(f32, f32)>,
+            None::<(f32, f32)>,
+        )];
+        let mut doc_scroll_w = self.items[root].layout.size.width;
+        let mut doc_scroll_h = self.items[root].layout.size.height;
         let mut order = 0;
-        while let Some((i, px, py, fixed)) = stack.pop() {
+        while let Some((i, px, py, fixed, clip_x, clip_y)) = stack.pop() {
             let item = &self.items[i];
             let node = &self.nodes[item.source];
             if node.style.display == Display::None {
@@ -2364,6 +2601,20 @@ impl Scene<'_> {
             if !item.anonymous {
                 let client_width = (l.size.width - l.border.left - l.border.right).max(0.0);
                 let client_height = (l.size.height - l.border.top - l.border.bottom).max(0.0);
+                if !fixed && item.source != 0 {
+                    let mut right = x + l.size.width;
+                    let mut bottom = y + l.size.height;
+                    if let Some((cl, cr)) = clip_x {
+                        right = right.clamp(cl, cr);
+                    }
+                    if let Some((ct, cb)) = clip_y {
+                        bottom = bottom.clamp(ct, cb);
+                    }
+                    if right > 0.0 && bottom > 0.0 {
+                        doc_scroll_w = doc_scroll_w.max(right);
+                        doc_scroll_h = doc_scroll_h.max(bottom);
+                    }
+                }
                 out[item.source] = SceneRect {
                     x,
                     y,
@@ -2433,17 +2684,53 @@ impl Scene<'_> {
                 };
                 let mut inline = item.text_sources.clone();
                 while let Some(source) = inline.pop() {
-                    // A contents wrapper stays boxless even inside shaped text.
-                    if !self.nodes[source].contents || self.nodes[source].kind != 0 {
+                    // A contents wrapper stays boxless even inside shaped text, and
+                    // <br> has zero width so it doesn't intercept clicks on its parent block.
+                    if self.nodes[source].tag == "br" {
+                        out[source] = SceneRect {
+                            width: 0.0,
+                            ..rect
+                        };
+                    } else if !self.nodes[source].contents || self.nodes[source].kind != 0 {
                         out[source] = rect;
                     }
                     inline.extend_from_slice(&self.nodes[source].children);
                 }
                 order += 1;
             }
+            let child_clip_x = if item.source != 0 && node.style.overflow.x != Overflow::Visible {
+                let pl = x + l.border.left;
+                let pr = (x + l.size.width - l.border.right).max(pl);
+                Some(match clip_x {
+                    Some((cl, cr)) => {
+                        let lo = cl.max(pl);
+                        (lo, cr.min(pr).max(lo))
+                    }
+                    None => (pl, pr),
+                })
+            } else {
+                clip_x
+            };
+            let child_clip_y = if item.source != 0 && node.style.overflow.y != Overflow::Visible {
+                let pt = y + l.border.top;
+                let pb = (y + l.size.height - l.border.bottom).max(pt);
+                Some(match clip_y {
+                    Some((ct, cb)) => {
+                        let lo = ct.max(pt);
+                        (lo, cb.min(pb).max(lo))
+                    }
+                    None => (pt, pb),
+                })
+            } else {
+                clip_y
+            };
             for child in item.children.iter().copied().rev() {
-                stack.push((child, x, y, fixed));
+                stack.push((child, x, y, fixed, child_clip_x, child_clip_y));
             }
+        }
+        if !out.is_empty() {
+            out[0].scroll_width = doc_scroll_w.max(out[0].client_width);
+            out[0].scroll_height = doc_scroll_h.max(out[0].client_height);
         }
         let viewport = self.nodes[self.items[root].source].viewport;
         if let Some(bounds) = Rect::from_xywh(0.0, 0.0, viewport.width.max(1.0), viewport.height.max(1.0)) {
@@ -2907,7 +3194,7 @@ pub unsafe extern "C" fn lp_render_scene_png(
             opts.height
         };
         let reach = if opts.clip_w > 0.0 {
-            (opts.clip_y + opts.clip_h).ceil().max(0.0) as u32
+            ((opts.clip_y + opts.clip_h).ceil().max(0.0) as u32).min(height)
         } else {
             0
         };

@@ -141,7 +141,7 @@ fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
     const from_owner = if (from) |el| el.ownerFrame(frame) else null;
     const to_owner = if (to) |el| el.ownerFrame(frame) else null;
     if (from_owner == to_owner) {
-        dispatchBoundaryEvents(frame, from, to, emitterIn(emitter, frame, to_owner));
+        dispatchBoundaryEvents(to_owner orelse frame, from, to, emitterIn(emitter, frame, to_owner));
         return;
     }
 
@@ -160,7 +160,7 @@ fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
     var current = from_owner;
     while (current != common) {
         const owner = current orelse break;
-        dispatchBoundaryEvents(frame, old, null, emitterIn(emitter, frame, owner));
+        dispatchBoundaryEvents(owner, old, null, emitterIn(emitter, frame, owner));
         old = if (owner.iframe) |iframe| iframe.asElement() else null;
         current = owner.parent;
     }
@@ -174,7 +174,7 @@ fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
         current = owner.parent;
         depth += 1;
     }
-    if (common != null) dispatchBoundaryEvents(frame, old, new, emitterIn(emitter, frame, common));
+    if (common) |owner| dispatchBoundaryEvents(owner, old, new, emitterIn(emitter, frame, owner));
 
     // Enter the new browsing contexts outermost first. A context crossed in
     // either direction has no relatedTarget from the other document.
@@ -187,7 +187,7 @@ fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
             new = if (owner.iframe) |iframe| iframe.asElement() else null;
             current = owner.parent;
         }
-        dispatchBoundaryEvents(frame, null, new, emitterIn(emitter, frame, current));
+        dispatchBoundaryEvents(current orelse frame, null, new, emitterIn(emitter, frame, current));
     }
 }
 
@@ -832,14 +832,15 @@ pub fn gesturePoint(frame: *Frame, target: *Element) Point {
 /// off pointerdown/mousedown, not click alone. A focus failure is logged, not
 /// returned.
 pub fn triggerClick(frame: *Frame, target: *Element, modifiers: Modifiers) !void {
+    const owner = target.ownerFrame(frame) orelse frame;
     const point = gesturePoint(frame, target);
     // The point is in the owner frame's viewport, as updateHoverTarget expects.
-    try moveSequence(target.ownerFrame(frame) orelse frame, target, .{ .modifiers = modifiers, .x = point.x, .y = point.y });
+    try moveSequence(owner, target, .{ .modifiers = modifiers, .x = point.x, .y = point.y });
 
     const g: Gesture = .{ .click_count = 1, .modifiers = modifiers, .x = point.x, .y = point.y };
     var pointer: PointerButtons = .{};
-    try pointer.press(frame, target, g);
-    _ = try pointer.release(frame, target, g);
+    try pointer.press(owner, target, g);
+    _ = try pointer.release(owner, target, g);
 }
 
 pub const MouseHit = struct {
@@ -6590,7 +6591,7 @@ test "user_input: element click inside an iframe reports the point in each docum
     try testing.expect((try main_ls.local.compileAndRun(try std.fmt.allocPrint(
         frame.local_arena,
         "events.length === 2 && events.every(e => e.trusted && e.tag === 'IFRAME' && e.x === {d} && e.y === {d})",
-        .{ child_rect.x + iframe.getClientLeft() + rect.x + rect.width / 2, child_rect.y + iframe.getClientTop() + rect.y + rect.height / 2 },
+        .{ child_rect.x + iframe.getClientLeft(frame) + rect.x + rect.width / 2, child_rect.y + iframe.getClientTop(frame) + rect.y + rect.height / 2 },
     ), null)).isTrue());
 }
 

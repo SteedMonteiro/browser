@@ -991,10 +991,14 @@ fn measureText(parent: *Node.Element, text: []const u8, frame: *Frame) ?DOMRect.
     }
 
     // The text starts inside its box's padding
-    const origin = box.clientOrigin(frame);
+    const rect = box.boundingClientRectValuesForVisible(frame);
+    const pad_x, const pad_y = if (@import("../screenshot.zig").elementLayout(owner, box)) |raw|
+        .{ @as(f64, raw.client_left + raw.content_x), @as(f64, raw.client_top + raw.content_y) }
+    else
+        .{ layout.contentStart(box, .width, owner), layout.contentStart(box, .height, owner) };
     return .{
-        .x = origin.x + layout.contentStart(box, .width, owner),
-        .y = origin.y + layout.contentStart(box, .height, owner),
+        .x = rect.x + pad_x,
+        .y = rect.y + pad_y,
         .width = lines.width,
         .height = lines.height(font_size),
     };

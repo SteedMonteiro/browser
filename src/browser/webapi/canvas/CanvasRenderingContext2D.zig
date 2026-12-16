@@ -26,6 +26,7 @@ const context2d = @import("context2d.zig");
 const TextMetrics = @import("TextMetrics.zig");
 const CanvasGradient = @import("CanvasGradient.zig");
 const CanvasPattern = @import("CanvasPattern.zig");
+const Path2D = @import("Path2D.zig");
 
 const Execution = js.Execution;
 
@@ -362,10 +363,21 @@ pub fn fill(_: *CanvasRenderingContext2D, exec: *const Execution) void {
 pub fn stroke(_: *CanvasRenderingContext2D, exec: *const Execution) void {
     painted(exec);
 }
-pub fn clip(self: *CanvasRenderingContext2D, rule_: ?[]const u8, exec: *const Execution) !void {
+const ClipFirst = union(enum) {
+    path: *Path2D,
+    rule: []const u8,
+};
+pub fn clip(self: *CanvasRenderingContext2D, first_: ?ClipFirst, rule_: ?[]const u8, exec: *const Execution) !void {
+    const rule = if (first_) |first| switch (first) {
+        .path => {
+            const path_rule = rule_ orelse "nonzero";
+            if (!std.mem.eql(u8, path_rule, "nonzero") and !std.mem.eql(u8, path_rule, "evenodd")) return error.NotSupportedError;
+            return;
+        },
+        .rule => |r| r,
+    } else "nonzero";
     if (!self._transform_identity) return error.NotSupportedError;
     if (!self._path_supported) return error.NotSupportedError;
-    const rule = rule_ orelse "nonzero";
     if (!std.mem.eql(u8, rule, "nonzero") and !std.mem.eql(u8, rule, "evenodd")) return error.NotSupportedError;
     const pixels = try self.bitmap(exec);
     if (pixels.len == 0) return;
