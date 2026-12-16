@@ -19,6 +19,9 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 
+const http = @import("../network/http.zig");
+const HttpClient = @import("../network/HttpClient.zig");
+
 const log = lp.log;
 
 const PageStatus = @This();
@@ -33,28 +36,44 @@ pub const Skipped = enum {
     worker,
     image,
     stylesheet,
+    beacon,
+    media,
+};
+
+// The sub-resources the page itself asks for, and which we load.
+pub const Loaded = enum {
+    script,
+    fetch,
+    xhr,
 };
 
 js_errors: u32 = 0,
 skipped: Counts(Skipped) = .{},
 unsupported: Counts(Unsupported) = .{},
+// Sub-resource loads that got a status >= 400 or a network error. Aborts and
+// requests we refused ourselves (robots, --block-urls, adblock, emulated
+// offline) aren't the site failing, so they don't count.
+failed: Counts(Loaded) = .{},
+// The 403s and 429s among `failed`: a bot wall or rate limit on the page's
+// own API calls often leaves the document itself a 200.
+blocked: Counts(Loaded) = .{},
+// The first recognized bot challenge on a sub-resource.
+resource_challenge: ?HttpClient.BotChallenge = null,
 // Globals that uncaught ReferenceErrors named. Most of what a page needs and
-// we lack shows up here first, before any call we could count: TradingView
-// dies at `new Path2D()` and never reaches getContext. Deduped and capped;
+// we lack shows up here first, before any call we could count: a page that
+// dies at `createImageBitmap()` never reaches getContext. Deduped and capped;
 // the names are whatever V8 put in the message, site bugs included.
 missing_globals: MissingGlobals = .{},
 
 // Missing globals that stand for a feature we already count, so the common
 // cases stay a one-field check. Only globals we don't register.
 const global_features = std.StaticStringMap(Unsupported).initComptime(.{
-    .{ "Path2D", .canvas2d },
     .{ "ImageBitmap", .canvas2d },
     .{ "createImageBitmap", .canvas2d },
-    .{ "WebGL2RenderingContext", .webgl },
 });
 
 // A bit of a hack. Say we want to report that canvas was used, but some sites
-// will try to create a Path2D first and fail there. We do have a
+// will try to create an ImageBitmap first and fail there. We do have a
 // unknownObjectPropertyCallback in bridge, but that gets called on the global
 // before v8 tries to resolve it itself, so it's very noisy and full of site
 // and framework-specific globals. Instead, we try to parse an uncaught error.
@@ -99,11 +118,48 @@ pub fn noteSkipped(self: *PageStatus, what: Skipped) void {
 
     const level: log.Level = switch (what) {
         .iframe, .worker => .warn,
-        .image, .stylesheet => .debug,
+        .image, .stylesheet, .beacon, .media => .debug,
     };
 
     switch (what) {
         inline else => |w| log.log(.disabled, level, "resource skipped", .{ .resource = w, .hint = "enable via --load-resources " ++ @tagName(w) }),
+    }
+}
+
+// A sub-resource's final response headers.
+pub fn noteResponse(self: *PageStatus, what: Loaded, transfer: *const HttpClient.Transfer) void {
+    const status = transfer.responseStatus() orelse return;
+
+    // Before the status check: AWS WAF challenges with a 202.
+    if (self.resource_challenge == null) {
+        if (transfer.botChallenge()) |challenge| {
+            self.resource_challenge = challenge;
+            log.warn(.http, "sub-resource bot challenge", .{ .challenge = challenge, .resource = what, .url = transfer.req.url });
+        }
+    }
+
+    if (status < 400) {
+        return;
+    }
+    _ = self.failed.incr(what);
+
+    if (status == 403 or status == 429) {
+        if (self.blocked.incr(what) == 1) {
+            log.info(.http, "sub-resource blocked", .{ .resource = what, .status = status, .url = transfer.req.url });
+        }
+    }
+}
+
+// A sub-resource load that ended without a usable response. Callers only
+// report errors that came before any response headers, which noteResponse
+// has already counted.
+pub fn noteError(self: *PageStatus, what: Loaded, err: anyerror) void {
+    if (err == error.UrlBlocked) {
+        return;
+    }
+    switch (http.errorReason(err)) {
+        .aborted, .robots_blocked, .robots_unreachable, .offline => return,
+        else => _ = self.failed.incr(what),
     }
 }
 
@@ -163,6 +219,12 @@ fn Counts(comptime E: type) type {
             return self._values.get(tag);
         }
 
+        pub fn total(self: *const Self) u32 {
+            var sum: u32 = 0;
+            for (self._values.values) |v| sum += v;
+            return sum;
+        }
+
         fn incr(self: *Self, tag: E) u32 {
             const ptr = self._values.getPtr(tag);
             ptr.* += 1;
@@ -188,12 +250,30 @@ test "PageStatus: missing globals from uncaught ReferenceErrors" {
 
     const status = &page.frame().?.page.status;
     try testing.expectEqual(5, status.js_errors);
-    try testing.expectEqual(1, status.unsupported.get(.canvas2d));
-    try testing.expectEqual(1, status.unsupported.get(.webgl));
+    try testing.expectEqual(2, status.unsupported.get(.canvas2d));
 
     const json = try std.json.Stringify.valueAlloc(testing.allocator, status.missing_globals, .{});
     defer testing.allocator.free(json);
-    try testing.expectEqual("[\"Path2D\",\"someUndefinedThing\",\"WebGL2RenderingContext\"]", json);
+    try testing.expectEqual("[\"createImageBitmap\",\"someUndefinedThing\",\"ImageBitmap\"]", json);
+}
+
+test "PageStatus: failed and blocked sub-resources" {
+    testing.expectLog(&.{.http});
+    const page = try testing.pageTest("page_subresource_status.html", .{ .wait_until_done = true });
+    defer page.close();
+
+    const status = &page.frame().?.page.status;
+    try testing.expectEqual(1, status.failed.get(.script));
+    try testing.expectEqual(0, status.blocked.get(.script));
+
+    // 403, 429 and the unreachable host; the 204 and the abort don't count.
+    try testing.expectEqual(3, status.failed.get(.fetch));
+    try testing.expectEqual(2, status.blocked.get(.fetch));
+
+    try testing.expectEqual(1, status.failed.get(.xhr));
+    try testing.expectEqual(0, status.blocked.get(.xhr));
+
+    try testing.expectEqual(.vercel, status.resource_challenge.?);
 }
 
 test "PageStatus: noteException only takes well-formed ReferenceErrors" {
@@ -232,5 +312,5 @@ test "PageStatus: counts serialize as an object with every tag" {
     try testing.expectEqual("{\"webgl\":2,\"canvas2d\":0}", json);
 
     const skipped = try std.json.Stringify.valueAlloc(testing.arena_allocator, status.skipped, .{});
-    try testing.expectEqual("{\"iframe\":1,\"worker\":0,\"image\":0,\"stylesheet\":0}", skipped);
+    try testing.expectEqual("{\"iframe\":1,\"worker\":0,\"image\":0,\"stylesheet\":0,\"beacon\":0,\"media\":0}", skipped);
 }

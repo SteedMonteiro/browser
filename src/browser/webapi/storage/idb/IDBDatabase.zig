@@ -36,7 +36,6 @@ const IDBDatabase = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_exec: *Execution,
 _engine: *Engine,
 _database_id: i64,
 _name: []const u8,
@@ -47,7 +46,6 @@ _closed: bool = false,
 pub fn init(exec: *Execution, engine: *Engine, database_id: i64, name: []const u8, version: i64) !*IDBDatabase {
     return exec._factory.eventTarget(IDBDatabase{
         ._proto = undefined,
-        ._exec = exec,
         ._engine = engine,
         ._database_id = database_id,
         ._name = name,
@@ -239,10 +237,6 @@ pub fn getName(self: *const IDBDatabase) []const u8 {
     return self._name;
 }
 
-pub fn getVersion(self: *const IDBDatabase) i64 {
-    return self._version;
-}
-
 pub fn getObjectStoreNames(self: *IDBDatabase, exec: *Execution) !*DOMStringList {
     const arena = try exec.getArena(.small, "IDB.getObjectStoreNames");
     errdefer arena.release();
@@ -262,7 +256,7 @@ pub const JsApi = struct {
     };
 
     pub const name = bridge.accessor(IDBDatabase.getName, null, .{});
-    pub const version = bridge.accessor(IDBDatabase.getVersion, null, .{});
+    pub const version = bridge.fastAccessor("_version", null);
     pub const objectStoreNames = bridge.accessor(IDBDatabase.getObjectStoreNames, null, .{});
     pub const createObjectStore = bridge.function(IDBDatabase.createObjectStore, .{});
     pub const deleteObjectStore = bridge.function(IDBDatabase.deleteObjectStore, .{});

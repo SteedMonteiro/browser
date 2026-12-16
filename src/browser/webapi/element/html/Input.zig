@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../../js/js.zig");
 const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
+const text_measure = @import("../../../text_measure.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
@@ -82,7 +83,7 @@ pub const Type = enum {
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value
-    pub fn valueMode(self: Type) ValueMode {
+    fn valueMode(self: Type) ValueMode {
         return switch (self) {
             .hidden, .submit, .image, .reset, .button => .default,
             .checkbox, .radio => .default_on,
@@ -92,7 +93,7 @@ pub const Type = enum {
     }
 };
 
-pub const ValueMode = enum {
+const ValueMode = enum {
     // The IDL value is the current value (_value).
     value,
     // The IDL value is the value content attribute, or "".
@@ -123,7 +124,12 @@ _files: ?*FileList = null,
 _selection_start: u32 = 0,
 _selection_end: u32 = 0,
 _selection_direction: Selection.SelectionDirection = .none,
+// A queued selectionchange not yet fired; later changes fold into it.
+_selectionchange_pending: bool = false,
 
+pub fn asHtml(self: *Input) *HtmlElement {
+    return Factory.protoOf(self);
+}
 pub fn asElement(self: *Input) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -136,6 +142,48 @@ pub fn asNode(self: *Input) *Node {
 
 pub fn getType(self: *const Input) []const u8 {
     return self._input_type.toString();
+}
+
+/// A text field's content box without a CSS size
+pub fn naturalSize(self: *const Input, comptime axis: Element.Axis, font_size: f64) ?f64 {
+    return switch (self._input_type) {
+        .text, .password, .email, .url, .tel, .search, .number => switch (axis) {
+            .width => text_measure.width("0", font_size) * @as(f64, @floatFromInt(self.size())) + font_size * 1.25,
+            .height => font_size * text_measure.LINE_HEIGHT,
+        },
+        // A "Choose File" button and the "No file chosen" label beside it
+        .file => switch (axis) {
+            .width => text_measure.width("Choose File", font_size) + text_measure.width("No file chosen", font_size) + font_size * 1.25,
+            .height => font_size * text_measure.LINE_HEIGHT,
+        },
+        else => null,
+    };
+}
+
+/// A widget's box without a CSS size
+pub fn widgetSize(self: *const Input, comptime axis: Element.Axis) ?f64 {
+    return switch (self._input_type) {
+        .checkbox, .radio => 13,
+        .range => switch (axis) {
+            .width => 129,
+            .height => 16,
+        },
+        .color => switch (axis) {
+            .width => 50,
+            .height => 27,
+        },
+        else => null,
+    };
+}
+
+// As the size IDL attribute reflects it: positive, else 20.
+fn size(self: *const Input) u32 {
+    const value = self.asConstElement().getAttributeSafe(comptime .wrap("size")) orelse return 20;
+    const parsed = reflection.parseInteger(value) orelse return 20;
+    if (parsed <= 0 or parsed > std.math.maxInt(u32)) {
+        return 20;
+    }
+    return @intCast(parsed);
 }
 
 fn setType(self: *Input, typ: []const u8, frame: *Frame) !void {
@@ -155,9 +203,11 @@ pub fn getValue(self: *const Input) []const u8 {
 // Spec-compliant `getValue` exposes the raw password to JS, FormData, CSS
 // `:invalid` checks, etc. — but LLM-facing dumps (semantic tree, form
 // detection, accessibility tree) must not echo what the agent just typed.
+// An empty password stays empty, so a client can tell it still needs input.
 pub fn getRedactedValue(self: *const Input) []const u8 {
-    if (self._input_type == .password) return "*****";
-    return self.getValue();
+    const value = self.getValue();
+    if (self._input_type == .password and value.len > 0) return "*****";
+    return value;
 }
 
 pub fn setValue(self: *Input, value: []const u8, frame: *Frame) !void {
@@ -189,7 +239,7 @@ pub fn setValue(self: *Input, value: []const u8, frame: *Frame) !void {
     self._value = try frame.dupeString(sanitized);
     self._user_edited = false;
     if (changed) {
-        frame.styleChanged();
+        Frame.change.stateChanged(self.asElement(), .value, frame);
     }
 
     // move the text entry cursor position to the end of the text control
@@ -220,12 +270,12 @@ pub fn getChecked(self: *const Input) bool {
 pub fn setChecked(self: *Input, checked: bool, frame: *Frame) !void {
     // If checking a radio button, uncheck others in the group first
     if (checked and self._input_type == .radio) {
-        self.uncheckRadioGroup(frame);
+        self.uncheckRadioGroup();
     }
     // This should _not_ call setAttribute. It updates the current state only
     self._checked = checked;
     self._checked_dirty = true;
-    frame.styleChanged();
+    Frame.change.stateChanged(self.asElement(), .checked, frame);
 }
 
 pub fn getIndeterminate(self: *const Input) bool {
@@ -234,7 +284,7 @@ pub fn getIndeterminate(self: *const Input) bool {
 
 fn setIndeterminate(self: *Input, value: bool, frame: *Frame) !void {
     self._indeterminate = value;
-    frame.styleChanged();
+    Frame.change.stateChanged(self.asElement(), .indeterminate, frame);
 }
 
 fn getDefaultChecked(self: *const Input) bool {
@@ -252,11 +302,13 @@ fn setDefaultChecked(self: *Input, checked: bool, frame: *Frame) !void {
 pub fn getWillValidate(self: *const Input) bool {
     // An input element is barred from constraint validation if:
     // - type is hidden, button, or reset
-    // - element is disabled
+    // - element is disabled or readonly (Chrome and Firefox bar readonly on
+    //   every type, not only those the attribute applies to)
     // - element has a datalist ancestor
+    const element = self.asConstElement();
     return switch (self._input_type) {
         .hidden, .button, .reset => false,
-        else => !self.asConstElement().isDisabled() and !self.hasDatalistAncestor(),
+        else => !element.isDisabled() and !element.hasAttributeInterned("readonly") and !self.hasDatalistAncestor(),
     };
 }
 
@@ -280,14 +332,14 @@ fn getValidity(self: *Input, frame: *Frame) !*ValidityState {
 }
 
 /// Lazily allocates this input's FileList and registers it with the frame so
-/// the refcounted File objects it holds are released at frame teardown.
+/// the refcounted File objects it holds are released at page teardown.
 fn ensureFileList(self: *Input, frame: *Frame) !*FileList {
     if (self._files) |fl| {
         return fl;
     }
 
     const fl = try frame._factory.create(FileList{});
-    try frame.trackFileList(fl);
+    try frame.page.trackFileList(fl);
     self._files = fl;
     return fl;
 }
@@ -302,7 +354,9 @@ fn getFiles(self: *Input, frame: *Frame) !?*FileList {
 }
 
 /// Simulates the user selecting files: replaces the file list and fires
-/// `input` + `change`. Used by CDP `DOM.setFileInputFiles`.
+/// `input` + `change`. Used by CDP `DOM.setFileInputFiles` and BiDi
+/// `input.setFiles`. Files at refcount 0 are owned by the call, even when it
+/// fails.
 pub fn selectFiles(self: *Input, files: []const *File, frame: *Frame) !void {
     try self.replaceFiles(files, frame);
 
@@ -316,8 +370,17 @@ pub fn selectFiles(self: *Input, files: []const *File, frame: *Frame) !void {
 
 /// The FileList holds a reference on each File (whose backing arena is reference
 /// counted via its Blob proto), so we acquire on the incoming files and release
-/// the outgoing ones; the frame releases whatever remains at teardown.
+/// the outgoing ones; the page releases whatever remains at teardown.
+/// The references are taken first, so on an error a File created at refcount
+/// 0 (see selectFiles) is released rather than leaked.
 fn replaceFiles(self: *Input, files: []const *File, frame: *Frame) !void {
+    for (files) |file| {
+        file._proto.acquireRef();
+    }
+    errdefer for (files) |file| {
+        file._proto.releaseRef(frame.page_group);
+    };
+
     if (self._input_type != .file) {
         return error.InvalidStateError;
     }
@@ -325,12 +388,8 @@ fn replaceFiles(self: *Input, files: []const *File, frame: *Frame) !void {
     const fl = try self.ensureFileList(frame);
     const dupe = try frame.page_arena.dupe(*File, files);
 
-    for (dupe) |file| {
-        file._proto.acquireRef();
-    }
-
     for (fl._files) |old| {
-        old._proto.releaseRef(frame.page);
+        old._proto.releaseRef(frame.page_group);
     }
 
     fl._files = dupe;
@@ -364,9 +423,18 @@ fn getValueForJS(self: *const Input, frame: *Frame) ![]const u8 {
 }
 
 fn getValidationMessage(self: *Input, frame: *Frame) []const u8 {
+    return self.validationMessage(frame, false);
+}
+
+pub fn getRedactedValidationMessage(self: *Input, frame: *Frame) []const u8 {
+    return self.validationMessage(frame, self._input_type == .password);
+}
+
+fn validationMessage(self: *Input, frame: *Frame, redact_custom: bool) []const u8 {
     if (!self.getWillValidate()) return "";
-    if (self._custom_validity) |msg| return msg;
-    if (self.suffersValueMissing(frame)) return "Please fill out this field.";
+    // A site's custom message can echo the typed password.
+    if (self._custom_validity) |msg| return if (redact_custom) "Please enter a valid value." else msg;
+    if (self.suffersValueMissing()) return "Please fill out this field.";
     if (self.suffersTypeMismatch()) return switch (self._input_type) {
         .email => "Please enter an email address.",
         .url => "Please enter a URL.",
@@ -377,6 +445,7 @@ fn getValidationMessage(self: *Input, frame: *Frame) []const u8 {
     if (self.suffersTooShort()) return "Please lengthen this text.";
     if (self.suffersRangeUnderflow()) return "Value is too small.";
     if (self.suffersRangeOverflow()) return "Value is too large.";
+    if (self.suffersStepMismatch()) return "Please enter a value that matches the step.";
     return "";
 }
 
@@ -401,19 +470,19 @@ pub fn hasCustomValidity(self: *const Input) bool {
     return self._custom_validity != null;
 }
 
-pub fn suffersValueMissing(self: *Input, frame: *Frame) bool {
+pub fn suffersValueMissing(self: *Input) bool {
     if (!self.getWillValidate()) return false;
     if (!self.getRequired()) return false;
     return switch (self._input_type) {
         .checkbox => !self._checked,
-        .radio => !self.radioGroupHasChecked(frame),
+        .radio => !self.radioGroupHasChecked(),
         .file => if (self._files) |fl| fl._files.len == 0 else true,
-        .text, .password, .email, .url, .tel, .search, .number, .date, .time, .@"datetime-local", .month, .week, .color => blk: {
+        .text, .password, .email, .url, .tel, .search, .number, .date, .time, .@"datetime-local", .month, .week => blk: {
             const v = self._value orelse self._default_value orelse "";
             break :blk v.len == 0;
         },
-        // submit/reset/button/hidden/image/range never participate in valueMissing.
-        .submit, .reset, .button, .hidden, .image, .range => false,
+        // required doesn't apply to these (see requiredApplies).
+        .submit, .reset, .button, .hidden, .image, .range, .color => false,
     };
 }
 
@@ -421,7 +490,10 @@ pub fn suffersTypeMismatch(self: *const Input) bool {
     const value = self._value orelse return false;
     if (value.len == 0) return false;
     return switch (self._input_type) {
-        .email => !isValidEmail(value),
+        .email => if (self.asConstElement().getAttributeInterned("multiple") != null)
+            !isValidEmailList(value)
+        else
+            !isValidEmail(value),
         .url => !isValidAbsoluteURL(value),
         else => false,
     };
@@ -483,28 +555,110 @@ pub fn suffersRangeOverflow(self: *const Input) bool {
     return numericRangeBreach(self, .overflow);
 }
 
+pub fn suffersStepMismatch(self: *const Input) bool {
+    const typ = self._input_type;
+    if (!hasNumericValue(typ)) return false;
+    const step = self.allowedValueStep() orelse return false;
+    const value = valueToNumber(typ, self.getValue()) orelse return false;
+    return offStep(value, self.stepBase(), step);
+}
+
+/// Whether value is off the ladder of steps from base. The tolerance grows with the
+/// magnitudes, so float error in a large value with a fractional step is not a mismatch.
+fn offStep(value: f64, base: f64, step: f64) bool {
+    const rungs = (value - base) / step;
+    return @abs(rungs - @round(rungs)) > rungTolerance(value, base, step);
+}
+
+fn rungTolerance(value: f64, base: f64, step: f64) f64 {
+    return @max(1e-9, 4 * std.math.floatEps(f64) * (@abs(value) + @abs(base)) / step);
+}
+
+/// The index k of a rung base + k*step for `value`. A value within float
+/// tolerance of a rung is on it; `.nearest` breaks ties upward.
+fn rungOf(value: f64, base: f64, step: f64, mode: enum { floor, ceil, nearest }) f64 {
+    const rungs = (value - base) / step;
+    const tolerance = rungTolerance(value, base, step);
+    const near = @round(rungs);
+    if (@abs(rungs - near) <= tolerance) return near;
+    return switch (mode) {
+        .floor => @floor(rungs),
+        .ceil => @ceil(rungs),
+        .nearest => @floor(rungs + 0.5 + tolerance),
+    };
+}
+
+/// base + rung*step, rounded to the decimal places of base and step. Browsers
+/// do this math in decimal; in f64, 0.2 + 0.1 would serialize as 0.30000000000000004.
+fn rungValue(base: f64, step: f64, rung: f64) f64 {
+    const value = base + rung * step;
+    const places = @max(decimalPlaces(base), decimalPlaces(step));
+    if (places >= pow10.len) return value;
+    const scaled = value * pow10[places];
+    // Beyond 2^53 the f64 has no fractional precision left to fix.
+    if (@abs(scaled) >= 1 << 53) return value;
+    return @round(scaled) / pow10[places];
+}
+
+// Every power up to 10^22 is exact in f64.
+const pow10 = blk: {
+    var table: [23]f64 = undefined;
+    var p: f64 = 1;
+    for (&table) |*t| {
+        t.* = p;
+        p *= 10;
+    }
+    break :blk table;
+};
+
+/// Digits after the point in the shortest round-trip decimal form of `x`.
+fn decimalPlaces(x: f64) usize {
+    // {d} writes every digit: up to ~330 chars for f64's extremes.
+    var buf: [400]u8 = undefined;
+    const str = std.fmt.bufPrint(&buf, "{d}", .{x}) catch return 0;
+    const dot = std.mem.findScalar(u8, str, '.') orelse return 0;
+    return str.len - dot - 1;
+}
+
 fn numericRangeBreach(self: *const Input, comptime kind: enum { underflow, overflow }) bool {
     const typ = self._input_type;
     if (!hasNumericValue(typ)) return false;
     const value = valueToNumber(typ, self.getValue()) orelse return false;
-    const bound = valueToNumber(typ, switch (kind) {
-        .underflow => self.getMin(),
-        .overflow => self.getMax(),
-    }) orelse return false;
+    const min = valueToNumber(typ, self.getMin());
+    const max = valueToNumber(typ, self.getMax());
+
+    // A time range with min after max wraps past midnight: only a value in
+    // the gap breaches it, and then it underflows and overflows at once.
+    if (typ == .time) if (min) |lo| if (max) |hi| if (lo > hi) {
+        return value < lo and value > hi;
+    };
+
     return switch (kind) {
-        .underflow => value < bound,
-        .overflow => value > bound,
+        .underflow => if (min) |lo| value < lo else false,
+        .overflow => if (max) |hi| value > hi else false,
     };
 }
 
-fn radioGroupHasChecked(self: *Input, frame: *Frame) bool {
+/// For :in-range and :out-of-range: whether the value is within the range
+/// limitations, or null when the input has none (no valid min or max, except
+/// type=range, which always has defaults).
+pub fn isInRange(self: *const Input) ?bool {
+    const typ = self._input_type;
+    if (!hasNumericValue(typ)) return null;
+    if (typ != .range and valueToNumber(typ, self.getMin()) == null and valueToNumber(typ, self.getMax()) == null) {
+        return null;
+    }
+    return !self.suffersRangeUnderflow() and !self.suffersRangeOverflow();
+}
+
+fn radioGroupHasChecked(self: *Input) bool {
     if (self._checked) return true;
     var iter = self.radioGroupIterator() orelse return false;
-    const my_form = self.getForm(frame);
+    const my_form = self.getForm();
     while (iter.next()) |other| {
         if (other == self) continue;
         if (!other._checked) continue;
-        if (sameFormOwner(my_form, other, frame)) return true;
+        if (sameFormOwner(my_form, other)) return true;
     }
     return false;
 }
@@ -543,8 +697,8 @@ fn radioGroupIterator(self: *const Input) ?RadioGroupIterator {
     };
 }
 
-fn sameFormOwner(self_form: ?*Form, other: *Input, frame: *Frame) bool {
-    const other_form = other.getForm(frame);
+fn sameFormOwner(self_form: ?*Form, other: *Input) bool {
+    const other_form = other.getForm();
 
     // Check if same form context
     if (self_form == null and other_form == null) {
@@ -562,18 +716,48 @@ fn sameFormOwner(self_form: ?*Form, other: *Input, frame: *Frame) bool {
     return false;
 }
 
-/// Liberal email validation: ASCII local part + "@" + dotted ASCII host. Mirrors
-/// the WHATWG "valid e-mail address" production loosely — sufficient for most
-/// constraint-validation tests; HTML browsers themselves are permissive here.
+/// With the multiple attribute, the value is the comma-separated addresses with
+/// the whitespace around each one removed.
+fn sanitizeEmailList(value: []const u8, frame: *Frame) ![]const u8 {
+    var result = try frame.page_arena.alloc(u8, value.len);
+    var len: usize = 0;
+    var addresses = std.mem.splitScalar(u8, value, ',');
+    var first = true;
+    while (addresses.next()) |address| {
+        if (!first) {
+            result[len] = ',';
+            len += 1;
+        }
+        first = false;
+        const trimmed = std.mem.trim(u8, address, &std.ascii.whitespace);
+        @memcpy(result[len..][0..trimmed.len], trimmed);
+        len += trimmed.len;
+    }
+    return result[0..len];
+}
+
+/// HTML "valid e-mail address": local part, "@", then one or more dot-separated
+/// labels of up to 63 letters, digits and hyphens that start and end with a letter
+/// or digit. A dot is not required (a@localhost is valid).
 fn isValidEmail(value: []const u8) bool {
     const at = std.mem.findScalar(u8, value, '@') orelse return false;
     if (at == 0 or at == value.len - 1) return false;
-    const local = value[0..at];
-    const host = value[at + 1 ..];
-    for (local) |c| if (!isEmailLocalChar(c)) return false;
-    if (std.mem.findScalar(u8, host, '.') == null) return false;
-    for (host) |c| if (!isEmailHostChar(c)) return false;
-    if (host[0] == '.' or host[host.len - 1] == '.') return false;
+    for (value[0..at]) |c| if (!isEmailLocalChar(c)) return false;
+    var labels = std.mem.splitScalar(u8, value[at + 1 ..], '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return false;
+        if (!std.ascii.isAlphanumeric(label[0]) or !std.ascii.isAlphanumeric(label[label.len - 1])) return false;
+        for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
+}
+
+/// With the multiple attribute, every comma-separated address must be valid.
+fn isValidEmailList(value: []const u8) bool {
+    var addresses = std.mem.splitScalar(u8, value, ',');
+    while (addresses.next()) |address| {
+        if (!isValidEmail(address)) return false;
+    }
     return true;
 }
 
@@ -583,10 +767,6 @@ fn isEmailLocalChar(c: u8) bool {
         '.', '!', '#', '$', '%', '&', '\'', '*', '+', '/', '=', '?', '^', '_', '`', '{', '|', '}', '~', '-' => true,
         else => false,
     };
-}
-
-fn isEmailHostChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.';
 }
 
 /// Absolute URL check per the WHATWG URL parser: must include a scheme followed
@@ -646,6 +826,7 @@ pub const tracksSelection = entry.tracksSelection;
 pub const innerDelete = entry.innerDelete;
 pub const moveCaret = entry.moveCaret;
 pub const caretToEnd = entry.caretToEnd;
+pub const selectedText = entry.selectedText;
 pub const rememberValueBeforeEdit = entry.rememberValueBeforeEdit;
 pub const dispatchChangeIfEdited = entry.dispatchChangeIfEdited;
 pub const CaretMove = entry.CaretMove;
@@ -653,6 +834,7 @@ pub const getSelectionDirection = entry.getSelectionDirection;
 pub const setSelectionStart = entry.setSelectionStart;
 pub const setSelectionEnd = entry.setSelectionEnd;
 pub const setSelectionRange = entry.setSelectionRange;
+pub const setRangeText = entry.setRangeText;
 
 /// https://html.spec.whatwg.org/multipage/input.html#attr-input-readonly
 pub fn readonlyApplies(self: *const Input) bool {
@@ -660,6 +842,13 @@ pub fn readonlyApplies(self: *const Input) bool {
         .text, .password, .email, .url, .tel, .search, .number => true,
         .date, .time, .@"datetime-local", .month, .week => true,
         else => false,
+    };
+}
+
+pub fn requiredApplies(self: *const Input) bool {
+    return switch (self._input_type) {
+        .hidden, .range, .color, .submit, .reset, .button, .image => false,
+        else => true,
     };
 }
 
@@ -673,12 +862,12 @@ pub fn selectionAvailable(self: *const Input) bool {
 // Nullable here, unlike <textarea>'s, which is why these two aren't shared.
 fn getSelectionStart(self: *const Input) !?u32 {
     if (!self.selectionAvailable()) return null;
-    return entry.selectionOffsetToJs(self, self._selection_start);
+    return entry.selectionOffsetToJs(self.getValue(), self._selection_start);
 }
 
 fn getSelectionEnd(self: *const Input) !?u32 {
     if (!self.selectionAvailable()) return null;
-    return entry.selectionOffsetToJs(self, self._selection_end);
+    return entry.selectionOffsetToJs(self.getValue(), self._selection_end);
 }
 
 fn getLabels(self: *Input, frame: *Frame) !js.Array {
@@ -688,7 +877,7 @@ fn getLabels(self: *Input, frame: *Frame) !js.Array {
     return @import("Label.zig").getControlLabels(self.asElement(), frame);
 }
 
-fn getList(self: *Input, frame: *Frame) ?*HtmlElement.DataList {
+fn getList(self: *Input) ?*HtmlElement.DataList {
     switch (self._input_type) {
         .hidden, .password, .checkbox, .radio, .file, .submit, .image, .reset, .button => return null,
         else => {},
@@ -698,12 +887,12 @@ fn getList(self: *Input, frame: *Frame) ?*HtmlElement.DataList {
     const list_id = element.getAttributeSafe(comptime .wrap("list")) orelse return null;
 
     // list= resolves in the input's own tree (shadow root or document).
-    const target = frame.getElementByIdFromNode(element.asNode(), list_id) orelse return null;
+    const target = Frame.getElementByIdFromNode(element.asNode(), list_id) orelse return null;
     return target.is(HtmlElement.DataList);
 }
 
-pub fn getForm(self: *Input, frame: *Frame) ?*Form {
-    return Form.ownerOf(self.asElement(), frame);
+pub fn getForm(self: *Input) ?*Form {
+    return Form.ownerOf(self.asElement());
 }
 
 // Form submission attribute overrides
@@ -793,7 +982,8 @@ pub fn reset(self: *Input, frame: *Frame) !void {
     if (self._files != null) {
         try self.replaceFiles(&.{}, frame);
     }
-    frame.styleChanged();
+    Frame.change.stateChanged(self.asElement(), .value, frame);
+    Frame.change.stateChanged(self.asElement(), .checked, frame);
 }
 
 // The value of a non-dirty control in value mode is its sanitized value attribute
@@ -840,6 +1030,9 @@ fn sanitizeValue(self: *Input, comptime dupe: bool, value: []const u8, frame: *F
                 break :blk result[0..i];
             };
 
+            if (self._input_type == .email and self.asConstElement().getAttributeInterned("multiple") != null) {
+                return sanitizeEmailList(sanitized, frame);
+            }
             return switch (self._input_type) {
                 .url, .email => std.mem.trim(u8, sanitized, &std.ascii.whitespace),
                 else => sanitized,
@@ -934,10 +1127,10 @@ fn stepUp(self: *Input, n_: ?i32, frame: *Frame) !void {
 }
 
 fn stepDown(self: *Input, n_: ?i32, frame: *Frame) !void {
-    return self.stepBy(-(n_ orelse 1), frame);
+    return self.stepBy(-@as(i64, n_ orelse 1), frame);
 }
 
-fn stepBy(self: *Input, n: i32, frame: *Frame) !void {
+fn stepBy(self: *Input, n: i64, frame: *Frame) !void {
     const typ = self._input_type;
     if (!hasNumericValue(typ)) return error.InvalidStateError;
     const step = self.allowedValueStep() orelse return error.InvalidStateError;
@@ -947,19 +1140,17 @@ fn stepBy(self: *Input, n: i32, frame: *Frame) !void {
     const before = valueToNumber(typ, current) orelse 0;
     if (n == 0) return;
     const base = self.stepBase();
-    const rungs = (before - base) / step;
     const steps: f64 = @floatFromInt(n);
-    var value = if (@abs(rungs - @round(rungs)) > 1e-9)
-        // Off the ladder: the snap to the next rung counts as the first step
-        // (what browsers do; the spec text ignores n here).
-        base + (if (n < 0) @floor(rungs) + steps + 1 else @ceil(rungs) + steps - 1) * step
-    else
-        before + steps * step;
+    // Off the ladder, the snap to the next rung counts as the first step (what
+    // browsers do; the spec text ignores n here).
+    var rung = rungOf(before, base, step, if (n < 0) .floor else .ceil) + steps;
+    if (offStep(before, base, step)) rung -= std.math.sign(steps);
+    var value = rungValue(base, step, rung);
     if (valueToNumber(typ, self.getMin())) |min| {
-        if (value < min) value = base + @ceil((min - base) / step - 1e-9) * step;
+        if (value < min) value = rungValue(base, step, rungOf(min, base, step, .ceil));
     }
     if (valueToNumber(typ, self.getMax())) |max| {
-        if (value > max) value = base + @floor((max - base) / step + 1e-9) * step;
+        if (value > max) value = rungValue(base, step, rungOf(max, base, step, .floor));
     }
     // Clamping never moves against the direction of travel.
     if ((n < 0 and value > before) or (n > 0 and value < before)) return;
@@ -1412,19 +1603,9 @@ fn snapToStep(value: f64, min: f64, max: f64, step_base: f64, step_attr: []const
         break :blk 1;
     };
 
-    const diff = (value - step_base) / step;
-    const n_floor = @floor(diff);
-    const n_ceil = @ceil(diff);
-    const n: f64 = if (n_floor == n_ceil) n_floor else blk: {
-        const dist_floor = diff - n_floor;
-        const dist_ceil = n_ceil - diff;
-        if (dist_ceil < dist_floor) break :blk n_ceil;
-        if (dist_floor < dist_ceil) break :blk n_floor;
-        break :blk n_ceil; // tie -> round up
-    };
-
-    var candidate = step_base + n * step;
-    if (candidate > max) candidate = step_base + (n - 1) * step;
+    const n = rungOf(value, step_base, step, .nearest);
+    var candidate = rungValue(step_base, step, n);
+    if (candidate > max) candidate = rungValue(step_base, step, n - 1);
     if (candidate < min) return value; // no valid rung in range; leave clamped value
     return candidate;
 }
@@ -1469,18 +1650,18 @@ fn maxWeeksInYear(year: u32) u32 {
     return 52;
 }
 
-fn uncheckRadioGroup(self: *Input, frame: *Frame) void {
+fn uncheckRadioGroup(self: *Input) void {
     var iter = self.radioGroupIterator() orelse return;
-    const my_form = self.getForm(frame);
+    const my_form = self.getForm();
     while (iter.next()) |other| {
         if (other == self) continue;
-        if (!sameFormOwner(my_form, other, frame)) continue;
+        if (!sameFormOwner(my_form, other)) continue;
         other._checked = false;
     }
 }
 
-fn getPopoverTargetElement(self: *Input, frame: *Frame) ?*Element {
-    return popover.invokerTarget(self.asNode(), self._popover_target, frame);
+fn getPopoverTargetElement(self: *Input) ?*Element {
+    return popover.invokerTarget(self.asNode(), self._popover_target);
 }
 
 fn setPopoverTargetElement(self: *Input, value: ?*Element, frame: *Frame) !void {
@@ -1587,6 +1768,7 @@ pub const JsApi = struct {
     pub const selectionEnd = bridge.accessor(Input.getSelectionEnd, Input.setSelectionEnd, .{});
     pub const selectionDirection = bridge.accessor(Input.getSelectionDirection, null, .{});
     pub const setSelectionRange = bridge.function(Input.setSelectionRange, .{});
+    pub const setRangeText = bridge.function(Input.setRangeText, .{});
 };
 
 pub const Build = struct {
@@ -1615,7 +1797,7 @@ pub const Build = struct {
 
         // If this is a checked radio button, uncheck others in its group
         if (self._checked and self._input_type == .radio) {
-            self.uncheckRadioGroup(frame);
+            self.uncheckRadioGroup();
         }
     }
 
@@ -1638,7 +1820,7 @@ pub const Build = struct {
                     self._checked = true;
                     // If setting a radio button to checked, uncheck others in the group
                     if (self._input_type == .radio) {
-                        self.uncheckRadioGroup(frame);
+                        self.uncheckRadioGroup();
                     }
                 }
             },

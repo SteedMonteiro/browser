@@ -24,7 +24,7 @@ const CDP = @import("../CDP.zig");
 const SafeString = @import("../SafeString.zig");
 const Notification = @import("../../../Notification.zig");
 const Transfer = @import("../../../network/HttpClient.zig").Transfer;
-const network = @import("network.zig");
+const net_error = @import("../../net_error.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -42,22 +42,16 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
 // The Log domain is per session, as in Chrome: entries go to the sessions
 // that enabled it. Without a page target there is nothing to report.
-fn attachedSession(cmd: *CDP.Command) ?*CDP.BrowserContext.AttachedSession {
-    const bc = cmd.browser_context orelse return null;
-    const session_id = cmd.input.session_id orelse bc.session_id orelse return null;
-    return bc.attached_sessions.get(session_id);
-}
-
 fn enable(cmd: *CDP.Command) !void {
-    if (attachedSession(cmd)) |attached| {
-        try attached.bc.logEnable(attached);
+    if (cmd.attachedSession()) |attached| {
+        try attached.target.logEnable(attached);
     }
     return cmd.sendResult(null, .{});
 }
 
 fn disable(cmd: *CDP.Command) !void {
-    if (attachedSession(cmd)) |attached| {
-        attached.bc.logDisable(attached);
+    if (cmd.attachedSession()) |attached| {
+        attached.target.logDisable(attached);
     }
     return cmd.sendResult(null, .{});
 }
@@ -73,8 +67,8 @@ const Entry = struct {
     networkRequestId: []const u8,
 };
 
-fn send(bc: *CDP.BrowserContext, session_id: []const u8, transfer: *const Transfer, text: []const u8, url: []const u8) !void {
-    return bc.cdp.sendEvent("Log.entryAdded", .{ .entry = Entry{
+fn send(target: *CDP.Target, session_id: []const u8, transfer: *const Transfer, text: []const u8, url: []const u8) !void {
+    return target.cdp.sendEvent("Log.entryAdded", .{ .entry = Entry{
         .text = .wrap(text),
         .timestamp = lp.datetime.milliTimestamp(.real),
         .url = url,
@@ -82,11 +76,24 @@ fn send(bc: *CDP.BrowserContext, session_id: []const u8, transfer: *const Transf
     } }, .{ .session_id = session_id });
 }
 
+pub fn sendWarning(cmd: *CDP.Command, text: []const u8) !void {
+    const attached = cmd.attachedSession() orelse return;
+    if (!attached.domains.contains(.log)) {
+        return;
+    }
+    return cmd.sendEvent("Log.entryAdded", .{ .entry = .{
+        .source = "other",
+        .level = "warning",
+        .text = text,
+        .timestamp = lp.datetime.milliTimestamp(.real),
+    } }, .{ .session_id = attached.id });
+}
+
 // A response with an error status, reported when it arrives, as Chrome's
 // FrameConsole::ReportResourceResponseReceived does. That includes a
 // document's: the error page the server sent is what the frame shows.
 // The status text is the server's, empty when it sent none (HTTP/2).
-pub fn httpResponseHeaderDone(arena: Allocator, bc: *CDP.BrowserContext, session_id: []const u8, msg: *const Notification.ResponseHeaderDone) !void {
+pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, session_id: []const u8, msg: *const Notification.ResponseHeaderDone) !void {
     const transfer = msg.transfer;
     if (transfer.req.internal) {
         return;
@@ -101,11 +108,11 @@ pub fn httpResponseHeaderDone(arena: Allocator, bc: *CDP.BrowserContext, session
         .{ status, transfer.statusText() orelse "" },
     );
     const url = if (transfer.res.header) |header| std.mem.span(header.url) else transfer.req.url;
-    return send(bc, session_id, transfer, text, url);
+    return send(target, session_id, transfer, text, url);
 }
 
 // A request that failed, as Chrome's FrameConsole::DidFailLoading reports it.
-pub fn httpRequestFail(arena: Allocator, bc: *CDP.BrowserContext, session_id: []const u8, msg: *const Notification.RequestFail) !void {
+pub fn httpRequestFail(arena: Allocator, target: *CDP.Target, session_id: []const u8, msg: *const Notification.RequestFail) !void {
     const transfer = msg.transfer;
     if (transfer.req.internal) {
         return;
@@ -122,8 +129,8 @@ pub fn httpRequestFail(arena: Allocator, bc: *CDP.BrowserContext, session_id: []
     if (isCancellation(msg.err)) {
         return;
     }
-    const text = try std.fmt.allocPrint(arena, "Failed to load resource: {s}", .{netError(msg.err)});
-    return send(bc, session_id, transfer, text, transfer.req.url);
+    const text = try std.fmt.allocPrint(arena, "Failed to load resource: {s}", .{net_error.netError(msg.err)});
+    return send(target, session_id, transfer, text, transfer.req.url);
 }
 
 // Chrome logs nothing for net::ERR_ABORTED: a request stopped by the page,
@@ -140,52 +147,15 @@ fn isCancellation(err: anyerror) bool {
         error.Shutdown,
         error.ClientDisconnect,
         error.ClientDisconnected,
+        error.WaitDeadlineExceeded,
         => true,
         else => false,
-    };
-}
-
-// Chrome's net error for a transfer error. libcurl folds some of Chrome's
-// causes into one code: CouldntConnect is also an unreachable host.
-fn netError(err: anyerror) []const u8 {
-    return switch (err) {
-        error.CouldntConnect => "net::ERR_CONNECTION_REFUSED",
-        error.CouldntResolveHost => "net::ERR_NAME_NOT_RESOLVED",
-        error.CouldntResolveProxy => "net::ERR_PROXY_CONNECTION_FAILED",
-        error.RecvError, error.SendError => "net::ERR_CONNECTION_RESET",
-        error.GotNothing => "net::ERR_EMPTY_RESPONSE",
-        error.TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS",
-        error.UrlMalformat => "net::ERR_INVALID_URL",
-        error.UnsupportedProtocol => "net::ERR_UNKNOWN_URL_SCHEME",
-        error.BadContentEncoding => "net::ERR_CONTENT_DECODING_FAILED",
-        error.SslConnectError, error.UseSslFailed => "net::ERR_SSL_PROTOCOL_ERROR",
-        error.PeerFailedVerification,
-        error.SslCertproblem,
-        error.SslCacertBadfile,
-        error.SslIssuerError,
-        error.SslInvalidcertstatus,
-        => "net::ERR_CERT_AUTHORITY_INVALID",
-        error.SslPinnedpubkeynotmatch => "net::ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN",
-        error.UrlBlocked, error.RobotsBlocked => "net::ERR_BLOCKED_BY_CLIENT",
-        else => {
-            // Fetch.failRequest's reasons, and the timeout.
-            const text = network.errorText(err);
-            return if (std.mem.startsWith(u8, text, "net::")) text else "net::ERR_FAILED";
-        },
     };
 }
 
 const testing = @import("../testing.zig");
 
 const fixtures = "http://127.0.0.1:9582/src/browser/tests/cdp/";
-
-test "cdp.log: netError" {
-    try testing.expectEqualSlices(u8, "net::ERR_CONNECTION_REFUSED", netError(error.CouldntConnect));
-    try testing.expectEqualSlices(u8, "net::ERR_TIMED_OUT", netError(error.OperationTimedout));
-    try testing.expectEqualSlices(u8, "net::ERR_BLOCKED_BY_CLIENT", netError(error.UrlBlocked));
-    try testing.expectEqualSlices(u8, "net::ERR_ACCESS_DENIED", netError(network.ErrorReason.AccessDenied.toError()));
-    try testing.expectEqualSlices(u8, "net::ERR_FAILED", netError(error.SomethingElse));
-}
 
 // The entries of the Log.entryAdded events the client received on `session_id`.
 fn sentEntries(ctx: *testing.TestContext, session_id: []const u8) ![]const std.json.ObjectMap {
@@ -380,7 +350,7 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession("SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null, &bc.cdp.link);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable", .sessionId = "SID-AUX" });
     try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-AUX" });
 
@@ -389,5 +359,69 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
     try testing.waitForPage(bc);
 
     try testing.expectEqual(3, (try sentEntries(&ctx, "SID-AUX")).len);
+    try testing.expectEqual(0, (try sentEntries(&ctx, "SID-LOG")).len);
+}
+
+test "cdp.log: a refused override is reported to the session that sent it" {
+    testing.expectLog(&.{ .cdp, .cdp, .cdp });
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null, &bc.cdp.link);
+    try ctx.processMessage(.{ .id = 1, .method = "Log.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Log.enable", .sessionId = "SID-AUX" });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Mozilla/5.0 (Macintosh)" } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    try ctx.processMessage(.{ .id = 4, .method = "Network.setUserAgentOverride", .params = .{ .userAgent = "mozilla/5.0" } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try ctx.processMessage(.{ .id = 5, .method = "Emulation.setTimezoneOverride", .params = .{ .timezoneId = "Asia/Tokyo" } });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try ctx.processMessage(.{ .id = 6, .method = "Network.setExtraHTTPHeaders", .params = .{ .headers = .{ .@"User-Agent" = "Mozilla/5.0", .@"X-Ok" = "1" } } });
+    try ctx.expectSentResult(null, .{ .id = 6 });
+
+    const entries = try sentEntries(&ctx, "SID-LOG");
+    try testing.expectEqual(4, entries.len);
+    const texts = [_][]const u8{
+        "User agent override ignored: it must not contain Mozilla.",
+        "User agent override ignored: it must not contain Mozilla.",
+        "Time zone override ignored: the browser was not started with --cdp-allow-timezone-override.",
+        "User-Agent header ignored: it must not contain Mozilla.",
+    };
+    for (entries, texts) |entry, text| {
+        try testing.expectEqualSlices(u8, "other", entry.get("source").?.string);
+        try testing.expectEqualSlices(u8, "warning", entry.get("level").?.string);
+        try testing.expectEqualSlices(u8, text, entry.get("text").?.string);
+        try testing.expect(entry.get("timestamp").? == .integer);
+        try testing.expect(entry.get("url") == null);
+    }
+
+    // SID-AUX enabled Log too, but sent none of the commands.
+    try testing.expectEqual(0, (try sentEntries(&ctx, "SID-AUX")).len);
+}
+
+test "cdp.log: an override that is applied, or a session without Log, gets no entry" {
+    testing.expectLog(&.{ .cdp, .cdp });
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
+
+    // Log never enabled
+    try ctx.processMessage(.{ .id = 1, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Mozilla/5.0" } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    // enabled, then disabled
+    try ctx.processMessage(.{ .id = 2, .method = "Log.enable" });
+    try ctx.processMessage(.{ .id = 3, .method = "Log.disable" });
+    try ctx.processMessage(.{ .id = 4, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Mozilla/5.0" } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+
+    // enabled, applied
+    try ctx.processMessage(.{ .id = 5, .method = "Log.enable" });
+    try ctx.processMessage(.{ .id = 6, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Bot/1.0" } });
+    try ctx.expectSentResult(null, .{ .id = 6 });
+    try ctx.processMessage(.{ .id = 7, .method = "Emulation.setTimezoneOverride", .params = .{ .timezoneId = "" } });
+    try ctx.expectSentResult(null, .{ .id = 7 });
+
     try testing.expectEqual(0, (try sentEntries(&ctx, "SID-LOG")).len);
 }

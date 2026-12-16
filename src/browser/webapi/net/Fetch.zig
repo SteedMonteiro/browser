@@ -20,13 +20,13 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const URL = @import("../../URL.zig");
 const HttpClient = @import("../../../network/HttpClient.zig");
 
 const AbortSignal = @import("../AbortSignal.zig");
 
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
+const Headers = @import("Headers.zig");
 
 const log = lp.log;
 const Execution = js.Execution;
@@ -36,9 +36,8 @@ const referrer = @import("../../referrer.zig");
 
 const Fetch = @This();
 
-_exec: *const Execution,
+_exec: js.ExecutionHandle,
 _url: []const u8,
-_buf: std.ArrayList(u8),
 _response: *Response,
 _owns_response: bool,
 _signal: ?*AbortSignal,
@@ -73,25 +72,19 @@ pub const Completion = struct {
 };
 
 pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promise {
-    const resolver = exec.js.local.?.createPromiseResolver();
-
-    // A bad RequestInit (e.g. an invalid priority) must reject the promise,
-    // not throw synchronously.
-    const request = Request.init(input, options, exec) catch {
-        resolver.rejectError("fetch init error", .{ .type_error = "Failed to construct Request" });
-        return resolver.promise();
-    };
+    // Errors returned from here reject the promise (see Caller.handleError).
+    const request = try Request.init(input, options, exec);
 
     // This Request is never exposed to JS. makeRequest dupes the url/body
     // into the transfer, so nothing references it once we return.
     request.acquireRef();
-    defer request.releaseRef(exec.page);
+    defer request.releaseRef(exec.page.group);
 
     if (request._mode == .navigate) {
-        resolver.rejectError("fetch request mode error", .{ .type_error = "Fetch can't be navigate" });
-        return resolver.promise();
+        return exec.js.typeError("Fetch can't be navigate");
     }
 
+    const resolver = exec.js.local.?.createPromiseResolver();
     if (request._signal) |signal| {
         if (signal._aborted) {
             resolver.reject("fetch aborted", try AbortSignal.reasonJsValue(signal._reason, exec.js.local.?));
@@ -99,11 +92,8 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
         }
     }
 
-    const body = request.bodyBytes() catch |err| switch (err) {
-        error.TypeError => {
-            resolver.rejectError("fetch body error", .{ .type_error = "Failed to read ReadableStream body" });
-            return resolver.promise();
-        },
+    const body = request.bodyBytes(.uint8array) catch |err| switch (err) {
+        error.TypeError => return exec.js.typeError("Failed to read ReadableStream body"),
         else => return err,
     };
 
@@ -120,18 +110,17 @@ pub fn init(input: Input, options: ?InitOpts, exec: *const Execution) !js.Promis
 }
 
 pub fn start(request: *Request, completion: Completion, exec: *const Execution) !void {
-    const body = try request.bodyBytes();
+    const body = try request.bodyBytes(.uint8array);
     return submit(request, body, .{ .completion = completion }, exec);
 }
 
 fn submit(request: *Request, body: ?[]const u8, sink: Sink, exec: *const Execution) !void {
     const response = try Response.initPending(exec);
-    errdefer response.deinit(exec.page);
+    errdefer response.deinit(exec.page.group);
 
     const fetch = try response._arena.create(Fetch);
     fetch.* = .{
-        ._exec = exec,
-        ._buf = .empty,
+        ._exec = exec.handle(),
         ._url = try response._arena.dupe(u8, request._url),
         ._sink = sink,
         ._response = response,
@@ -172,7 +161,6 @@ fn submit(request: *Request, body: ?[]const u8, sink: Sink, exec: *const Executi
         },
         .header_before_body_error = true,
         .header_callback = httpHeaderDoneCallback,
-        .data_callback = httpDataCallback,
         .done_callback = httpDoneCallback,
         .error_callback = httpErrorCallback,
         .shutdown_callback = httpShutdownCallback,
@@ -223,15 +211,14 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     const is_opaque = self._no_cors and transfer.client.obey_cors and transfer._cors_cross_origin;
 
     const status = transfer.responseStatus().?;
+    if (self._exec.page()) |page| {
+        page.status.noteResponse(.fetch, transfer);
+    }
     if (is_opaque or Response.isNullBodyStatus(status) or (self._manual_redirect and HttpClient.isRedirectStatus(status))) {
         self._null_body = true;
     }
 
     const arena = self._response._arena;
-    if (self._null_body == false) {
-        try self._buf.ensureTotalCapacityPrecise(arena.allocator(), transfer.bodyLen());
-    }
-
     const res = self._response;
 
     if (comptime lp.IS_DEBUG) {
@@ -267,84 +254,84 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     if (self._manual_redirect and HttpClient.isRedirectStatus(res._status)) {
         res._status = 0;
         res._status_text = "";
-        res._url = "";
         res._type = .opaqueredirect;
         res._is_redirected = false;
         self._headers_done = true;
         return .proceed;
     }
 
-    // Determine response type based on origin comparison
-    const exec = self._exec;
-    const requesting_origin = URL.getOrigin(arena.allocator(), exec.url.*) catch null;
-    const response_origin = URL.getOrigin(arena.allocator(), res._url) catch null;
-
-    if (requesting_origin) |fo| {
-        if (response_origin) |ro| {
-            if (std.mem.eql(u8, fo, ro)) {
-                res._type = .basic; // Same-origin
-            } else {
-                res._type = .cors; // Cross-origin (for simplicity, assume CORS passed)
-            }
-        } else {
-            res._type = .basic;
-        }
+    // The transfer belongs to the `FRame` or `Worker`, which an isolated
+    // world's fetch can be left with once that world is gone.
+    const exec = self._exec.get() orelse return .abort;
+    if (transfer.client.obey_cors) {
+        res._type = if (transfer._cors_cross_origin) .cors else .basic;
     } else {
         res._type = .basic;
     }
 
-    for (transfer.responseHeaders()) |hdr| {
-        try res._headers.append(hdr.name, hdr.value, exec);
+    if (res._type == .cors) {
+        const expose_headers = HttpClient.findHeader(transfer.responseHeaders(), "access-control-expose-headers");
+        const allow_wildcard = !transfer.req.credentialsAllowed();
+        for (transfer.responseHeaders()) |hdr| {
+            if (!Headers.isCorsExposedResponseHeaderName(hdr.name, expose_headers, allow_wildcard)) {
+                continue;
+            }
+            try res._headers.append(hdr.name, hdr.value, exec);
+        }
+    } else {
+        for (transfer.responseHeaders()) |hdr| {
+            try res._headers.append(hdr.name, hdr.value, exec);
+        }
     }
 
     self._headers_done = true;
     return .proceed;
 }
 
-fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
+fn httpDoneCallback(transfer: *Transfer) !void {
     const self: *Fetch = @ptrCast(@alignCast(transfer.req.ctx));
-
+    var response = self._response;
     if (self._null_body) {
-        return;
+        response._body = .empty;
+    } else {
+        response.takeTransferBody(transfer);
     }
 
-    try self._buf.appendSlice(self._response._arena.allocator(), data);
-}
-
-fn httpDoneCallback(ctx: *anyopaque) !void {
-    const self: *Fetch = @ptrCast(@alignCast(ctx));
     const signal = self._signal;
     self.detachSignal();
 
-    var response = self._response;
     response._http_transfer = null;
-    response._body = if (self._null_body) .empty else .{ .bytes = self._buf.items };
 
     log.info(.http, "request complete", .{
         .source = "fetch",
         .url = self._url,
         .status = response._status,
-        .len = self._buf.items.len,
+        .len = response._transfer_body.len(),
     });
 
     const resolver = switch (self._sink) {
         .promise => |resolver| resolver,
         .completion => |completion| {
             self._owns_response = false;
-            defer response.deinit(self._exec.page);
+            defer response.deinit(self._exec.pageGroup());
             return completion.callback(completion.ctx, .{ .done = response });
         },
     };
 
+    const context = self._exec.js() orelse {
+        // No realm left to hand the response to. `self` is in its arena.
+        self._owns_response = false;
+        return response.deinit(self._exec.pageGroup());
+    };
     var ls: js.Local.Scope = undefined;
-    self._exec.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
 
     response._signal = signal;
     const js_val = try ls.local.zigValueToJs(self._response, .{});
     defer resolver.deinit();
     self._owns_response = false;
-    response._arena.report();
+    response.report();
     return ls.toLocal(resolver).resolve("fetch done", js_val);
 }
 
@@ -359,6 +346,12 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
         .err = err,
     });
 
+    if (self._headers_done == false) {
+        if (self._exec.page()) |page| {
+            page.status.noteError(.fetch, err);
+        }
+    }
+
     var response = self._response;
     response._http_transfer = null;
 
@@ -372,7 +365,7 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     // clear this. (defer since `self is in the response's arena).
 
     defer if (owns_response) {
-        response.deinit(self._exec.page);
+        response.deinit(self._exec.pageGroup());
     };
 
     const resolver = switch (self._sink) {
@@ -381,8 +374,9 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     };
     defer resolver.deinit();
 
+    const context = self._exec.js() orelse return;
     var ls: js.Local.Scope = undefined;
-    self._exec.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
 
     if (self._abort_reason) |reason| {
@@ -400,7 +394,7 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
         }
         if (ls.local.zigValueToJs(response, .{})) |js_val| {
             owns_response = false;
-            response._arena.report();
+            response.report();
             return ls.toLocal(resolver).resolve("fetch done", js_val);
         } else |_| {}
     }
@@ -438,7 +432,7 @@ fn httpShutdownCallback(ctx: *anyopaque) void {
             .promise => |resolver| resolver.deinit(),
             .completion => {},
         }
-        response.deinit(self._exec.page);
+        response.deinit(self._exec.pageGroup());
         // Do not access `self` after this point: the Fetch struct was
         // allocated from response._arena which has been released.
         switch (sink) {
@@ -452,4 +446,31 @@ const testing = @import("../../../testing.zig");
 test "WebApi: fetch" {
     try testing.htmlRunner("net/fetch.html", .{});
     try testing.htmlRunner("net/fetch_hash_route.html", .{});
+    try testing.htmlRunner("net/fetch_readablestream_body.html", .{});
+}
+
+test "WebApi: fetch takes the response body from the transfer and reports it" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    try frame.navigate("http://localhost:9582/", .{});
+    try testing.waitForFrame();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    _ = try ls.local.exec("fetch('http://localhost:9582/xhr').then((r) => globalThis.res = r);", null);
+    try testing.waitForFrame();
+
+    const response = try ls.local.jsValueToZig(*Response, try ls.local.exec("res", null));
+    const body = response._transfer_body;
+    try testing.expectEqual(100, body.len());
+
+    // Not a copy.
+    try testing.expect(body.items().ptr == response._body.bytes.ptr);
+
+    // The runner has already flushed the account to V8, so check what the
+    // response told it. Response.deinit hands back this much.
+    try testing.expectEqual(body.capacity(), response._transfer_body_reported);
 }

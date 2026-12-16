@@ -25,7 +25,7 @@ const js = @import("../../js/js.zig");
 const Blob = @import("../Blob.zig");
 const URL = @import("../../URL.zig");
 
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const HttpClient = @import("../../../network/HttpClient.zig");
 
 const Event = @import("../Event.zig");
@@ -42,7 +42,7 @@ const IpFilter = @import("../../../network/IpFilter.zig");
 pub const Proto = EventTarget;
 
 _rc: lp.RC = .{},
-_exec: *const Execution,
+_exec: js.ExecutionHandle,
 _proto: *EventTarget,
 _arena: *lp.Arena,
 
@@ -67,8 +67,13 @@ _owner_node: std.DoublyLinkedList.Node = .{},
 _send_queue: std.ArrayList(Message) = .empty,
 _send_offset: usize = 0,
 
-// buffered incoming frame
+// incoming data message, accumulated across its fragments
 _recv_buffer: std.ArrayList(u8) = .empty,
+_recv_fragmented: bool = false,
+// incoming control frame, kept apart since one can arrive between the
+// fragments of a data message (RFC 6455 §5.4)
+_control_buffer: [125]u8 = undefined,
+_control_len: usize = 0,
 
 // Incoming events, buffered and delivered by HttpClient's dispatcher. We never
 // run JS inside a libcurl callback. Too many things can go wrong.
@@ -99,7 +104,10 @@ _close_reason: []const u8 = "",
 // negotiated protocol
 _protocol: []const u8 = "",
 
-// Event handlers
+/// Subprotocols offered by the client at construction (RFC 6455 §4.1).
+_subprotocols: []const u8 = "",
+
+_task: js.Attribution.Tag,
 
 const ReadyState = enum(u8) {
     connecting = 0,
@@ -136,15 +144,38 @@ const BinaryType = enum {
     arraybuffer,
 };
 
-pub fn init(url: []const u8, protocols: [][]const u8, exec: *const Execution) !*WebSocket {
+// WebIDL: `optional (DOMString or sequence<DOMString>) protocols = []`
+const Protocols = union(enum) {
+    list: []const []const u8,
+    one: []const u8,
+};
+
+pub fn init(url: []const u8, protocols_: ?Protocols, exec: *const Execution) !*WebSocket {
+    var one: [1][]const u8 = undefined;
+    const protocols: []const []const u8 = if (protocols_) |p| switch (p) {
+        .list => |list| list,
+        .one => |protocol| blk: {
+            one[0] = protocol;
+            break :blk &one;
+        },
+    } else &.{};
+
     {
         if (std.mem.findScalar(u8, url, '#') != null) {
             // Fragments are not allowed in WebSocket URLs.
             return error.SyntaxError;
         }
-        for (protocols) |protocol| {
+        for (protocols, 0..) |protocol, i| {
             if (!isValidProtocol(protocol)) {
                 return error.SyntaxError;
+            }
+            // The WebSocket constructor rejects a list where a value occurs
+            // more than once, so `new WebSocket(url, ['a', 'a'])` throws
+            // instead of sending a duplicated Sec-WebSocket-Protocol entry.
+            for (protocols[0..i]) |seen| {
+                if (std.mem.eql(u8, seen, protocol)) {
+                    return error.SyntaxError;
+                }
             }
         }
     }
@@ -180,12 +211,16 @@ pub fn init(url: []const u8, protocols: [][]const u8, exec: *const Execution) !*
     const http_client = &exec.session.browser.http_client;
 
     const self = try exec._factory.eventTargetWithAllocator(arena.allocator(), WebSocket{
-        ._exec = exec,
+        ._exec = exec.handle(),
         ._conn = null,
         ._arena = arena,
         ._proto = undefined,
         ._url = resolved_url,
         ._http_client = http_client,
+        ._task = exec.js.attribution.begin(.request, .{
+            .label = resolved_url,
+            .detail = "WebSocket",
+        }),
     });
 
     // This ensures that if we fail to connect, we have at least 1 event slot
@@ -214,20 +249,34 @@ pub fn init(url: []const u8, protocols: [][]const u8, exec: *const Execution) !*
     return self;
 }
 
-fn connect(self: *WebSocket, protocols: [][]const u8) !void {
-    const exec = self._exec;
+fn connect(self: *WebSocket, protocols: []const []const u8) !void {
+    const exec = self._exec.get() orelse return error.InvalidStateError;
     const arena = self._arena;
     const resolved_url = self._url;
     const http_client = self._http_client;
 
-    if (isBlockedPort(resolved_url)) {
-        return error.BlockedPort;
+    if (http.isBadPortUrl(resolved_url)) {
+        return error.UnsafePort;
+    }
+
+    if (exec.httpOwner().block_all) {
+        return error.UrlBlocked;
+    }
+
+    if (http_client.offline) {
+        // WebSockets don't go through HttpClient.pipeline, so we need to handle
+        // this directly
+        return error.InternetDisconnected;
     }
 
     const allocator = arena.allocator();
     var headers: std.ArrayList(http.Header) = .empty;
     for (http_client.baselineHeaders()) |header| try headers.append(allocator, .{ .name = header.name, .value = header.value });
-    if (protocols.len > 0) try headers.append(allocator, .{ .name = "Sec-WebSocket-Protocol", .value = try std.mem.join(allocator, ", ", protocols) });
+    if (protocols.len > 0) {
+        const subprotocols = try std.mem.join(allocator, ", ", protocols);
+        self._subprotocols = subprotocols;
+        try headers.append(allocator, .{ .name = "Sec-WebSocket-Protocol", .value = subprotocols });
+    }
     try headers.append(allocator, .{ .name = "Origin", .value = (try URL.getOrigin(allocator, exec.url.*)) orelse "null" });
     self._headers = headers.items;
     var paused = false;
@@ -244,10 +293,15 @@ pub fn requestHeaders(self: *const WebSocket) []const http.Header {
     return self._headers;
 }
 pub fn ownerFrameId(self: *const WebSocket) u32 {
-    return self._exec.frameId();
+    const exec = self._exec.get() orelse return 0;
+    return exec.frameId();
 }
-pub fn ownerPage(self: *const WebSocket) *Page {
-    return self._exec.page;
+pub fn ownerRootFrameId(self: *const WebSocket) u32 {
+    const page = self._exec.page() orelse return 0;
+    return page.frame._frame_id;
+}
+pub fn ownerPageGroup(self: *const WebSocket) *PageGroup {
+    return self._exec.pageGroup();
 }
 pub fn requiresNetworkDecision(self: *const WebSocket) bool {
     return self._http_client.network.config.requireNetworkInterception();
@@ -281,7 +335,7 @@ fn cancelInterception(self: *WebSocket) void {
 }
 
 fn connectPrepared(self: *WebSocket) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return error.InvalidStateError;
     const arena = self._arena;
     const resolved_url = self._url;
     const http_client = self._http_client;
@@ -295,10 +349,11 @@ fn connectPrepared(self: *WebSocket) !void {
     errdefer http_client.network.releaseConnection(conn);
 
     try conn.setProxy(http_client.http_proxy);
-    // The strict callback below handles the origin's 101 upgrade, not CONNECT200.
-    try conn.suppressConnectHeaders();
     try conn.setURL(resolved_url);
     try conn.setConnectOnly(false);
+    // receivedHeaderCallback reads the first status line as the upgrade's,
+    // so a proxy's CONNECT response must not reach it.
+    try conn.setSuppressConnectHeaders();
 
     try conn.setReadCallback(sendDataCallback, true);
     try conn.setWriteCallback(receivedDataCallback);
@@ -336,32 +391,23 @@ fn connectPrepared(self: *WebSocket) !void {
     self._conn = conn;
 }
 
-fn isBlockedPort(url: [:0]const u8) bool {
-    const port = URL.getPort(url);
-    if (port.len == 0) {
-        // the default port for ws/wss is never blocked
-        return false;
-    }
-    return http.isBadPort(std.fmt.parseInt(u16, port, 10) catch return false);
-}
-
-pub fn deinit(self: *WebSocket, page: *Page) void {
+pub fn deinit(self: *WebSocket, group: *PageGroup) void {
     self.releaseTransport();
 
     for (self._send_queue.items) |msg| {
-        msg.deinit(page);
+        msg.deinit(group);
     }
 
     if (self._batch_arena) |arena| {
         arena.release();
     }
 
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
-pub fn releaseRef(self: *WebSocket, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *WebSocket, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *WebSocket) void {
@@ -402,10 +448,15 @@ pub fn transportClosed(self: *WebSocket, err: ?anyerror) void {
 pub fn deliverEvents(self: *WebSocket) void {
     // The dispatch queue's reference. Runs last (LIFO defers): keeps self
     // alive even when a terminal event releases the base reference.
-    defer self.releaseRef(self._exec.page);
+    defer self.releaseRef(self._exec.pageGroup());
 
-    const page_scope = self._exec.page.logScope();
+    // The socket belongs to the `Frame` or `Worker`, which an isolated world's
+    // socket can be left with once that world is gone.
+    const context = self._exec.js() orelse return self.clearEvents();
+
+    const page_scope = context.page.logScope();
     defer page_scope.exit();
+    const attribution = context.attribution;
 
     self._delivering = true;
     defer self._delivering = false;
@@ -416,7 +467,15 @@ pub fn deliverEvents(self: *WebSocket) void {
             // a terminal event or a re-entrant kill got us; drop the rest
             break;
         }
-        switch (self._events.items[i]) {
+        const event = self._events.items[i];
+        const task_scope = attribution.enterNew(.message, .{
+            .parent = self._task,
+            .label = "WebSocket",
+            .detail = @tagName(event),
+            .cut = event != .open,
+        });
+        defer task_scope.exit();
+        switch (event) {
             .open => {
                 self._ready_state = .open;
                 self.dispatchOpenEvent() catch |err| {
@@ -433,12 +492,7 @@ pub fn deliverEvents(self: *WebSocket) void {
                 }
             },
             .close_frame => self.handleCloseFrame(),
-            .local_close => {
-                self.dispatchCloseEvent(self._close_code, self._close_reason, false) catch |err| {
-                    log.debug(.websocket, "close event dispatch failed", .{ .err = err });
-                };
-                self.deactivate();
-            },
+            .local_close => self.disconnected(error.ClosedBeforeConnected),
             .disconnected => |err| self.disconnected(err),
         }
     }
@@ -499,8 +553,10 @@ fn deactivate(self: *WebSocket) void {
     self.cancelInterception();
     self._active = false;
     self.releaseTransport();
-    self._exec.httpOwner().removeWS(self);
-    self.releaseRef(self._exec.page);
+    if (self._exec.global()) |global| {
+        global.httpOwner().removeWS(self);
+    }
+    self.releaseRef(self._exec.pageGroup());
 }
 
 // Unlink the connection from the http client. Queued outgoing messages are
@@ -528,7 +584,7 @@ fn bufferMessage(self: *WebSocket, message: []const u8, frame_type: http.WsFrame
         return error.MessageTooLarge;
     }
     const arena = self._batch_arena orelse blk: {
-        const arena = try self._exec.getArena(message.len, "WebSocket.recv");
+        const arena = try self._exec.pageGroup().session.getArena(message.len, "WebSocket.recv");
         self._batch_arena = arena;
         break :blk arena;
     };
@@ -556,7 +612,7 @@ fn unlinkDispatch(self: *WebSocket) void {
     }
     self._dispatch_queued = false;
     self._http_client.wsDequeue(&self._dispatch_node);
-    self.releaseRef(self._exec.page);
+    self.releaseRef(self._exec.pageGroup());
 }
 
 fn clearEvents(self: *WebSocket) void {
@@ -612,7 +668,7 @@ pub fn send(self: *WebSocket, data: SendData) !void {
 
     switch (data) {
         .blob => |blob| {
-            const arena = try self._exec.getArena(blob._slice.len, "WebSocket.message");
+            const arena = try self._exec.pageGroup().session.getArena(blob._slice.len, "WebSocket.message");
             errdefer arena.release();
             try self.queueMessage(.{ .binary = .{
                 .arena = arena,
@@ -623,16 +679,16 @@ pub fn send(self: *WebSocket, data: SendData) !void {
             if (js_val.isArrayBuffer() == false and js_val.isArrayBufferView() == false) {
                 // Anything that isn't a buffer is sent as its string, as in Chrome
                 const str = try js_val.toString();
-                const arena = try self._exec.getArena(str.len(), "WebSocket.message");
+                const arena = try self._exec.pageGroup().session.getArena(str.len(), "WebSocket.message");
                 errdefer arena.release();
                 try self.queueMessage(.{ .text = .{
                     .arena = arena,
                     .data = try str.toSliceWithAlloc(arena.allocator()),
                 } });
             } else {
-                const buffer = (try js_val.toZig(js.BufferSource)).bytes;
+                const buffer = (try js_val.toZig(js.BufferSource)).bytes();
 
-                const arena = try self._exec.getArena(buffer.len, "WebSocket.message");
+                const arena = try self._exec.pageGroup().session.getArena(buffer.len, "WebSocket.message");
                 errdefer arena.release();
                 try self.queueMessage(.{ .binary = .{
                     .arena = arena,
@@ -659,16 +715,16 @@ pub fn close(self: *WebSocket, code_: ?u16, reason_: ?[]const u8) !void {
     const reason = reason_ orelse "";
 
     if (self._ready_state == .connecting) {
-        // Connection not yet established - fail it. The close event is
-        // buffered like everything else; anything already received but
-        // undelivered (open, messages) is dropped.
+        // Connection not yet established - fail it: CLOSING now, then
+        // error + an abnormal (1006) close event, buffered like everything
+        // else. Anything already received but undelivered (open, messages)
+        // is dropped.
         self.cancelInterception();
-        self._ready_state = .closed;
-        self._close_code = code;
-        self._close_reason = try self._arena.dupe(u8, reason);
+        self._ready_state = .closing;
         self.releaseTransport();
         self.clearEvents();
         self.bufferEvent(.local_close) catch {
+            self._ready_state = .closed;
             self.unlinkDispatch();
             self.deactivate();
         };
@@ -715,7 +771,7 @@ fn setBinaryType(self: *WebSocket, value: []const u8) void {
 }
 
 fn dispatchOpenEvent(self: *WebSocket) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
 
     if (exec.hasDirectListeners(target, "open")) {
@@ -725,7 +781,7 @@ fn dispatchOpenEvent(self: *WebSocket) !void {
 }
 
 fn dispatchMessageEvent(self: *WebSocket, data: []const u8, frame_type: http.WsFrameType) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
 
     if (exec.hasDirectListeners(target, "message")) {
@@ -750,7 +806,7 @@ fn dispatchMessageEvent(self: *WebSocket, data: []const u8, frame_type: http.WsF
 }
 
 fn dispatchErrorEvent(self: *WebSocket) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
 
     if (exec.hasDirectListeners(target, "error")) {
@@ -760,7 +816,7 @@ fn dispatchErrorEvent(self: *WebSocket) !void {
 }
 
 fn dispatchCloseEvent(self: *WebSocket, code: u16, reason: []const u8, was_clean: bool) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
 
     if (exec.hasDirectListeners(target, "close")) {
@@ -849,7 +905,7 @@ fn writeContent(self: *WebSocket, conn: *http.Connection, buf: []u8, byte_msg: M
 
     if (self._send_offset >= byte_msg.data.len) {
         const removed = self._send_queue.orderedRemove(0);
-        removed.deinit(self._exec.page);
+        removed.deinit(self._exec.pageGroup());
         if (comptime lp.IS_DEBUG) {
             log.debug(.websocket, "send complete", .{ .url = self._url, .len = byte_msg.data.len, .queue = self._send_queue.items.len });
         }
@@ -881,48 +937,88 @@ fn _receivedDataCallback(conn: *http.Connection, data: []const u8) !void {
         return error.NoFrameMeta;
     };
 
-    if (meta.offset == 0) {
-        if (comptime lp.IS_DEBUG) {
-            log.debug(.websocket, "incoming message", .{ .url = self._url, .len = meta.len, .bytes_left = meta.bytes_left, .type = meta.frame_type });
+    if (comptime lp.IS_DEBUG) {
+        if (meta.offset == 0) {
+            log.debug(.websocket, "incoming frame", .{ .url = self._url, .len = meta.len, .bytes_left = meta.bytes_left, .type = meta.frame_type, .fin = meta.fin });
         }
-        // Start of new frame. Pre-allocate buffer
-        self._recv_buffer.clearRetainingCapacity();
-        if (meta.len > self._http_client.max_response_size) {
+    }
+
+    switch (meta.frame_type) {
+        .text, .binary, .cont => try self.receivedData(meta, data),
+        .close, .ping, .pong => try self.receivedControl(meta, data),
+    }
+}
+
+fn receivedData(self: *WebSocket, meta: http.WsFrameMeta, data: []const u8) !void {
+    if (meta.offset == 0) {
+        if (!self._recv_fragmented) {
+            self._recv_buffer.clearRetainingCapacity();
+        }
+        const message_len = std.math.add(usize, self._recv_buffer.items.len, meta.len) catch return error.MessageTooLarge;
+        if (message_len > self._http_client.max_response_size) {
             return error.MessageTooLarge;
         }
-        try self._recv_buffer.ensureTotalCapacityPrecise(self._arena.allocator(), meta.len);
+
+        if (meta.fin) {
+            // single-frame message or last fragment: the final size is known
+            try self._recv_buffer.ensureTotalCapacityPrecise(self._arena.allocator(), message_len);
+        } else {
+            // more fragments follow: amortize so many small fragments don't regrow each time
+            try self._recv_buffer.ensureUnusedCapacity(self._arena.allocator(), meta.len);
+        }
     }
 
     try self._recv_buffer.appendSlice(self._arena.allocator(), data);
 
     if (meta.bytes_left > 0) {
-        // still more data waiting for this frame
+        return;
+    }
+    if (!meta.fin) {
+        self._recv_fragmented = true;
+        return;
+    }
+    self._recv_fragmented = false;
+
+    // libcurl repeats the message type on every fragment.
+    try self.bufferMessage(self._recv_buffer.items, meta.frame_type);
+}
+
+fn receivedControl(self: *WebSocket, meta: http.WsFrameMeta, data: []const u8) !void {
+    if (meta.offset == 0) {
+        self._control_len = 0;
+    }
+    if (data.len > self._control_buffer.len - self._control_len) {
+        return error.ControlFrameTooLarge;
+    }
+    if (meta.frame_type != .close) {
+        // we don't do anything with these
         return;
     }
 
-    const message = self._recv_buffer.items;
-    switch (meta.frame_type) {
-        .text, .binary => try self.bufferMessage(message, meta.frame_type),
-        .close => {
-            // Parse close frame: 2-byte code (big-endian) + optional reason
-            const received_code = if (message.len >= 2)
-                @as(u16, message[0]) << 8 | message[1]
-            else
-                1005; // No status code received
+    @memcpy(self._control_buffer[self._control_len..][0..data.len], data);
+    self._control_len += data.len;
 
-            if (self._ready_state != .closing) {
-                // Server-initiated: stash for the close event. (When we
-                // initiated, _close_code/_close_reason hold what close()
-                // sent, and handleCloseFrame completes the handshake.)
-                self._close_code = received_code;
-                if (message.len > 2) {
-                    self._close_reason = try self._arena.dupe(u8, message[2..]);
-                }
-            }
-            try self.bufferEvent(.close_frame);
-        },
-        .ping, .pong, .cont => {},
+    if (meta.bytes_left > 0) {
+        return;
     }
+
+    const message = self._control_buffer[0..self._control_len];
+    // Parse close frame: 2-byte code (big-endian) + optional reason
+    const received_code = if (message.len >= 2)
+        @as(u16, message[0]) << 8 | message[1]
+    else
+        1005; // No status code received
+
+    if (self._ready_state != .closing) {
+        // Server-initiated: stash for the close event. (When we
+        // initiated, _close_code/_close_reason hold what close()
+        // sent, and handleCloseFrame completes the handshake.)
+        self._close_code = received_code;
+        if (message.len > 2) {
+            self._close_reason = try self._arena.dupe(u8, message[2..]);
+        }
+    }
+    try self.bufferEvent(.close_frame);
 }
 
 // libcurl has no mechanism to signal that the connection is established. The
@@ -951,6 +1047,12 @@ fn receivedHeaderCallback(buffer: [*]const u8, header_count: usize, buf_len: usi
         // The HTTP handshake is bounded; an upgraded socket has no total lifetime limit.
         conn.setTimeout(0) catch return 0;
 
+        // When the client offered subprotocols, the server has to pick one of them.
+        if (self._subprotocols.len != 0 and self._protocol.len == 0) {
+            log.warn(.websocket, "no subprotocol in response", .{});
+            return 0;
+        }
+
         log.info(.websocket, "connected", .{ .url = self._url });
 
         // readyState flips to .open and onopen fires at delivery
@@ -971,7 +1073,27 @@ fn receivedHeaderCallback(buffer: [*]const u8, header_count: usize, buf_len: usi
             self._got_upgrade = true;
         }
     } else if (std.ascii.eqlIgnoreCase(header_name, "sec-websocket-protocol")) {
-        // TODO, we should validate this against our sent list.
+        // RFC 6455 §4.1 / WHATWG WebSocket: The server's selected protocol must
+        // match one of the subprotocols offered by the client, and the server
+        // MUST NOT send multiple subprotocol headers or select an unrequested
+        // protocol.
+        if (self._protocol.len != 0) {
+            log.warn(.websocket, "duplicate SecWebSocketProtocol", .{ .protocol = value });
+            self._protocol = "";
+            return 0;
+        }
+        var matched = false;
+        var it = std.mem.tokenizeSequence(u8, self._subprotocols, ", ");
+        while (it.next()) |subprotocol| {
+            if (std.mem.eql(u8, subprotocol, value)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            log.warn(.websocket, "picked unrequested subprotocol", .{ .protocol = value });
+            return 0;
+        }
         self._protocol = self._arena.dupe(u8, value) catch |err| {
             log.err(.websocket, "dupe protocol", .{ .err = err });
             return 0;
@@ -990,7 +1112,7 @@ const Message = union(enum) {
         arena: *lp.Arena,
         data: []const u8,
     };
-    fn deinit(self: Message, _: *Page) void {
+    fn deinit(self: Message, _: *PageGroup) void {
         switch (self) {
             .text, .binary => |msg| msg.arena.release(),
             .close => {},
@@ -1032,6 +1154,7 @@ pub const JsApi = struct {
 
 const testing = @import("../../../testing.zig");
 test "WebApi: WebSocket" {
+    testing.expectLog(&.{ .websocket, .websocket, .websocket, .websocket, .websocket });
     try testing.htmlRunner("net/websocket.html", .{});
 }
 
@@ -1050,8 +1173,7 @@ test "WebApi: WebSocket send owns its message arena once when the unpause fails"
     frame.js.localScope(&ls);
     defer ls.deinit();
 
-    var protocols: [0][]const u8 = .{};
-    const ws = try WebSocket.init("ws://127.0.0.1:9582/ws", &protocols, &frame.js.execution);
+    const ws = try WebSocket.init("ws://127.0.0.1:9582/ws", null, &frame.js.execution);
     try testing.expect(ws._conn != null);
 
     // connect() tracked the easy handle but no tick has performed it, so
@@ -1066,4 +1188,31 @@ test "WebApi: WebSocket send owns its message arena once when the unpause fails"
     // The queued message owns the arena. A failed send must not leave it
     // queued with its arena already released.
     try testing.expectEqual(0, ws._send_queue.items.len);
+}
+
+// Production crash: an error event a promise was rejected with outlived its
+// WebSocket. Once the socket's wrapper was collected, reading event.target
+// returned freed memory.
+test "WebApi: an event keeps its WebSocket target alive" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    const ws = try WebSocket.init("ws://127.0.0.1:9584/", null, &frame.js.execution);
+    const refs = ws._rc._refs.load(.monotonic);
+
+    const event = try Event.initTrusted(comptime .wrap("error"), .{}, frame.page);
+    event.acquireRef();
+    try frame.js.execution.dispatch(ws.asEventTarget(), event, .{ .context = "test" });
+    try testing.expectEqual(refs + 1, ws._rc._refs.load(.monotonic));
+
+    // Dispatching it again doesn't take a second reference.
+    try frame.js.execution.dispatch(ws.asEventTarget(), event, .{ .context = "test" });
+    try testing.expectEqual(refs + 1, ws._rc._refs.load(.monotonic));
+
+    event.releaseRef(frame.page_group);
+    try testing.expectEqual(refs, ws._rc._refs.load(.monotonic));
 }

@@ -30,7 +30,6 @@ const Direction = IDBCursor.Direction;
 
 const IDBKeyRange = @This();
 
-_exec: *Execution,
 // Encoded bound bytes (page-arena lived), null when that side is unbounded.
 _lower: ?[]const u8,
 _upper: ?[]const u8,
@@ -39,7 +38,6 @@ _upper_open: bool,
 
 fn create(exec: *Execution, lower: ?[]const u8, upper: ?[]const u8, lower_open: bool, upper_open: bool) !*IDBKeyRange {
     return exec._factory.create(IDBKeyRange{
-        ._exec = exec,
         ._lower = lower,
         ._upper = upper,
         ._lower_open = lower_open,
@@ -79,14 +77,6 @@ fn getLower(self: *const IDBKeyRange, exec: *Execution) !?js.Value {
 fn getUpper(self: *const IDBKeyRange, exec: *Execution) !?js.Value {
     const encoded = self._upper orelse return null;
     return try Key.decodeToJs(exec.call_arena, exec.js.local.?, encoded);
-}
-
-fn getLowerOpen(self: *const IDBKeyRange) bool {
-    return self._lower_open;
-}
-
-fn getUpperOpen(self: *const IDBKeyRange) bool {
-    return self._upper_open;
 }
 
 pub fn includes(self: *const IDBKeyRange, key: js.Value, exec: *Execution) !bool {
@@ -247,7 +237,7 @@ pub const JsApi = struct {
 
     pub const lower = bridge.accessor(IDBKeyRange.getLower, null, .{ .null_as_undefined = true });
     pub const upper = bridge.accessor(IDBKeyRange.getUpper, null, .{ .null_as_undefined = true });
-    pub const lowerOpen = bridge.accessor(IDBKeyRange.getLowerOpen, null, .{});
-    pub const upperOpen = bridge.accessor(IDBKeyRange.getUpperOpen, null, .{});
+    pub const lowerOpen = bridge.fastAccessor("_lower_open", null);
+    pub const upperOpen = bridge.fastAccessor("_upper_open", null);
     pub const includes = bridge.function(IDBKeyRange.includes, .{});
 };

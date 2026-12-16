@@ -20,7 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 
 const Node = @import("Node.zig");
@@ -36,7 +36,7 @@ _filter: NodeFilter,
 _reference_node: *Node,
 _pointer_before_reference_node: bool,
 _active: bool = false,
-_frame_loader_id: u32,
+_frame: js.FrameHandle,
 _iterator_link: std.DoublyLinkedList.Node = .{},
 
 pub fn init(root: *Node, what_to_show: u32, filter: ?FilterOpts, frame: *Frame) !*DOMNodeIterator {
@@ -46,23 +46,24 @@ pub fn init(root: *Node, what_to_show: u32, filter: ?FilterOpts, frame: *Frame) 
         ._filter = node_filter,
         ._reference_node = root,
         ._what_to_show = what_to_show,
-        ._frame_loader_id = frame._loader_id,
+        ._frame = frame.handle(),
         ._pointer_before_reference_node = true,
     });
     frame._live_node_iterators.append(&iterator._iterator_link);
     return iterator;
 }
 
-pub fn deinit(self: *DOMNodeIterator, page: *Page) void {
-    if (page.findFrameByLoaderId(self._frame_loader_id)) |frame| {
+pub fn deinit(self: *DOMNodeIterator, group: *PageGroup) void {
+    // A frame whose context is gone doesn't walk its list anymore.
+    if (self._frame.get()) |frame| {
         frame._live_node_iterators.remove(&self._iterator_link);
     }
     self._filter.deinit();
-    page.factory.destroy(self);
+    group.factory.destroy(self);
 }
 
-pub fn releaseRef(self: *DOMNodeIterator, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *DOMNodeIterator, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *DOMNodeIterator) void {
@@ -112,14 +113,6 @@ pub fn nodeWillBeRemoved(self: *DOMNodeIterator, to_be_removed: *Node) void {
 
 fn getReferenceNode(self: *const DOMNodeIterator) *Node {
     return self._reference_node;
-}
-
-fn getPointerBeforeReferenceNode(self: *const DOMNodeIterator) bool {
-    return self._pointer_before_reference_node;
-}
-
-fn getWhatToShow(self: *const DOMNodeIterator) u32 {
-    return self._what_to_show;
 }
 
 fn getFilter(self: *const DOMNodeIterator) ?FilterOpts {
@@ -257,8 +250,8 @@ pub const JsApi = struct {
 
     pub const root = bridge.accessor(DOMNodeIterator.getRoot, null, .{});
     pub const referenceNode = bridge.accessor(DOMNodeIterator.getReferenceNode, null, .{});
-    pub const pointerBeforeReferenceNode = bridge.accessor(DOMNodeIterator.getPointerBeforeReferenceNode, null, .{});
-    pub const whatToShow = bridge.accessor(DOMNodeIterator.getWhatToShow, null, .{});
+    pub const pointerBeforeReferenceNode = bridge.fastAccessor("_pointer_before_reference_node", null);
+    pub const whatToShow = bridge.fastAccessor("_what_to_show", null);
     pub const filter = bridge.accessor(DOMNodeIterator.getFilter, null, .{});
 
     pub const nextNode = bridge.function(DOMNodeIterator.nextNode, .{});

@@ -27,6 +27,7 @@ const Node = @import("webapi/Node.zig");
 const Event = @import("webapi/Event.zig");
 const Window = @import("webapi/Window.zig");
 const Element = @import("webapi/Element.zig");
+const MouseEvent = @import("webapi/event/MouseEvent.zig");
 const ShadowRoot = @import("webapi/ShadowRoot.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
 const KeyboardEvent = @import("webapi/event/KeyboardEvent.zig");
@@ -53,6 +54,12 @@ has_dom_load_listener: bool,
 
 // Space activates on keyup, but cancellation belongs to the whole key press.
 _space_keydown_prevented: bool = false,
+
+// How many of the user's clicks and key presses are being dispatched,
+// listeners and default action included (see isActivation). What runs
+// meanwhile is the user's doing: a click() from a click listener, or a
+// label's, can open a file chooser.
+activation_depth: u32 = 0,
 
 pub fn init(base: *EventManagerBase, frame: *Frame) EventManager {
     return .{
@@ -87,7 +94,7 @@ pub fn getHandler(self: *EventManager, target: *EventTarget, typ: []const u8) ?j
         .node => target.subtype(Node).ownerFrame(self.frame) orelse self.frame,
         .window => blk: {
             const window = target.subtype(Window);
-            break :blk if (window._closed) self.frame else window._frame;
+            break :blk if (window._closed) self.frame else window._frame.get() orelse self.frame;
         },
         else => self.frame,
     };
@@ -142,7 +149,7 @@ const DispatchError = EventManagerBase.DispatchError;
 
 pub fn dispatch(self: *EventManager, target: *EventTarget, event: *Event) DispatchError!void {
     event.acquireRef();
-    defer _ = event.releaseRef(self.frame.page);
+    defer _ = event.releaseRef(self.frame.page_group);
 
     // Increment event count for Event Timing API
     self.frame.window._performance._event_counts.increment(event._type_string.str());
@@ -150,6 +157,9 @@ pub fn dispatch(self: *EventManager, target: *EventTarget, event: *Event) Dispat
     if (comptime lp.IS_DEBUG) {
         log.debug(.event, "eventManager.dispatch", .{ .type = event._type_string.str(), .bubbles = event._bubbles });
     }
+
+    const task_scope = self.frame.js.attribution.enterIfUntagged(.event, event._type_string.str());
+    defer if (task_scope) |ts| ts.exit();
 
     switch (target._type) {
         .node => try self.dispatchNode(target.subtype(Node), event),
@@ -162,7 +172,7 @@ pub fn dispatch(self: *EventManager, target: *EventTarget, event: *Event) Dispat
 /// called preventDefault().
 pub fn dispatchCancelable(self: *EventManager, target: *EventTarget, event: *Event) DispatchError!bool {
     event.acquireRef();
-    defer event.releaseRef(self.frame.page);
+    defer event.releaseRef(self.frame.page_group);
     try self.dispatch(target, event);
     return event.getDefaultPrevented();
 }
@@ -173,13 +183,6 @@ pub const DispatchDirectOptions = EventManagerBase.DispatchDirectOptions;
 // propagation - just calls the registered listeners.
 pub fn dispatchDirect(self: *EventManager, target: *EventTarget, event: *Event, comptime opts: DispatchDirectOptions) !void {
     const frame = self.frame;
-
-    // Set window.event to the currently dispatching event (WHATWG spec)
-    const window = frame.window;
-    const prev_event = window._current_event;
-    window._current_event = event;
-    defer window._current_event = prev_event;
-
     try self.base.dispatchDirect(frame.js, target, event, frame.page, opts);
 }
 
@@ -207,6 +210,30 @@ fn suppressSpaceActivation(self: *EventManager, event: *Event) bool {
     const prevented = self._space_keydown_prevented;
     self._space_keydown_prevented = false;
     return prevented;
+}
+
+// Whether event is a click or key press of the user's. Most trusted events
+// aren't: a page's load events, or the pointer moving, don't let a script open
+// a file chooser in Chrome.
+fn isActivation(event: *const Event) bool {
+    if (event._is_trusted == false) {
+        return false;
+    }
+    const types: std.StaticStringMap(void) = .initComptime(.{
+        .{ "pointerdown", {} },
+        .{ "mousedown", {} },
+        .{ "pointerup", {} },
+        .{ "mouseup", {} },
+        .{ "touchend", {} },
+        .{ "click", {} },
+        .{ "dblclick", {} },
+        .{ "auxclick", {} },
+        .{ "contextmenu", {} },
+        .{ "keydown", {} },
+        .{ "keypress", {} },
+        .{ "keyup", {} },
+    });
+    return types.has(event._type_string.str());
 }
 
 fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
@@ -239,11 +266,12 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
 
     const frame = self.frame;
 
-    // Set window.event to the currently dispatching event (WHATWG spec)
-    const window = frame.window;
-    const prev_event = window._current_event;
-    window._current_event = event;
-    defer window._current_event = prev_event;
+    // Declared before the default action's defer, so it lasts through it.
+    const activation = isActivation(event);
+    if (activation) self.activation_depth += 1;
+    defer if (activation) {
+        self.activation_depth -= 1;
+    };
 
     var was_handled = false;
 
@@ -259,7 +287,10 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
         ls.deinit();
     }
 
-    const activation_state = try ActivationState.create(event, target, frame);
+    // Listeners can reparent the clicked node. Both pre-activation and the
+    // default action belong to the invoker selected before dispatch.
+    const activation_target = Frame.user_input.findClickActivationTarget(target, event);
+    const activation_state = if (activation_target) |node| try ActivationState.create(node, frame) else null;
 
     var path_len: usize = 0;
     var node_path_len: usize = 0;
@@ -305,17 +336,10 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
         // Execute default action if not prevented
         if (event._prevent_default or suppress_space_activation) {
             // can't return in a defer (╯°□°)╯︵ ┻━┻
-        } else if (event._type_string.eql(comptime .wrap("click"))) {
-            // Per spec, only a MouseEvent "click" is an activation event, and
-            // the activation target is the nearest inclusive ancestor with
-            // activation behavior (ancestors only for bubbling events).
-            if (event.is(@import("webapi/event/MouseEvent.zig")) != null) {
-                if (Frame.user_input.findClickActivationTarget(target, event._bubbles)) |activation_target| {
-                    Frame.user_input.handleClick(frame, activation_target, target) catch |err| {
-                        log.debug(.event, "frame.click", .{ .err = err });
-                    };
-                }
-            }
+        } else if (activation_target) |node| {
+            Frame.user_input.handleClick(frame, node, target, event._is_trusted) catch |err| {
+                log.debug(.event, "frame.click", .{ .err = err });
+            };
         } else if (event._type_string.eql(comptime .wrap("keydown"))) {
             Frame.user_input.handleKeydown(frame, target, event) catch |err| {
                 log.debug(.event, "frame.keydown", .{ .err = err });
@@ -330,6 +354,9 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
     const built = buildEventPath(target, event, frame, &path_buffer);
     path_len = built.len;
     node_path_len = path_len;
+    if (path_len == 0) {
+        return;
+    }
     if (built.crosses_shadow_root) {
         event._needs_retargeting = true;
     }
@@ -426,6 +453,18 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
     }
 }
 
+/// Chrome stops a trusted mousedown, mouseup, click or dblclick at the first
+/// disabled form control on its path, the target included (Blink's
+/// EventPath::AdjustForDisabledFormControl).
+pub fn stopsAtDisabledFormControl(event: *Event) bool {
+    if (!event._is_trusted or event.is(MouseEvent) == null) {
+        return false;
+    }
+    const typ = event._type_string;
+    return typ.eql(comptime .wrap("click")) or typ.eql(comptime .wrap("mousedown")) or
+        typ.eql(comptime .wrap("mouseup")) or typ.eql(comptime .wrap("dblclick"));
+}
+
 /// Whether a listener on the path could call preventDefault: any but a
 /// passive one.
 fn anyNonPassive(self: *EventManager, path: []const *EventTarget, event: *Event) bool {
@@ -468,12 +507,6 @@ fn legacyType(event: *const Event) ?lp.String {
     return null;
 }
 
-// Per spec ("invocation target in shadow tree"), window.event is left
-// undefined while invoking listeners whose target lives in a shadow tree.
-fn currentEventForTarget(target: *EventTarget, event: *Event) ?*Event {
-    return if (rootIsShadowRoot(target)) null else event;
-}
-
 fn dispatchPhase(self: *EventManager, listeners: TargetListeners, current_target: *EventTarget, event: *Event, was_handled: *bool, local: *const js.Local, comptime capture_only: ?bool) !void {
     const frame = self.frame;
     if (frame._session.script_execution_disabled) return;
@@ -484,11 +517,6 @@ fn dispatchPhase(self: *EventManager, listeners: TargetListeners, current_target
     const real_type = event._type_string;
     event._type_string = listeners.typ;
     defer event._type_string = real_type;
-
-    const window = frame.window;
-    const prev_current_event = window._current_event;
-    window._current_event = currentEventForTarget(current_target, event);
-    defer window._current_event = prev_current_event;
 
     // Track dispatch depth for deferred removal
     base.dispatch_depth += 1;
@@ -624,6 +652,11 @@ pub fn buildEventPath(target: *Node, event: *Event, frame: ?*Frame, buffer: []*E
         return .{ .len = 0, .crosses_shadow_root = false };
     }
 
+    const stop_at_disabled = stopsAtDisabledFormControl(event);
+    if (stop_at_disabled and isDisabledFormControl(target)) {
+        return .{ .len = 0, .crosses_shadow_root = false };
+    }
+
     const target_root = target.getRootNode(.{});
     const related = event._dispatch_related_target;
 
@@ -650,6 +683,9 @@ pub fn buildEventPath(target: *Node, event: *Event, frame: ?*Frame, buffer: []*E
             }
             scope_root = n.getRootNode(.{});
         }
+        if (stop_at_disabled and isDisabledFormControl(n)) {
+            break;
+        }
 
         if (n.is(ShadowRoot) != null) {
             path.crosses_shadow_root = true;
@@ -661,6 +697,11 @@ pub fn buildEventPath(target: *Node, event: *Event, frame: ?*Frame, buffer: []*E
     }
 
     return path;
+}
+
+pub fn isDisabledFormControl(node: *Node) bool {
+    const el = node.is(Element) orelse return false;
+    return el.isDisabledFormControl();
 }
 
 // DOM spec "get the parent" for a node on the event path: an assigned
@@ -756,42 +797,39 @@ fn isAncestorOrSelf(ancestor: *Node, node: *Node) bool {
 // then both inputs have to revert to their original values.
 const ActivationState = struct {
     old_checked: bool,
+    old_indeterminate: bool,
     input: *Element.Html.Input,
     previously_checked_radio: ?*Input,
 
     const Input = Element.Html.Input;
 
-    fn create(event: *Event, target: *Node, frame: *Frame) !?ActivationState {
-        if (event._type_string.eql(comptime .wrap("click")) == false) {
-            return null;
-        }
-
-        // Per spec, only a MouseEvent "click" is an activation event.
-        if (event.is(@import("webapi/event/MouseEvent.zig")) == null) {
-            return null;
-        }
-
-        const activation_node = Frame.user_input.findClickActivationTarget(target, event._bubbles) orelse return null;
-        const input = activation_node.is(Element.Html.Input) orelse return null;
+    fn create(target: *Node, frame: *Frame) !?ActivationState {
+        const input = target.is(Element.Html.Input) orelse return null;
         if (input._input_type != .checkbox and input._input_type != .radio) {
             return null;
         }
 
         const old_checked = input._checked;
+        const old_indeterminate = input._indeterminate;
         var previously_checked_radio: ?*Element.Html.Input = null;
 
         // For radio buttons, find the currently checked radio in the group
         if (input._input_type == .radio and !old_checked) {
-            previously_checked_radio = try findCheckedRadioInGroup(input, frame);
+            previously_checked_radio = try findCheckedRadioInGroup(input);
         }
 
         // Toggle checkbox or check radio (which unchecks others in group)
         const new_checked = if (input._input_type == .checkbox) !old_checked else true;
         try input.setChecked(new_checked, frame);
+        if (input._input_type == .checkbox and old_indeterminate) {
+            input._indeterminate = false;
+            Frame.change.stateChanged(input.asElement(), .indeterminate, frame);
+        }
 
         return .{
             .input = input,
             .old_checked = old_checked,
+            .old_indeterminate = old_indeterminate,
             .previously_checked_radio = previously_checked_radio,
         };
     }
@@ -802,13 +840,17 @@ const ActivationState = struct {
             // Rollback: restore previous state
             input._checked = self.old_checked;
             input._checked_dirty = true;
+            if (input._input_type == .checkbox and input._indeterminate != self.old_indeterminate) {
+                input._indeterminate = self.old_indeterminate;
+                Frame.change.stateChanged(input.asElement(), .indeterminate, frame);
+            }
             if (self.previously_checked_radio) |prev_radio| {
                 prev_radio._checked = true;
                 prev_radio._checked_dirty = true;
             }
             // Listeners ran between setChecked and here, so `:checked` state
             // built during dispatch has to be stamped as stale.
-            frame.styleChanged();
+            Frame.change.stateChanged(input.asElement(), .checked, frame);
             return;
         }
 
@@ -826,7 +868,7 @@ const ActivationState = struct {
         }
     }
 
-    fn findCheckedRadioInGroup(input: *Input, frame: *Frame) !?*Input {
+    fn findCheckedRadioInGroup(input: *Input) !?*Input {
         const elem = input.asElement();
 
         const name = elem.getName() orelse return null;
@@ -834,19 +876,16 @@ const ActivationState = struct {
             return null;
         }
 
-        const form = input.getForm(frame);
+        const form = input.getForm();
 
         // Walk from the root of the tree containing this element
         // This handles both document-attached and orphaned elements
         const root = elem.asNode().getRootNode(.{});
 
         const TreeWalker = @import("webapi/TreeWalker.zig");
-        var walker = TreeWalker.Full.init(root, .{});
+        var walker = TreeWalker.Full.ElementsOf(Input).init(root, .{});
 
-        while (walker.next()) |node| {
-            const other_element = node.is(Element) orelse continue;
-            const other_input = other_element.is(Input) orelse continue;
-
+        while (walker.next()) |other_input| {
             if (other_input._input_type != .radio) {
                 continue;
             }
@@ -856,13 +895,13 @@ const ActivationState = struct {
                 continue;
             }
 
-            const other_name = other_element.getName() orelse continue;
+            const other_name = other_input.asElement().getName() orelse continue;
             if (!std.mem.eql(u8, name, other_name)) {
                 continue;
             }
 
             // Check if same form context
-            const other_form = other_input.getForm(frame);
+            const other_form = other_input.getForm();
             if (form) |f| {
                 const of = other_form orelse continue;
                 if (f != of) {

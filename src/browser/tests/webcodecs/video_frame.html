@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <script id=i420>
@@ -59,7 +60,8 @@
 
 <script id=rgb_swizzle type=module>
   const state = await testing.async();
-  const frame = new VideoFrame(new Uint8Array([1, 2, 3, 4]), {format: 'RGBA', timestamp: 0, codedWidth: 1, codedHeight: 1});
+  // opaque: Chrome converts through premultiplied alpha, which rounds dim colors at a low alpha
+  const frame = new VideoFrame(new Uint8Array([1, 2, 3, 255]), {format: 'RGBA', timestamp: 0, codedWidth: 1, codedHeight: 1});
   const bgrx = new Uint8Array(4);
   await frame.copyTo(bgrx, {format: 'BGRX'});
   const i420 = new VideoFrame(new Uint8Array(6), {format: 'I420', timestamp: 0, codedWidth: 2, codedHeight: 2});
@@ -69,8 +71,9 @@
   state.resolve();
   await state.done(() => {
     testing.expectEqual([3, 2, 1, 255], Array.from(bgrx));
-    // no YUV to RGB conversion
-    testing.expectEqual('NotSupportedError', error.name);
+    testing.diverges('We have no YUV to RGB conversion', () => {
+      testing.expectEqual('NotSupportedError', error?.name);
+    });
   });
 </script>
 
@@ -88,6 +91,9 @@
   testing.expectError('TypeError', () => new VideoFrame(data, init).allocationSize({rect: {x: 0, y: 0, width: 2 ** 64, height: 2}}));
   testing.expectError('TypeError', () => new VideoFrame(data));
   testing.expectError('TypeError', () => new VideoFrame({}));
+  // 4 bytes * 2 ** 31 * 2 ** 31 is 2 ** 64: a wrapped size accepted a short buffer
+  testing.expectError('TypeError', () => new VideoFrame(new Uint8Array(4096), {format: 'RGBA', timestamp: 0, codedWidth: 2 ** 31, codedHeight: 2 ** 31}));
+  testing.expectError('TypeError', () => new VideoFrame(new Uint8Array(4096), {format: 'RGBA', timestamp: 0, codedWidth: 2 ** 32 - 1, codedHeight: 2 ** 32 - 1}));
   // we don't decode images
   testing.expectError('InvalidStateError', () => new VideoFrame(document.createElement('img'), {timestamp: 0}));
 }
@@ -131,15 +137,93 @@
 <script id=canvas>
 {
   const canvas = new OffscreenCanvas(3, 2);
+  canvas.getContext('2d');
   testing.expectError('TypeError', () => new VideoFrame(canvas));
   const frame = new VideoFrame(canvas, {timestamp: 1});
-  testing.expectEqual('RGBA', frame.format);
+  // the pixel format is the implementation's: Chrome's canvas is BGRA
+  testing.expectEqual(true, ['RGBA', 'BGRA'].includes(frame.format));
   testing.expectEqual(3, frame.codedWidth);
   testing.expectEqual(2, frame.displayHeight);
-  testing.expectEqual('RGBX', new VideoFrame(canvas, {timestamp: 1, alpha: 'discard'}).format);
+  testing.expectEqual(frame.format.slice(0, 3) + 'X', new VideoFrame(canvas, {timestamp: 1, alpha: 'discard'}).format);
+
+  testing.diverges('Chrome rejects an OffscreenCanvas without a rendering context', () => {
+    // its bitmap is transparent black
+    testing.expectEqual(3, new VideoFrame(new OffscreenCanvas(3, 2), {timestamp: 1}).codedWidth);
+  });
   testing.expectError('InvalidStateError', () => new VideoFrame(new OffscreenCanvas(0, 2), {timestamp: 1}));
   // beyond Chrome's canvas limits: no bitmap to take, and no 40GB frame here
   testing.expectError('InvalidStateError', () => new VideoFrame(new OffscreenCanvas(100000, 100000), {timestamp: 1}));
   testing.expectError('InvalidStateError', () => new VideoFrame(new OffscreenCanvas(32767, 32767), {timestamp: 1}));
+}
+</script>
+
+<script id=copy_to_detached_destination type=module>
+  const state = await testing.async();
+  const frame = new VideoFrame(new Uint8Array([1, 2, 3, 4]), {format: 'RGBA', timestamp: 0, codedWidth: 1, codedHeight: 1});
+  const outcome = (promise) => promise.then(() => 'resolved', (e) => e.name);
+
+  // The destination is converted before the options: an invalid one rejects
+  // without reading them.
+  let called = false;
+  const invalid = await outcome(frame.copyTo(232, {get rect() { called = true; return undefined; }}));
+
+  // An options getter that detaches the destination leaves it empty, rather
+  // than a write into the freed backing store.
+  const dest = new Uint8Array(4);
+  const detached = await outcome(frame.copyTo(dest, {get rect() { dest.buffer.transfer(0); return undefined; }}));
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('TypeError', invalid);
+    testing.expectEqual(false, called);
+    testing.expectEqual('TypeError', detached);
+    testing.expectEqual(0, dest.byteLength);
+  });
+</script>
+
+<script id=init_detached_data>
+{
+  // The buffer is read once the init is: a getter that detaches it leaves it
+  // empty, too small for the frame.
+  const data = new Uint8Array(4);
+  testing.expectError('TypeError', () => new VideoFrame(data, {
+    codedHeight: 1, codedWidth: 1,
+    get format() { data.buffer.transfer(0); return 'RGBA'; },
+    timestamp: 0,
+  }));
+}
+</script>
+
+<script id=transfer_ignores_detached_property>
+{
+  // Page code can define a buffer's `detached` property. The transfer list is
+  // checked against the buffer itself, so no getter runs once the data is read.
+  const init = {format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0};
+  let calls = 0;
+
+  const data = new Uint8Array(16384);
+  Object.defineProperty(data.buffer, 'detached', {get() { calls += 1; data.buffer.transfer(0); return false; }});
+  new VideoFrame(data, {...init, transfer: [data.buffer]}).close();
+  testing.expectEqual(0, data.byteLength);
+
+  // Nor the getter of another buffer in the list.
+  const source = new Uint8Array(16384);
+  const other = new ArrayBuffer(8);
+  Object.defineProperty(other, 'detached', {get() { calls += 1; source.buffer.transfer(0); return false; }});
+  new VideoFrame(source, {...init, transfer: [other]}).close();
+  testing.expectEqual(16384, source.byteLength);
+  testing.expectEqual(0, other.byteLength);
+  testing.expectEqual(0, calls);
+
+  // The property's value doesn't count either.
+  const attached = new ArrayBuffer(8);
+  Object.defineProperty(attached, 'detached', {value: true});
+  new VideoFrame(new Uint8Array(16384), {...init, transfer: [attached]}).close();
+  testing.expectEqual(0, attached.byteLength);
+
+  const detached = new ArrayBuffer(8);
+  detached.transfer();
+  Object.defineProperty(detached, 'detached', {value: false});
+  testing.expectError('DataCloneError', () => new VideoFrame(new Uint8Array(16384), {...init, transfer: [detached]}));
 }
 </script>

@@ -24,21 +24,18 @@ const Inbox = @import("../../Inbox.zig");
 const Notification = @import("../../Notification.zig");
 
 const sys_net = @import("../../sys/net.zig");
-const http = @import("../../network/http.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
 
-const Page = @import("../../browser/Page.zig");
-const Mime = @import("../../browser/Mime.zig");
 const Frame = @import("../../browser/Frame.zig");
 const Browser = @import("../../browser/Browser.zig");
 const Session = @import("../../browser/Session.zig");
-const Label = @import("../../browser/webapi/element/html/Label.zig");
 
 const WS = @import("../WS.zig");
 const Link = @import("../Link.zig");
+const json_input = @import("../json_input.zig");
 const Incrementing = @import("id.zig").Incrementing;
+pub const Target = @import("Target.zig");
 
-const fetch = @import("domains/fetch.zig");
 const network_domain = @import("domains/network.zig");
 
 const js = lp.js;
@@ -46,7 +43,6 @@ const log = lp.log;
 const json = std.json;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
-const InterceptState = fetch.InterceptState;
 
 pub const URL_BASE = "chrome://newtab/";
 
@@ -60,9 +56,15 @@ pub const InvocationIdGen = Incrementing(u32, "INV");
 const CDP = @This();
 
 app: *App,
-link: Link,
 browser: Browser,
 allocator: Allocator,
+
+// Needed by `--experimental-features sharedbrowser`. The connection that
+// started the browser
+link: Link,
+// Needed by `--experimental-features sharedbrowser`. Connections which joined
+// the existing browser
+guests: std.ArrayList(*Link) = .empty,
 
 // when true, any target creation must be attached.
 target_auto_attach: bool = false,
@@ -71,14 +73,23 @@ target_auto_attach: bool = false,
 // via Target.targetInfoChanged.
 target_discover: bool = false,
 
+// The placeholder page target Target.setAutoAttach announces (see
+// dispatchStartupCommand). Once closed, it isn't announced again.
+startup_target: enum { none, attached, closed } = .none,
+
 session_id_gen: SessionIdGen = .{},
 browser_session_id_gen: BrowserSessionIdGen = .{},
 browser_context_id_gen: BrowserContextIdGen = .{},
 
-// Session from Target.attachToBrowserTarget. Distinct from the page
-// session (BrowserContext.session_id) as it targets the browser itself and
-// outlives any browser context.
-browser_session_id: ?[]const u8 = null,
+// Sessions from Target.attachToBrowserTarget, one per call. Distinct from
+// the page sessions (BrowserContext.attached_sessions) as they target the
+// browser itself and outlive any browser context.
+browser_sessions: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+// Owns the browser session ids until the connection closes: page sessions
+// attached through a browser session, and the download events it asked for,
+// keep its id after it detaches.
+browser_session_arena: std.heap.ArenaAllocator,
 
 browser_context: ?BrowserContext,
 disable_set_cache_disabled: bool = false,
@@ -90,9 +101,6 @@ message_arena: std.heap.ArenaAllocator,
 // Retained until the outermost notification handler returns.
 notification_arena: std.heap.ArenaAllocator,
 notification_depth: u32 = 0,
-
-// Valid for 1 frame navigation (what CDP calls a "renderer")
-frame_arena: std.heap.ArenaAllocator,
 
 // Valid for the entire lifetime of the BrowserContext. Should minimize
 // (or altogether eliminate) our use of this.
@@ -114,10 +122,10 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
             .browser = undefined,
             .allocator = allocator,
             .browser_context = null,
-            .frame_arena = std.heap.ArenaAllocator.init(allocator),
             .message_arena = std.heap.ArenaAllocator.init(allocator),
             .notification_arena = std.heap.ArenaAllocator.init(allocator),
             .browser_context_arena = std.heap.ArenaAllocator.init(allocator),
+            .browser_session_arena = std.heap.ArenaAllocator.init(allocator),
             .streams = .{ .allocator = allocator },
         };
     }
@@ -152,7 +160,7 @@ fn runInspectorPause(ctx: *anyopaque) void {
                     {
                         self.onMessage(c) catch |err| log.err(.cdp, "paused dispatch", .{ .err = err });
                     } else {
-                        self.sendJSON(.{ .id = c.input.id, .sessionId = c.input.sessionId, .@"error" = .{ .code = -32000, .message = "Command unavailable while JavaScript is paused; resume first" } }, .{}) catch {};
+                        self.sendJSON(.{ .id = c.input.id, .sessionId = c.input.sessionId, .@"error" = .{ .code = -32000, .message = "Command unavailable while JavaScript is paused; resume first" } }, .{ .session_id = c.input.sessionId }) catch {};
                     }
                 },
                 .ping => |body| driver.onPing(body),
@@ -176,11 +184,20 @@ pub fn deinit(self: *CDP) void {
     if (self.browser_context) |*bc| {
         bc.deinit();
     }
+
+    for (self.guests.items) |guest| {
+        guest.send(&WS.CLOSE_GOING_AWAY) catch {};
+        guest.destroy();
+    }
+
+    // don't deinit, linkFor can still run while the browser is torn down.
+    self.guests.clearAndFree(self.allocator);
     self.browser.deinit();
-    self.frame_arena.deinit();
     self.message_arena.deinit();
     self.notification_arena.deinit();
     self.browser_context_arena.deinit();
+    self.browser_sessions.deinit(self.allocator);
+    self.browser_session_arena.deinit();
     self.streams.deinit();
     self.link.deinit();
 }
@@ -202,9 +219,12 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
         return;
     }
 
+    // Allocate a per-call arena rather than reusing self.message_arena so
+    // reentrant commands dispatched during runInspectorPause do not corrupt an
+    // outer command's arena.
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    return self.dispatchParsed(arena.allocator(), .{ .cdp = self }, c.raw, c.input);
+    return self.dispatchParsed(arena.allocator(), .{ .link = c.link }, c.link, c.raw, c.input, null);
 }
 
 // Parse + dispatch a raw JSON CDP message. Used by tests (which
@@ -213,17 +233,80 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
 pub fn processMessage(self: *CDP, msg: []const u8) !void {
     const arena = &self.message_arena;
     defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatch(arena.allocator(), .{ .cdp = self }, msg);
+    return self.dispatch(arena.allocator(), .{ .link = &self.link }, &self.link, msg, null);
+}
+
+// The worker adopts a connection that joined its browser.
+pub fn addGuest(self: *CDP, guest: *Link) void {
+    self.guests.append(self.allocator, guest) catch |err| switch (err) {
+        error.OutOfMemory => @panic("OOM"),
+    };
+    log.info(.cdp, "guest joined", .{ .guests = self.guests.items.len });
+}
+
+// A guest's connection is gone and the loop stopped reading it. `err` is why
+// the loop dropped it, null when the peer left.
+pub fn removeGuest(self: *CDP, guest: *Link, err: ?anyerror) void {
+    if (self.browser_context) |*bc| {
+        var i: usize = 0;
+        while (i < bc.attached_sessions.count()) {
+            const attached = bc.attached_sessions.values()[i];
+            if (attached.link != guest) {
+                i += 1;
+                continue;
+            }
+            const target = attached.target;
+            // target.session_id is the primary's own id slice
+            const was_primary = if (target.session_id) |primary| primary.ptr == attached.id.ptr else false;
+            target.fetchDisableForSession(attached.id);
+            _ = bc.detachSession(attached.id);
+            if (was_primary) {
+                // The guest attached first. The next session on the target
+                // takes over, else its page events would stop: the handlers
+                // need a primary.
+                for (bc.attached_sessions.values()) |other| {
+                    if (other.target == target and other.link != guest) {
+                        target.session_id = other.id;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (std.mem.findScalar(*Link, self.guests.items, guest)) |i| {
+        _ = self.guests.swapRemove(i);
+    }
+    const close_frame = if (err) |e| WS.errorReply(e) orelse &WS.CLOSE_NORMAL else &WS.CLOSE_NORMAL;
+    guest.send(close_frame) catch {};
+    guest.destroy();
+    log.info(.cdp, "guest left", .{ .guests = self.guests.items.len, .err = err });
 }
 
 pub const SendJSONOpts = struct {
     size_hint: usize = 0,
+    session_id: ?[]const u8 = null,
 };
 pub fn sendJSON(self: *CDP, message: anytype, opts: SendJSONOpts) !void {
-    try self.link.sendJSON(message, .{
-        .size_hint = opts.size_hint,
+    return sendTo(self.linkFor(opts.session_id), message, opts.size_hint);
+}
+
+fn sendTo(link: *Link, message: anytype, size_hint: usize) !void {
+    try link.sendJSON(message, .{
+        .size_hint = size_hint,
         .stringify = .{ .emit_null_optional_fields = false },
     });
+}
+
+// The connection that attached `session_id`. The browser's own one for
+// anything a guest didn't attach (the browser session, STARTUP, no session).
+pub fn linkFor(self: *CDP, session_id: ?[]const u8) *Link {
+    if (self.guests.items.len == 0) {
+        return &self.link;
+    }
+    const id = session_id orelse return &self.link;
+    const bc = &(self.browser_context orelse return &self.link);
+    const attached = bc.attached_sessions.get(id) orelse return &self.link;
+    return attached.link;
 }
 
 // Parse-then-dispatch entry point. Used by:
@@ -235,17 +318,20 @@ pub fn sendJSON(self: *CDP, message: anytype, opts: SendJSONOpts) !void {
 // The normal Network-thread path doesn't go through here — it parses
 // once on the Network thread and reaches dispatchParsed directly via
 // onMessage.
-pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8) !void {
-    const input = json.parseFromSliceLeaky(InputMessage, arena, str, .{
+// `target_session_id` routes a page command that has no sessionId of its own
+// (Target.sendMessageToTarget wraps one).
+pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link, str: []const u8, target_session_id: ?[]const u8) !void {
+    var raw = str;
+    const input = json_input.parseLeaky(InputMessage, arena, &raw, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidJSON;
-    return self.dispatchParsed(arena, sender, str, input);
+    return self.dispatchParsed(arena, sender, link, raw, input, target_session_id);
 }
 
 // Dispatch a pre-parsed CDP message. The caller is responsible for
 // keeping `str` and the backing storage for `input`'s string slices
 // alive for the duration of the call.
-fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8, input: InputMessage) !void {
+fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link, str: []const u8, input: InputMessage, target_session_id: ?[]const u8) !void {
     lp.metrics.serve_commands.incr(.cdp);
     if (std.mem.eql(u8, input.method, "Page.captureScreenshot")) {
         lp.screenshot.traceCapture(.{ .request = input.id, .channel = input.sessionId, .connection = @intCast(self.link.socket) }, "dispatched");
@@ -260,17 +346,24 @@ fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []c
             .session_id = input.sessionId,
         },
         .cdp = self,
+        .link = link,
         .arena = arena,
         .sender = sender,
         .browser_context = if (self.browser_context) |*bc| bc else null,
+        .routing_session_id = input.sessionId orelse target_session_id,
     };
+
+    if (link != &self.link and self.guestAllowed(&command, input.method) == false) {
+        return command.sendError(-32000, "Not allowed on a connection that joined the browser", .{});
+    }
 
     // See dispatchStartupCommand for more info on this.
     var is_startup = false;
     if (input.sessionId) |input_session_id| {
         if (std.mem.eql(u8, input_session_id, "STARTUP")) {
             is_startup = true;
-        } else if (self.isValidSessionId(input_session_id) == false) {
+        } else if (self.isValidSessionId(input_session_id) == false or self.attachedElsewhere(input_session_id, link)) {
+            // as in Chrome, a connection only reaches the sessions it attached
             return command.sendError(-32001, "Unknown sessionId", .{});
         }
     }
@@ -312,10 +405,34 @@ fn dispatchStartupCommand(command: *Command, method: []const u8) !void {
         return dispatchCommand(command, method);
     }
 
+    // Drivers wait for the target's detach after asking to close it.
+    if (std.mem.eql(u8, method, "Page.close")) {
+        return @import("domains/target.zig").closeStartupTarget(command, null);
+    }
+
     // The placeholder session has no page behind it: an empty
     // result would look like success while nothing happened.
     // Say so, and point at the way to get a real target.
-    if (std.mem.eql(u8, method, "Page.navigate")) {
+    const page_needed = blk: {
+        if (std.mem.eql(u8, method, "Page.navigate")) {
+            break :blk true;
+        }
+
+        const i = std.mem.findScalar(u8, method, '.') orelse break :blk false;
+        const action = method[i + 1 ..];
+        if (std.mem.eql(u8, action, "enable") or std.mem.eql(u8, action, "disable")) {
+            break :blk false;
+        }
+        const startup_page_domains = std.StaticStringMap(void).initComptime(.{
+            .{ "DOM", {} },
+            .{ "CSS", {} },
+            .{ "Accessibility", {} },
+            .{ "Input", {} },
+        });
+        break :blk startup_page_domains.has(method[0..i]);
+    };
+
+    if (page_needed) {
         return command.sendError(-32000, "No page on the STARTUP session; create a real target with Target.createTarget", .{});
     }
 
@@ -376,6 +493,10 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
             asUint(u72, "Inspector") => return @import("domains/inspector.zig").processMessage(command),
             else => {},
         },
+        10 => switch (@as(u80, @bitCast(domain[0..10].*))) {
+            asUint(u80, "DOMStorage") => return @import("domains/dom_storage.zig").processMessage(command),
+            else => {},
+        },
         11 => switch (@as(u88, @bitCast(domain[0..11].*))) {
             asUint(u88, "DOMDebugger") => return @import("domains/dom_debugger.zig").processMessage(command),
             asUint(u88, "Performance") => return @import("domains/performance.zig").processMessage(command),
@@ -393,10 +514,8 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
 }
 
 pub fn resolveSessionId(self: *const CDP, input_session_id: []const u8) ?[]const u8 {
-    if (self.browser_session_id) |browser_session_id| {
-        if (std.mem.eql(u8, browser_session_id, input_session_id)) {
-            return browser_session_id;
-        }
+    if (self.browser_sessions.getKey(input_session_id)) |browser_session_id| {
+        return browser_session_id;
     }
     const browser_context = if (self.browser_context) |*bc| bc else return null;
     return browser_context.attached_sessions.getKey(input_session_id);
@@ -404,6 +523,65 @@ pub fn resolveSessionId(self: *const CDP, input_session_id: []const u8) ?[]const
 
 fn isValidSessionId(self: *const CDP, input_session_id: []const u8) bool {
     return self.resolveSessionId(input_session_id) != null;
+}
+
+// What a connection that joined the browser (sharedbrowser) may send.
+// Much of the state is the target's or the browser's, not the session's (e.g.
+// Network.enable, the UA override, auto-attach): a guest changing it would
+// change it for the browser's own connection. So a guest gets what Hermes'
+// supervisor uses, plus what only reads or only touches its own session.
+// Fetch.enable is the exception: interception is the target's, so a guest's
+// takes it over (Hermes' dialog bridge needs it).
+const GuestScope = enum {
+    any,
+    // Only on one of its own page sessions. Without one, the command lands on
+    // the first target and the owner's session: its events (requestPaused
+    // too) go to the owner, and an interception the guest enabled outlives it.
+    page_session,
+};
+const guest_commands = std.StaticStringMap(GuestScope).initComptime(.{
+    .{ "Browser.getVersion", .any },
+    .{ "Target.getTargets", .any },
+    .{ "Target.getTargetInfo", .any },
+    .{ "Target.createTarget", .any },
+    .{ "Target.attachToTarget", .any },
+    .{ "Target.attachToBrowserTarget", .any },
+    .{ "Target.detachFromTarget", .any },
+    .{ "Target.setAutoAttach", .page_session },
+    .{ "Runtime.enable", .page_session },
+    .{ "Runtime.disable", .page_session },
+    .{ "Runtime.evaluate", .page_session },
+    .{ "Page.enable", .page_session },
+    .{ "Page.disable", .page_session },
+    .{ "Page.getFrameTree", .page_session },
+    .{ "Page.addScriptToEvaluateOnNewDocument", .page_session },
+    .{ "Page.handleJavaScriptDialog", .page_session },
+    .{ "Input.insertText", .page_session },
+    .{ "Fetch.enable", .page_session },
+    .{ "Fetch.disable", .page_session },
+    .{ "Fetch.continueRequest", .page_session },
+    .{ "Fetch.fulfillRequest", .page_session },
+});
+
+fn guestAllowed(self: *const CDP, cmd: *const Command, method: []const u8) bool {
+    return switch (guest_commands.get(method) orelse return false) {
+        .any => true,
+        .page_session => blk: {
+            const session_id = cmd.routing_session_id orelse break :blk false;
+            const bc = &(self.browser_context orelse break :blk false);
+            break :blk bc.attached_sessions.contains(session_id);
+        },
+    };
+}
+
+// Whether `session_id` is a page session another connection attached.
+fn attachedElsewhere(self: *const CDP, session_id: []const u8, link: *const Link) bool {
+    if (self.guests.items.len == 0) {
+        return false;
+    }
+    const bc = &(self.browser_context orelse return false);
+    const attached = bc.attached_sessions.get(session_id) orelse return false;
+    return attached.link != link;
 }
 
 pub fn createBrowserContext(self: *CDP) ![]const u8 {
@@ -429,75 +607,40 @@ pub fn disposeBrowserContext(self: *CDP) void {
 
 const SendEventOpts = struct {
     session_id: ?[]const u8 = null,
+    // The connection to send it on, else finds it based on session_id
+    link: ?*Link = null,
 };
 pub fn sendEvent(self: *CDP, method: []const u8, p: anytype, opts: SendEventOpts) !void {
-    if (std.mem.startsWith(u8, method, "Page.") or std.mem.eql(u8, method, "Runtime.executionContextsCleared")) {
-        const bc = if (self.browser_context) |*context| context else return;
-        const attached = bc.attached_sessions.get(opts.session_id orelse bc.session_id orelse return) orelse return;
-        if (std.mem.startsWith(u8, method, "Page.")) {
-            if (!attached.page_enabled) return;
-            if (std.mem.eql(u8, method, "Page.lifecycleEvent") and !attached.lifecycle_enabled) return;
-        } else if (!attached.runtime_enabled) return;
-    }
-    return self.sendJSON(.{
+    return sendTo(opts.link orelse self.linkFor(opts.session_id), .{
         .method = method,
         .params = if (comptime @typeInfo(@TypeOf(p)) == .null) struct {}{} else p,
         .sessionId = opts.session_id,
-    }, .{});
-}
-
-// Only target-wide page/network notifications use this path. Interception,
-// parent/child attachment events and Inspector handles keep their own receiver.
-pub fn sendTargetEvent(self: *CDP, method: []const u8, p: anytype, opts: SendEventOpts) !void {
-    const session_id = opts.session_id orelse return;
-    const bc = if (self.browser_context) |*context| context else return;
-    if (!bc.attached_sessions.contains(session_id)) return;
-    for (bc.attached_sessions.values()) |attached| {
-        try self.sendEvent(method, p, .{ .session_id = attached.id });
-    }
+    }, 0);
 }
 
 pub const BrowserContext = struct {
-    const Node = @import("Node.zig");
-    const AXNode = @import("AXNode.zig");
-    const NodeRegistry = @import("../../NodeRegistry.zig");
-
-    const CapturedResponse = struct {
-        must_encode: bool,
-        // null once evicted (size limit). We keep the map entry so that we
-        // can give an "evicted" error instead of "unknown"
-        data: ?std.ArrayList(u8),
-    };
-
-    // Key for `captured_responses` / `captured_requests`. Documents are
-    // keyed by `loader_id`, everything else by `request_id` — the two
-    // id-spaces are independent counters and overlap numerically (loader 1
-    // / request 1, loader 2 / request 2, ...), so the map key has to carry
-    // the namespace or entries collide. The wire-format prefix (`LID-` /
-    // `REQ-`) provides the same disambiguation on lookup; see
-    // `idFromRequestId` in domains/network.zig.
-    pub const CapturedKey = struct {
-        kind: enum { request, loader },
-        id: u32,
-    };
-
-    // A CDP session attached to this context's page target. Each owns a V8
-    // inspector session; V8 keeps `Runtime.enable` state and remote object ids
-    // per session, so a command is answered on the session it was sent
-    // through and a session only gets the inspector events it enabled.
+    // A CDP session attached to a page target. Each owns a V8 inspector
+    // session; V8 keeps `Runtime.enable` state and remote object ids per
+    // session, so a command is answered on the session it was sent through
+    // and a session only gets the inspector events it enabled.
     pub const AttachedSession = struct {
         id: []const u8,
         parent_id: ?[]const u8,
-        bc: *BrowserContext,
+        target: *Target,
+        // The connection that attached it, which gets its events.
+        link: *Link,
         inspector_session: js.Inspector.Session,
         page_enabled: bool = false,
-        lifecycle_enabled: bool = false,
-        runtime_enabled: bool = false,
+        // The domains this session enabled. As in Chrome, a domain's events
+        // go to each session that enabled it.
+        domains: std.EnumSet(Domain) = .empty,
+
+        pub const Domain = enum { log, network, runtime, lifecycle };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
             const self: *AttachedSession = @ptrCast(@alignCast(ctx));
-            self.bc.sendInspectorMessage(msg, self.id) catch |err| {
+            sendInspectorMessage(self.link, msg, self.id) catch |err| {
                 log.debug(.cdp, "send inspector response", .{ .err = err });
             };
         }
@@ -515,7 +658,7 @@ pub const BrowserContext = struct {
                 log.debug(.cdp, "inspector event", .{ .method = method, .session_id = self.id });
             }
 
-            self.bc.sendInspectorMessage(msg, self.id) catch |err| {
+            sendInspectorMessage(self.link, msg, self.id) catch |err| {
                 log.debug(.cdp, "send inspector event", .{ .err = err });
             };
         }
@@ -532,105 +675,35 @@ pub const BrowserContext = struct {
     // Tied to the lifetime of the BrowserContext
     arena: Allocator,
 
-    // Tied to the lifetime of 1 page rendered in the BrowserContext.
-    frame_arena: Allocator,
-
     // From the parent's notification_arena.allocator(). Most of the CDP
     // code paths deal with a cmd which has its own arena (from the
     // message_arena). But notifications happen outside of the typical CDP
     // request->response, and thus don't have a cmd and don't have an arena.
     notification_arena: Allocator,
 
-    // Maps to our Page. (There are other types of targets, but we only
-    // deal with "pages" for now). Since we only allow 1 open page at a
-    // time, we only have 1 target_id.
-    target_id: ?[14]u8,
+    // The page targets, in creation order. Each maps to one top-level Page
+    // of `session`.
+    targets: std.ArrayList(*Target) = .empty,
 
-    // Navigation-safe handle to this context's page, set when `frameCreated`
-    // fires. A BrowserContext is single-target by protocol, so it resolves its
-    // (live) page/frame through this handle — see `mainFrame` / `mainPage`. The
-    // handle's frame_id is stable across navigations (the replacement reuses
-    // it). null until the first page is created.
-    page_handle: ?Session.PageHandle = null,
+    // Inspector context group of the next target. Never 0.
+    next_group_id: js.Inspector.GroupId = 1,
 
-    // The primary CDP session's id. After the target/page is created, the
-    // client "attaches" to it (either explicitly or automatically). We return
-    // a "sessionId" which identifies this link. `sessionId` is the how the
-    // CDP client informs us what it's trying to manipulate. Also included in
-    // `attached_sessions`.
-    session_id: ?[]const u8,
-
-    // Every session attached to the page target, the primary included, by
-    // session id. Insertion-ordered so detach events come out in attach order.
+    // Every session attached to a page target, by session id.
+    // Insertion-ordered so detach events come out in attach order.
     //
     // Request with a session id that isn't there is rejected.
     attached_sessions: std.StringArrayHashMapUnmanaged(*AttachedSession) = .empty,
 
-    // A cancelled text-less keyDown drops the char message that follows it
-    // (chromedp's keyDown/char/keyUp split), as Chrome does.
-    suppress_next_char: bool = false,
-
-    security_origin: []const u8,
-    page_life_cycle_events: bool,
-    secure_context_type: []const u8,
-    node_registry: NodeRegistry,
-    node_search_list: Node.Search.List,
-
-    // Node ids a DOM.setChildNodes event was already sent for. CDP protocol
-    // bookkeeping; ids are never reused within a registry's lifetime, so
-    // entries evicted by resetFrame can linger harmlessly until reset.
-    set_child_nodes_sent: std.AutoHashMapUnmanaged(NodeRegistry.Id, void) = .empty,
-
-    isolated_worlds: std.ArrayList(*IsolatedWorld),
-
-    // True when Runtime.evaluate has been run in the main world. Optimization
-    // so that, if it has _not_ and the page is on its initial about:blank, we
-    // can use the existing Frame/js.Context as-is.
-    main_world_touched: bool = false,
-
-    // Runtime.exceptionThrown's exceptionDetails.exceptionId.
-    next_exception_id: u32 = 1,
-
-    // Scripts registered via Page.addScriptToEvaluateOnNewDocument.
-    // Evaluated in each new document after navigation completes.
-    scripts_on_new_document: std.ArrayList(ScriptOnNewDocument) = .empty,
-    next_script_id: u32 = 1,
-
     http_proxy_changed: bool = false,
     user_agent_changed: bool = false,
+    blocked_urls_changed: bool = false,
 
-    // Extra headers to add to all requests.
-    extra_headers: std.ArrayList(http.Header) = .empty,
-
-    intercept_state: InterceptState,
-    fetch_session_id: ?[]const u8 = null,
-
-    // Request bodies retained for Network.getRequestPostData, which can be
-    // called after the transfer is gone. Capped at max_post_data_size.
-    captured_requests: std.AutoHashMapUnmanaged(CapturedKey, []const u8),
-
-    // When network is enabled, we'll capture the transfer.id -> body
-    // This is awfully memory intensive, but our underlying http client and
-    // its users (script manager and frame) correctly do not hold the body
-    // memory longer than they have to. In fact, the main request is only
-    // ever streamed. So if CDP is the only thing that needs bodies in
-    // memory for an arbitrary amount of time, then that's where we're going
-    // to store them.
-    captured_responses_size: usize = 0,
-    captured_responses: std.AutoArrayHashMapUnmanaged(CapturedKey, CapturedResponse),
-    network_limits: network_domain.BufferLimits = .{},
+    download_session_id: ?[]const u8 = null,
 
     notification: *Notification,
 
-    // Pre-armed response for the next JS dialog (alert/confirm/prompt).
-    // Set by Page.handleJavaScriptDialog; consumed (and cleared) when the
-    // next javascript_dialog_opening notification is dispatched. Strings
-    // are duplicated into self.arena so they outlive the CDP command's
-    // own message arena.
-    pending_dialog_response: ?Notification.DialogResponse = null,
-
     // webmcp tool invocation
-    invocation_id_gen: InvocationIdGen = .{},
+    invocation_id_gen: CDP.InvocationIdGen = .{},
     // WebMCP domain state. Populated when `WebMCP.enable` is received.
     webmcp_invocations: std.AutoHashMapUnmanaged(u32, *@import("domains/webmcp.zig").Invocation) = .empty,
 
@@ -646,34 +719,19 @@ pub const BrowserContext = struct {
             lp.cookies.loadFromFile(session, cookie_path);
         }
 
-        var registry = NodeRegistry.init(allocator);
-        errdefer registry.deinit();
-
         self.* = .{
             .id = id,
             .cdp = cdp,
-            .target_id = null,
-            .session_id = null,
             .session = session,
-            .security_origin = URL_BASE,
-            .secure_context_type = "Secure", // TODO = enum
-            .page_life_cycle_events = false, // TODO; Target based value
-            .node_registry = registry,
-            .node_search_list = undefined,
-            .isolated_worlds = .empty,
-            .frame_arena = cdp.frame_arena.allocator(),
             .arena = cdp.browser_context_arena.allocator(),
             .notification_arena = cdp.notification_arena.allocator(),
-            .intercept_state = try InterceptState.init(allocator),
-            .captured_requests = .empty,
-            .captured_responses = .empty,
             .notification = notification,
         };
-        self.node_search_list = Node.Search.List.init(allocator, &self.node_registry);
         errdefer self.deinit();
 
         try notification.register(.frame_remove, self, onFrameRemove);
         try notification.register(.frame_created, self, onFrameCreated);
+        try notification.register(.popup_opened, self, onPopupOpened);
         try notification.register(.frame_navigate, self, onFrameNavigate);
         try notification.register(.frame_navigated, self, onFrameNavigated);
         try notification.register(.frame_navigated_within_document, self, onFrameNavigatedWithinDocument);
@@ -683,56 +741,42 @@ pub const BrowserContext = struct {
         try notification.register(.frame_destroyed, self, onFrameDestroyed);
         try notification.register(.frame_dom_content_loaded, self, onFrameDOMContentLoaded);
         try notification.register(.frame_loaded, self, onFrameLoaded);
+        try notification.register(.file_chooser_opening, self, onFileChooserOpening);
         try notification.register(.javascript_dialog_opening, self, onJavascriptDialogOpening);
+        try notification.register(.javascript_dialog_closed, self, onJavascriptDialogClosed);
     }
 
     pub fn deinit(self: *BrowserContext) void {
         const browser = &self.cdp.browser;
-        const env = &browser.env;
+        const allocator = self.cdp.allocator;
 
         // resetContextGroup detach the inspector from all contexts.
         // It appends async tasks, so we make sure we run the message loop
         // before deinit it.
-        env.inspector.?.resetContextGroup();
+        for (self.targets.items) |target| {
+            self.inspector().resetContextGroup(target.group_id);
+        }
         self.detachAllSessions();
 
-        // abort all intercepted requests before closing the session/page
-        // since some of these might callback into the page/scriptmanager.
-        // intercept_state stores ids.
-        const http_client = &browser.http_client;
-        self.notification.unregister(.http_request_fail, &self.intercept_state);
-        for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-            if (http_client.findTransfer(transfer_id)) |transfer| {
-                transfer.abortParked(error.ClientDisconnect);
-            }
+        // Before closeSession: the targets must not process any new
+        // notification, and their isolated world contexts must go before
+        // the page contexts they're nested in. Each target leaves the list
+        // before it's freed: its deinit can run callbacks (e.g. an aborted
+        // transfer) that look up the other targets.
+        while (self.targets.pop()) |target| {
+            target.deinit();
         }
-
-        // Notify any CDP client waiting on an in-flight WebMCP invocation
-        // before the V8 context (and its promise callbacks) get torn down
-        // by browser.closeSession below.
-        @import("domains/webmcp.zig").cancelAllPending(self);
-
-        for (self.isolated_worlds.items) |world| {
-            world.deinit();
-        }
-        self.isolated_worlds.clearRetainingCapacity();
-
-        // do this before closeSession, since we don't want to process any
-        // new notification (Or maybe, instead of the deinit above, we just
-        // rely on those notifications to do our normal cleanup?)
+        self.targets.deinit(allocator);
 
         self.notification.unregisterAll(self);
-        self.clearCapturedResponses();
 
-        // If the session has a frame, we need to clear it first. The page
-        // context is always nested inside of the isolated world context,
-        // so we need to shutdown the page one first.
+        if (self.cdp.app.config.cookieJarFile()) |cookie_jar_path| {
+            lp.cookies.saveToFile(&self.session.cookie_jar, cookie_jar_path);
+        }
+
         browser.closeSession();
 
-        self.node_registry.deinit();
-        self.node_search_list.deinit();
-        self.set_child_nodes_sent.deinit(self.cdp.allocator);
-        self.attached_sessions.deinit(self.cdp.allocator);
+        self.attached_sessions.deinit(allocator);
 
         // Session.deinit (called via closeSession above) already cleared this
         // notification off any ownerless CorsGate/RobotsGate transfers.
@@ -749,362 +793,204 @@ pub const BrowserContext = struct {
             browser.http_client.clearUserAgentOverride();
         }
         browser.http_client.clearAcceptLanguageOverride();
+        browser.http_client.offline = false;
+        browser.http_client.disableCache(false);
+        if (self.blocked_urls_changed) {
+            browser.http_client.resetBlockedUrls() catch |err| {
+                log.warn(.http, "resetBlockedUrls", .{ .err = err });
+            };
+        }
         browser.clearPermissions();
-        self.intercept_state.deinit();
     }
 
-    pub fn reset(self: *BrowserContext) void {
-        self.node_registry.reset();
-        self.node_search_list.reset();
-        self.set_child_nodes_sent.clearRetainingCapacity();
+    // A new target, not bound to a page yet: the next page created in the
+    // session gets it (see onFrameCreated).
+    pub fn createTarget(self: *BrowserContext) !*Target {
+        const target = try Target.init(self, self.next_group_id);
+        errdefer target.deinit();
+        try self.targets.append(self.cdp.allocator, target);
+        self.next_group_id += 1;
+        return target;
     }
 
-    const GetOrPutIsolatedWorld = struct {
-        world: *IsolatedWorld,
-        found_existing: bool,
-    };
+    // Closes `target` and its page, then frees it.
+    pub fn closeTarget(self: *BrowserContext, target: *Target) !void {
+        defer self.removeTarget(target);
+        try target.close();
+    }
 
-    pub fn findIsolatedWorld(self: *const BrowserContext, world_name: []const u8) ?*IsolatedWorld {
-        for (self.isolated_worlds.items) |world| {
-            if (std.mem.eql(u8, world.name, world_name)) {
-                return world;
+    // Frees `target`, which must be closed (see Target.close).
+    fn removeTarget(self: *BrowserContext, target: *Target) void {
+        if (std.mem.findScalar(*Target, self.targets.items, target)) |i| {
+            // Ordered: commands with no session go to targets.items[0] (see
+            // Command.target), which stays the oldest target when another one
+            // closes.
+            _ = self.targets.orderedRemove(i);
+        }
+        target.deinit();
+    }
+
+    // The target the client knows by `target_id`.
+    pub fn findTarget(self: *const BrowserContext, target_id: []const u8) ?*Target {
+        for (self.targets.items) |target| {
+            const tid = target.target_id orelse continue;
+            if (std.mem.eql(u8, &tid, target_id)) {
+                return target;
             }
         }
         return null;
     }
 
-    pub fn createIsolatedWorld(self: *BrowserContext, world_name: []const u8, grant_universal_access: bool) !GetOrPutIsolatedWorld {
-        if (self.findIsolatedWorld(world_name)) |world| {
-            if (world.grant_universal_access != grant_universal_access) {
-                log.debug(.cdp, "isolated world mismatch", .{ .name = world_name, .gua = grant_universal_access });
+    // The target whose page has `root_frame_id` as root frame. Unlike
+    // targetForFrame, a child frame doesn't match.
+    pub fn findTargetByRootFrameId(self: *const BrowserContext, root_frame_id: u32) ?*Target {
+        for (self.targets.items) |target| {
+            if (target.frame_id == root_frame_id) {
+                return target;
             }
-            return .{ .world = world, .found_existing = true };
         }
-
-        const browser = &self.cdp.browser;
-        const arena = try browser.arena_pool.acquire(.small, "IsolatedWorld");
-        errdefer arena.release();
-
-        const world = try arena.create(IsolatedWorld);
-        world.* = .{
-            .arena = arena,
-            .browser = browser,
-            .name = try arena.dupe(u8, world_name),
-            .grant_universal_access = grant_universal_access,
-        };
-
-        try self.isolated_worlds.append(self.arena, world);
-
-        return .{ .world = world, .found_existing = false };
+        return null;
     }
 
-    // only called when we fail to fully create a world (e.g. errdefer in
-    // Page.createIsolatedWorld).
-    pub fn removeIsolatedWorld(self: *BrowserContext, world: *IsolatedWorld) void {
-        for (self.isolated_worlds.items, 0..) |w, i| {
-            if (w == world) {
-                _ = self.isolated_worlds.swapRemove(i);
-                world.deinit();
-                return;
-            }
+    // The target whose page `frame_id` belongs to: its root frame or a child
+    // frame.
+    pub fn targetForFrame(self: *const BrowserContext, frame_id: u32) ?*Target {
+        if (self.findTargetByRootFrameId(frame_id)) |target| {
+            return target;
+        }
+        const frame = self.session.findFrameByFrameId(frame_id) orelse return null;
+        return self.findTargetByRootFrameId(frame.page.frame._frame_id);
+    }
+
+    fn onFrameRemove(ctx: *anyopaque, event: Notification.FrameRemove) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.findTargetByRootFrameId(event.frame_id) orelse return;
+        @import("domains/page.zig").frameRemove(target);
+        if (event.closing and !target.closing) {
+            // Closed by its page's script (window.close), or with its opener:
+            // not through closeTarget, which would free it.
+            defer self.removeTarget(target);
+            try target.destroyed();
         }
     }
 
-    pub fn nodeWriter(self: *BrowserContext, root: *const NodeRegistry.Node, opts: Node.Writer.Opts) Node.Writer {
-        return .{
-            .root = root,
-            .depth = opts.depth,
-            .exclude_root = opts.exclude_root,
-            .registry = &self.node_registry,
-        };
+    fn onPopupOpened(ctx: *anyopaque, event: *const Notification.PopupOpened) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.findTargetByRootFrameId(event.popup._frame_id) orelse return;
+        const toFrameId = @import("id.zig").toFrameId;
+        target.target_id = toFrameId(event.popup._frame_id);
+        if (self.targetForFrame(event.opener._frame_id)) |opener| {
+            target.opener_id = opener.target_id;
+        }
+        target.opener_frame_id = toFrameId(event.opener._frame_id);
+        return @import("domains/target.zig").popupOpened(target);
     }
 
-    pub fn axnodeWriter(self: *BrowserContext, temp_arena: *lp.Arena, root: *const NodeRegistry.Node, opts: AXNode.Writer.Opts) !AXNode.Writer {
-        // Bind the writer to the frame that owns the root node. Name resolution
-        // (`Label.findLabelByFor` against `ownerDocument`) and visibility
-        // checks (`frame._style_manager`) are per-frame; getting this wrong on
-        // cross-frame queries produces names/visibility from the wrong document.
-        const main_frame = self.mainFrame() orelse return error.FrameNotLoaded;
-        const frame = root.dom.ownerFrame(main_frame) orelse return error.InvalidNodeId;
-        const label_index = try frame.call_arena.create(Label.LabelByForIndex);
-        label_index.* = .{};
-        return .{
-            .frame = frame,
-            .root = root,
-            .registry = &self.node_registry,
-            .label_index = label_index,
-            .temp_arena = temp_arena,
-            .filter = opts.filter,
-            .depth = opts.depth,
-        };
-    }
-
-    // The root frame of this context's live Page.
-    pub fn mainFrame(self: *const BrowserContext) ?*Frame {
-        return &(self.mainPage() orelse return null).frame;
-    }
-
-    // True while this context's page is mid-commit (a root navigation's
-    // replacement is being promoted).
-    pub fn inCommit(self: *const BrowserContext) bool {
-        return (self.page_handle orelse return false).inCommit();
-    }
-
-    // The live Page for this single-target context, or null if no page is
-    // loaded.
-    pub fn mainPage(self: *const BrowserContext) ?*Page {
-        return (self.page_handle orelse return null).page();
-    }
-
-    pub fn getURL(self: *const BrowserContext) ?[:0]const u8 {
-        const frame = self.mainFrame() orelse return null;
-        const url = frame.url;
-        return if (url.len == 0) null else url;
-    }
-
-    pub fn getTitle(self: *const BrowserContext) ?[]const u8 {
-        const frame = self.mainFrame() orelse return null;
-        return frame.getTitle() catch |err| {
-            log.err(.cdp, "page title", .{ .err = err });
-            return null;
-        };
-    }
-
-    pub fn networkEnable(self: *BrowserContext, limits: network_domain.BufferLimits) !void {
-        const previous = self.network_limits;
-        self.network_limits = limits;
-        if (limits.resource < previous.resource) {
-            // evict responses which are over the new small limit
-            for (self.captured_responses.values()) |*resp| {
-                const data = resp.data orelse continue;
-                if (data.items.len > limits.resource) {
-                    self.evictCapturedResponse(resp);
+    // A new top-level Page, or the replacement of one after a root
+    // navigation (same frame id). A new page binds the target created for
+    // it (Target.createTarget) or, created another way, gets its own:
+    // reported when it's a popup (onPopupOpened), else on Target.setAutoAttach.
+    fn onFrameCreated(ctx: *anyopaque, frame: *Frame) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.findTargetByRootFrameId(frame._frame_id) orelse blk: {
+            for (self.targets.items) |target| {
+                if (target.frame_id == null) {
+                    break :blk target;
                 }
             }
-        }
-        if (limits.total < previous.total) {
-            self.ensureCapturedSpace(0);
-        }
-
-        try self.notification.register(.http_request_fail, self, onHttpRequestFail);
-        try self.notification.register(.http_request_start, self, onHttpRequestStart);
-        try self.notification.register(.http_request_done, self, onHttpRequestDone);
-        try self.notification.register(.http_response_data, self, onHttpResponseData);
-        try self.notification.register(.http_response_header_done, self, onHttpResponseHeadersDone);
-        try self.notification.register(.http_request_served_from_cache, self, onHttpRequestServedFromCache);
+            break :blk try self.createTarget();
+        };
+        target.frame_id = frame._frame_id;
+        return @import("domains/page.zig").frameCreated(target);
     }
 
-    pub fn networkDisable(self: *BrowserContext) void {
-        self.notification.unregister(.http_request_fail, self);
-        self.notification.unregister(.http_request_start, self);
-        self.notification.unregister(.http_request_done, self);
-        self.notification.unregister(.http_response_data, self);
-        self.notification.unregister(.http_response_header_done, self);
-        self.notification.unregister(.http_request_served_from_cache, self);
-        self.clearCapturedResponses();
+    fn onFrameNavigate(ctx: *anyopaque, msg: *const Notification.FrameNavigate) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameNavigate(target, msg);
     }
 
-    pub fn clearCapturedResponses(self: *BrowserContext) void {
-        const allocator = self.cdp.allocator;
-        for (self.captured_responses.values()) |*resp| {
-            if (resp.data) |*data| {
-                data.deinit(allocator);
-            }
-        }
-        self.captured_responses.deinit(allocator);
-        self.captured_responses = .empty;
-        self.captured_responses_size = 0;
-    }
-
-    fn evictCapturedResponse(self: *BrowserContext, resp: *CapturedResponse) void {
-        if (resp.data) |*data| {
-            self.captured_responses_size -= data.items.len;
-            data.deinit(self.cdp.allocator);
-            resp.data = null;
-        }
-    }
-
-    // Evict captured responses, ordered by age, until we can fit `size` more bytes
-    fn ensureCapturedSpace(self: *BrowserContext, size: usize) void {
-        for (self.captured_responses.values()) |*resp| {
-            if (self.captured_responses_size + size <= self.network_limits.total) {
-                return;
-            }
-            const data = resp.data orelse continue;
-            if (data.items.len == 0) {
-                continue;
-            }
-            self.evictCapturedResponse(resp);
-        }
-    }
-
-    pub fn fetchEnable(self: *BrowserContext, patterns: ?[]const fetch.RequestPattern, authRequests: bool, session_id: []const u8) !void {
-        self.fetchDisable(); //in case of multiple calls
-        errdefer self.fetchDisable();
-        try self.intercept_state.setPatterns(patterns);
-        self.fetch_session_id = session_id;
-        // Fetch cleanup has its own receiver, independent of Network.enable/disable.
-        try self.notification.register(.http_request_fail, &self.intercept_state, InterceptState.onRequestFail);
-        try self.notification.register(.http_request_intercept, self, onHttpRequestIntercept);
-        try self.notification.register(.websocket_request_intercept, self, onWebSocketRequestIntercept);
-        try self.notification.register(.http_response_intercept, self, onHttpResponseIntercept);
-        if (authRequests) {
-            try self.notification.register(.http_request_auth_required, self, onHttpRequestAuthRequired);
-        }
-    }
-
-    // Shared by Target.closeTarget, Page.close and Target.disposeBrowserContext.
-    // Drivers settle page.close() on detachedFromTarget and drop the target
-    // on targetDestroyed, so both are sent even when nothing was attached.
-    pub fn closeTarget(self: *BrowserContext) !void {
-        const target_id = self.target_id orelse return;
-        const cdp = self.cdp;
-        for (self.attached_sessions.values()) |session| {
-            self.fetchDisableForSession(session.id);
-            try cdp.sendEvent("Inspector.detached", .{
-                .reason = "Render process gone.",
-            }, .{ .session_id = session.id });
-            try cdp.sendEvent("Target.detachedFromTarget", .{
-                .targetId = target_id,
-                .sessionId = session.id,
-                .reason = "Render process gone.",
-            }, .{ .session_id = session.parent_id });
-        }
-        self.detachAllSessions();
-
-        try cdp.sendEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{});
-
-        if (self.page_handle) |handle| {
-            handle.close();
-            self.page_handle = null;
-        }
-        for (self.isolated_worlds.items) |world| {
-            world.deinit();
-        }
-        self.isolated_worlds.clearRetainingCapacity();
-        self.target_id = null;
-        self.session.script_execution_disabled = false;
-    }
-
-    pub fn fetchDisableForSession(self: *BrowserContext, session_id: []const u8) void {
-        const active_session_id = self.fetch_session_id orelse return;
-        if (std.mem.eql(u8, active_session_id, session_id)) {
-            self.fetchDisable();
-        }
-    }
-
-    fn fetchDisable(self: *BrowserContext) void {
-        // Stop cleanup before iterating the paused-transfer values below.
-        self.notification.unregister(.http_request_fail, &self.intercept_state);
-        self.notification.unregister(.http_request_intercept, self);
-        self.notification.unregister(.websocket_request_intercept, self);
-        self.intercept_state.cancelWebSockets();
-        for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-            if (self.cdp.browser.http_client.findTransfer(transfer_id)) |transfer| transfer.abortParked(error.ClientDisconnect);
-        }
-        self.intercept_state.waiting.clearRetainingCapacity();
-        self.notification.unregister(.http_response_intercept, self);
-        self.notification.unregister(.http_request_auth_required, self);
-        self.intercept_state.clearPatterns();
-        self.fetch_session_id = null;
-    }
-
-    pub fn attachedSession(self: *BrowserContext, session_id: ?[]const u8) !*AttachedSession {
-        return self.attached_sessions.get(session_id orelse self.session_id orelse return error.SessionNotAttached) orelse error.SessionNotAttached;
-    }
-
-    pub fn pageEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
-        (try self.attachedSession(session_id)).page_enabled = enabled;
-        try self.updateLifecycleEvents();
-    }
-
-    pub fn lifecycleEventsEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
-        (try self.attachedSession(session_id)).lifecycle_enabled = enabled;
-        try self.updateLifecycleEvents();
-    }
-
-    fn updateLifecycleEvents(self: *BrowserContext) !void {
-        for (self.attached_sessions.values()) |attached| {
-            if (attached.page_enabled and attached.lifecycle_enabled) {
-                self.page_life_cycle_events = true;
-                self.session.track_contentful_paint = true;
-                try self.notification.register(.frame_contentful_paint, self, onFrameContentfulPaint);
-                try self.notification.register(.frame_network_idle, self, onFrameNetworkIdle);
-                try self.notification.register(.frame_network_almost_idle, self, onFrameNetworkAlmostIdle);
-                return;
-            }
-        }
-        self.page_life_cycle_events = false;
-        self.session.track_contentful_paint = false;
-        self.notification.unregister(.frame_contentful_paint, self);
-        self.notification.unregister(.frame_network_idle, self);
-        self.notification.unregister(.frame_network_almost_idle, self);
-    }
-
-    pub fn consoleEnable(self: *BrowserContext) !void {
-        try self.notification.register(.console_message, self, onConsoleMessage);
-    }
-
-    pub fn consoleDisable(self: *BrowserContext) void {
-        self.notification.unregister(.console_message, self);
-    }
-
-    // The Log domain is enabled per session, so the session is the receiver:
-    // the context itself already listens to these events for Network.
-    pub fn logEnable(self: *BrowserContext, attached: *AttachedSession) !void {
-        try self.notification.register(.http_response_header_done, attached, onLogResponseHeaderDone);
-        errdefer self.notification.unregister(.http_response_header_done, attached);
-        try self.notification.register(.http_request_fail, attached, onLogRequestFail);
-    }
-
-    pub fn logDisable(self: *BrowserContext, attached: *AttachedSession) void {
-        self.notification.unregister(.http_response_header_done, attached);
-        self.notification.unregister(.http_request_fail, attached);
-    }
-
-    fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHeaderDone) !void {
-        const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
-        const self = attached.bc;
+    fn onFrameNavigated(ctx: *anyopaque, msg: *const Notification.FrameNavigated) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
         const arena = self.acquireNotificationArena();
         defer self.releaseNotificationArena();
-        return @import("domains/log.zig").httpResponseHeaderDone(arena, self, attached.id, msg);
+        return @import("domains/page.zig").frameNavigated(arena, target, msg);
     }
 
-    fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
-        const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
-        const self = attached.bc;
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        return @import("domains/log.zig").httpRequestFail(arena, self, attached.id, msg);
+    fn onFrameNavigateFailed(ctx: *anyopaque, msg: *const Notification.FrameNavigateFailed) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameNavigateFailed(target, msg);
     }
 
-    pub fn runtimeEnable(self: *BrowserContext, session_id: ?[]const u8, enabled: bool) !void {
-        (try self.attachedSession(session_id)).runtime_enabled = enabled;
-        try self.updateRuntimeEvents();
+    fn onFrameNavigatedWithinDocument(ctx: *anyopaque, msg: *const Notification.FrameNavigatedWithinDocument) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameNavigatedWithinDocument(target, msg);
     }
 
-    fn updateRuntimeEvents(self: *BrowserContext) !void {
-        for (self.attached_sessions.values()) |attached| {
-            if (attached.runtime_enabled) {
-                try self.notification.register(.runtime_console_message, self, onRuntimeConsoleMessage);
-                try self.notification.register(.exception_thrown, self, onExceptionThrown);
-                return;
-            }
-        }
-        self.notification.unregister(.runtime_console_message, self);
-        self.notification.unregister(.exception_thrown, self);
+    fn onFrameDestroyed(ctx: *anyopaque, frame: *const Frame) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.findTargetByRootFrameId(frame.page.frame._frame_id) orelse return;
+        @import("domains/page.zig").frameDestroyed(target, frame);
+    }
+
+    fn onFrameChildFrameCreated(ctx: *anyopaque, msg: *const Notification.FrameChildFrameCreated) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.parent_id) orelse return;
+        return @import("domains/page.zig").frameChildFrameCreated(target, msg);
+    }
+
+    fn onFrameChildFrameDetached(ctx: *anyopaque, msg: *const Notification.FrameChildFrameDetached) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.parent_id) orelse return;
+        return @import("domains/page.zig").frameChildFrameDetached(target, msg);
+    }
+
+    fn onFrameDOMContentLoaded(ctx: *anyopaque, msg: *const Notification.FrameDOMContentLoaded) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameDOMContentLoaded(target, msg);
+    }
+
+    fn onFrameLoaded(ctx: *anyopaque, msg: *const Notification.FrameLoaded) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameLoaded(target, msg);
+    }
+
+    fn onFileChooserOpening(ctx: *anyopaque, msg: *const Notification.FileChooserOpening) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").fileChooserOpening(target, msg);
+    }
+
+    fn onJavascriptDialogOpening(ctx: *anyopaque, msg: *const Notification.JavascriptDialogOpening) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").javascriptDialogOpening(target, msg);
+    }
+
+    fn onJavascriptDialogClosed(ctx: *anyopaque, msg: *const Notification.JavascriptDialogClosed) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").javascriptDialogClosed(target, msg);
     }
 
     // Registers for the download notifications dispatched by Frame when a
     // navigation is treated as a file download. Idempotent. See issue #2701.
+    // Browser-level events: not tied to a target.
     pub fn downloadEventsEnable(self: *BrowserContext) !void {
         try self.notification.register(.download_will_begin, self, onDownloadWillBegin);
         try self.notification.register(.download_progress, self, onDownloadProgress);
+        try self.notification.register(.download_data, self, onDownloadData);
     }
 
     pub fn downloadEventsDisable(self: *BrowserContext) void {
         self.notification.unregister(.download_will_begin, self);
         self.notification.unregister(.download_progress, self);
+        self.notification.unregister(.download_data, self);
     }
 
     fn onDownloadWillBegin(ctx: *anyopaque, msg: *const Notification.DownloadWillBegin) !void {
@@ -1117,258 +1003,17 @@ pub const BrowserContext = struct {
         return @import("domains/browser.zig").downloadProgress(self, msg);
     }
 
-    pub fn webmcpEnable(self: *BrowserContext) !void {
-        try self.notification.register(.model_context_tool_added, self, onModelContextToolAdded);
-        try self.notification.register(.model_context_tool_removed, self, onModelContextToolRemoved);
-    }
-
-    pub fn webmcpDisable(self: *BrowserContext) void {
-        self.notification.unregister(.model_context_tool_added, self);
-        self.notification.unregister(.model_context_tool_removed, self);
-    }
-
-    fn onModelContextToolAdded(ctx: *anyopaque, event: *const Notification.ModelContextToolEvent) !void {
+    fn onDownloadData(ctx: *anyopaque, msg: *const Notification.DownloadData) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/webmcp.zig").onToolAdded(self, event);
+        return @import("domains/lp.zig").downloadData(self, msg);
     }
 
-    fn onModelContextToolRemoved(ctx: *anyopaque, event: *const Notification.ModelContextToolEvent) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/webmcp.zig").onToolRemoved(self, event);
-    }
-
-    fn onFrameRemove(ctx: *anyopaque, _: Notification.FrameRemove) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        @import("domains/page.zig").frameRemove(self);
-    }
-
-    fn onFrameCreated(ctx: *anyopaque, frame: *Frame) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameCreated(self, frame);
-    }
-
-    fn onFrameNavigate(ctx: *anyopaque, msg: *const Notification.FrameNavigate) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameNavigate(self, msg);
-    }
-
-    fn onFrameNavigated(ctx: *anyopaque, msg: *const Notification.FrameNavigated) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        return @import("domains/page.zig").frameNavigated(arena, self, msg);
-    }
-
-    fn onFrameNavigateFailed(ctx: *anyopaque, msg: *const Notification.FrameNavigateFailed) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameNavigateFailed(self, msg);
-    }
-
-    fn onFrameNavigatedWithinDocument(ctx: *anyopaque, msg: *const Notification.FrameNavigatedWithinDocument) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameNavigatedWithinDocument(self, msg);
-    }
-
-    fn onFrameDestroyed(ctx: *anyopaque, frame: *const Frame) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        @import("domains/page.zig").frameDestroyed(self, frame);
-    }
-
-    fn onFrameChildFrameCreated(ctx: *anyopaque, msg: *const Notification.FrameChildFrameCreated) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameChildFrameCreated(self, msg);
-    }
-
-    fn onFrameChildFrameDetached(ctx: *anyopaque, msg: *const Notification.FrameChildFrameDetached) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameChildFrameDetached(self, msg);
-    }
-
-    fn onFrameNetworkIdle(ctx: *anyopaque, msg: *const Notification.FrameNetworkIdle) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameNetworkIdle(self, msg);
-    }
-
-    fn onFrameNetworkAlmostIdle(ctx: *anyopaque, msg: *const Notification.FrameNetworkAlmostIdle) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameNetworkAlmostIdle(self, msg);
-    }
-
-    fn onHttpRequestStart(ctx: *anyopaque, msg: *const Notification.RequestStart) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        {
-            // capture the request
-            const transfer = msg.transfer;
-            const key = keyFromTransfer(transfer);
-            const body = transfer.req.body orelse "";
-            if (body.len == 0 or body.len > network_domain.max_post_data_size) {
-                _ = self.captured_requests.remove(key);
-            } else {
-                const owned_body = try self.frame_arena.dupe(u8, body);
-                try self.captured_requests.put(self.frame_arena, key, owned_body);
-            }
-        }
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        try network_domain.httpRequestStart(arena, self, msg);
-    }
-
-    fn onHttpRequestIntercept(ctx: *anyopaque, msg: *const Notification.RequestIntercept) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        try @import("domains/fetch.zig").requestIntercept(arena, self, msg);
-    }
-
-    fn onWebSocketRequestIntercept(ctx: *anyopaque, msg: *const Notification.WebSocketRequestIntercept) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        try @import("domains/fetch.zig").websocketIntercept(arena, self, msg);
-    }
-
-    fn onHttpResponseIntercept(ctx: *anyopaque, msg: *const Notification.ResponseIntercept) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        try @import("domains/fetch.zig").responseIntercept(arena, self, msg);
-    }
-
-    fn onHttpRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return network_domain.httpRequestFail(self, msg);
-    }
-
-    fn onFrameDOMContentLoaded(ctx: *anyopaque, msg: *const Notification.FrameDOMContentLoaded) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameDOMContentLoaded(self, msg);
-    }
-
-    fn onFrameContentfulPaint(ctx: *anyopaque, msg: *const Notification.FrameContentfulPaint) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameContentfulPaint(self, msg);
-    }
-
-    fn onFrameLoaded(ctx: *anyopaque, msg: *const Notification.FrameLoaded) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").frameLoaded(self, msg);
-    }
-
-    fn onJavascriptDialogOpening(ctx: *anyopaque, msg: *const Notification.JavascriptDialogOpening) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return @import("domains/page.zig").javascriptDialogOpening(self, msg);
-    }
-
-    fn keyFromTransfer(transfer: *const HttpClient.Transfer) CDP.BrowserContext.CapturedKey {
-        return if (transfer.req.resource_type == .document)
-            .{ .kind = .loader, .id = transfer.req.loader_id }
-        else
-            .{ .kind = .request, .id = transfer.id };
-    }
-
-    fn onHttpResponseHeadersDone(ctx: *anyopaque, msg: *const Notification.ResponseHeaderDone) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-
-        // Prepare the captured response value.
-        const key = keyFromTransfer(msg.transfer);
-        const gop = try self.captured_responses.getOrPut(self.cdp.allocator, key);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{
-                .data = blk: {
-                    const body_len = msg.transfer.bodyLen();
-                    if (body_len > self.network_limits.resource) {
-                        break :blk null;
-                    }
-                    break :blk try std.ArrayList(u8).initCapacity(self.cdp.allocator, body_len);
-                },
-                // Encode the data in base64 by default, but don't encode
-                // for well known content-type.
-                .must_encode = blk: {
-                    if (msg.transfer.contentType()) |ct| {
-                        const mime = Mime.parse(ct) catch break :blk true;
-                        if (!mime.isText()) {
-                            break :blk true;
-                        }
-
-                        if (std.ascii.eqlIgnoreCase("UTF-8", mime.charsetString())) {
-                            break :blk false;
-                        }
-                    }
-                    break :blk true;
-                },
-            };
-        }
-
-        return network_domain.httpResponseHeaderDone(arena, self, msg);
-    }
-
-    fn onHttpRequestDone(ctx: *anyopaque, msg: *const Notification.RequestDone) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return network_domain.httpRequestDone(self, msg);
-    }
-
-    pub fn onHttpResponseData(ctx: *anyopaque, msg: *const Notification.ResponseData) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-
-        const key = keyFromTransfer(msg.transfer);
-        const resp = self.captured_responses.getPtr(key) orelse lp.assert(false, "onHttpResponseData missing captured response", .{});
-
-        const data = &(resp.data orelse return);
-        const chunk = msg.data;
-        const limits = &self.network_limits;
-        if (data.items.len + chunk.len > limits.resource or chunk.len > limits.total) {
-            return self.evictCapturedResponse(resp);
-        }
-        // Can evict `resp` itself when it's the oldest, hence the re-check.
-        self.ensureCapturedSpace(chunk.len);
-        if (resp.data == null) {
-            return;
-        }
-        try data.appendSlice(self.cdp.allocator, chunk);
-        self.captured_responses_size += chunk.len;
-    }
-
-    fn onHttpRequestAuthRequired(ctx: *anyopaque, data: *const Notification.RequestAuthRequired) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        try @import("domains/fetch.zig").requestAuthRequired(arena, self, data);
-    }
-
-    fn onHttpRequestServedFromCache(ctx: *anyopaque, msg: *const Notification.RequestServedFromCache) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        return network_domain.httpServedFromCache(self, msg);
-    }
-
-    fn onConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        return @import("domains/console.zig").consoleMessage(arena, self, msg);
-    }
-
-    fn onRuntimeConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        return @import("domains/runtime.zig").consoleMessage(arena, self, msg);
-    }
-
-    fn onExceptionThrown(ctx: *anyopaque, msg: *const Notification.ExceptionThrown) !void {
-        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
-        const arena = self.acquireNotificationArena();
-        defer self.releaseNotificationArena();
-        return @import("domains/runtime.zig").exceptionThrown(arena, self, msg);
-    }
-
-    fn acquireNotificationArena(self: *BrowserContext) Allocator {
+    pub fn acquireNotificationArena(self: *BrowserContext) Allocator {
         self.cdp.notification_depth += 1;
         return self.notification_arena;
     }
 
-    fn releaseNotificationArena(self: *BrowserContext) void {
+    pub fn releaseNotificationArena(self: *BrowserContext) void {
         self.cdp.notification_depth -= 1;
         if (self.cdp.notification_depth == 0) {
             _ = self.cdp.notification_arena.reset(.{ .retain_with_limit = 1024 * 64 });
@@ -1379,9 +1024,9 @@ pub const BrowserContext = struct {
         return self.cdp.browser.env.inspector.?;
     }
 
-    /// Attaches `session_id` to the page target with its own inspector
-    /// session. The id is copied into the context's arena.
-    pub fn attachSession(self: *BrowserContext, session_id: []const u8, parent_id: ?[]const u8) !*AttachedSession {
+    /// Attaches `session_id` to `target` with its own inspector session.
+    /// The id is copied into the context's arena.
+    pub fn attachSession(self: *BrowserContext, target: *Target, session_id: []const u8, parent_id: ?[]const u8, link: *Link) !*AttachedSession {
         if (self.attached_sessions.contains(session_id)) {
             return error.SessionAlreadyAttached;
         }
@@ -1393,21 +1038,14 @@ pub const BrowserContext = struct {
         attached.* = .{
             .id = try self.arena.dupe(u8, session_id),
             .parent_id = parent_id,
-            .bc = self,
+            .target = target,
+            .link = link,
             .inspector_session = undefined,
         };
-        attached.inspector_session.init(self.inspector(), attached);
+        attached.inspector_session.init(self.inspector(), target.group_id, attached);
         errdefer attached.inspector_session.deinit();
 
         try self.attached_sessions.put(allocator, attached.id, attached);
-        return attached;
-    }
-
-    /// The first session attached to the target.
-    pub fn attachPrimarySession(self: *BrowserContext, session_id: []const u8) !*AttachedSession {
-        lp.assert(self.session_id == null, "CDP.BrowserContext.attachPrimarySession already attached", .{});
-        const attached = try self.attachSession(session_id, null);
-        self.session_id = attached.id;
         return attached;
     }
 
@@ -1415,15 +1053,38 @@ pub const BrowserContext = struct {
     /// Returns false when no such session is attached.
     pub fn detachSession(self: *BrowserContext, session_id: []const u8) bool {
         const kv = self.attached_sessions.fetchOrderedRemove(session_id) orelse return false;
-        if (self.session_id) |primary| {
+        const target = kv.value.target;
+        if (target.session_id) |primary| {
             if (std.mem.eql(u8, primary, session_id)) {
-                self.session_id = if (self.attached_sessions.count() > 0) self.attached_sessions.values()[0].id else null;
+                target.session_id = null;
             }
         }
+        if (kv.value.domains.contains(.network)) {
+            target.networkDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.runtime)) {
+            target.runtimeDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.lifecycle)) {
+            target.lifecycleEventsDisable(kv.value);
+        }
         self.destroySession(kv.value);
-        self.updateLifecycleEvents() catch |err| log.warn(.cdp, "detach lifecycle subscriptions", .{ .err = err });
-        self.updateRuntimeEvents() catch |err| log.warn(.cdp, "detach runtime subscriptions", .{ .err = err });
         return true;
+    }
+
+    // Detaches every session attached to `target`.
+    pub fn detachTargetSessions(self: *BrowserContext, target: *Target) void {
+        var i: usize = 0;
+        while (i < self.attached_sessions.count()) {
+            const attached = self.attached_sessions.values()[i];
+            if (attached.target != target) {
+                i += 1;
+                continue;
+            }
+            self.attached_sessions.orderedRemoveAt(i);
+            self.destroySession(attached);
+        }
+        target.session_id = null;
     }
 
     pub fn detachAllSessions(self: *BrowserContext) void {
@@ -1431,41 +1092,34 @@ pub const BrowserContext = struct {
             self.destroySession(attached);
         }
         self.attached_sessions.clearRetainingCapacity();
-        self.session_id = null;
-        self.updateLifecycleEvents() catch |err| log.warn(.cdp, "detach all lifecycle subs", .{ .err = err });
-        self.updateRuntimeEvents() catch |err| log.warn(.cdp, "detach all runtime subs", .{ .err = err });
+        for (self.targets.items) |target| {
+            target.session_id = null;
+            target.lifecycleEventsDisable(null);
+        }
     }
 
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
+        if (self.download_session_id) |download_session_id| {
+            if (std.mem.eql(u8, download_session_id, attached.id)) {
+                // Like Chrome, the download behavior goes away with the
+                // session that set it.
+                self.download_session_id = null;
+                self.session.download_behavior = .deny;
+                self.session.download_events_enabled = false;
+                self.downloadEventsDisable();
+            }
+        }
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
         self.cdp.allocator.destroy(attached);
     }
 
-    pub fn inspectorSession(self: *const BrowserContext, session_id: ?[]const u8) !*js.Inspector.Session {
-        const id = session_id orelse self.session_id orelse return error.SessionNotAttached;
-        const attached = self.attached_sessions.get(id) orelse return error.SessionNotAttached;
-        return &attached.inspector_session;
-    }
-
-    /// Forwards `cmd`'s raw JSON to the inspector session of the session it was sent through.
-    pub fn callInspector(self: *BrowserContext, cmd: *const Command) !void {
-        const inspector_session = try self.inspectorSession(cmd.input.session_id);
-        const env = &self.session.browser.env;
-        const previous = env.inspector_control_session;
-        env.inspector_control_session = self.session;
-        defer env.inspector_control_session = previous;
-        inspector_session.send(cmd.input.json);
-        if (!env.inspector.?.in_pause_loop) env.runMicrotasks();
-    }
-
     // This is hacky x 2. First, we create the JSON payload by gluing the
     // session_id onto it. Second, we're much more client/websocket aware than
     // we should be.
-    fn sendInspectorMessage(self: *BrowserContext, msg: []const u8, session_id: []const u8) !void {
-        const cdp = self.cdp;
-        const allocator = cdp.link.acquireSendArena();
-        defer cdp.link.releaseSendArena();
+    fn sendInspectorMessage(link: *Link, msg: []const u8, session_id: []const u8) !void {
+        const allocator = link.acquireSendArena();
+        defer link.releaseSendArena();
 
         const field = ",\"sessionId\":\"";
 
@@ -1491,7 +1145,7 @@ pub const BrowserContext = struct {
             std.debug.assert(buf.items.len == message_len);
         }
 
-        try cdp.link.sendJSONRaw(buf);
+        try link.sendJSONRaw(buf);
     }
 };
 
@@ -1500,14 +1154,6 @@ pub const BrowserContext = struct {
 /// Clients create this to be able to create variables and run code without interfering with the
 /// normal namespace and values of the webframe. Similar to the main context we need to pretend to recreate it after
 /// a executionContextsCleared event which happens when navigating to a new frame. A client can have a command be executed
-const ScriptOnNewDocument = struct {
-    identifier: u32,
-    source: []const u8,
-    // Page.addScriptToEvaluateOnNewDocument's worldName. null means the main
-    // world. A named world is seeded into every frame (see IsolatedWorld).
-    world_name: ?[]const u8,
-};
-
 /// An isolated world is identified by its name and has one V8::Context per
 /// frame it has been seeded into. A world enters a frame on an explicit
 /// trigger: Page.createIsolatedWorld or, or a preload script which is seeded
@@ -1529,7 +1175,7 @@ pub const IsolatedWorld = struct {
     // Identity tracking for this isolated world (separate from main world).
     // Shared by all of the world's frame contexts, like the main world shares
     // Page.identity across frames, and reset with them on root teardown.
-    identity: js.Identity = .{},
+    identity: js.Identity,
 
     const FrameContext = struct {
         frame: *const Frame,
@@ -1586,6 +1232,7 @@ pub const IsolatedWorld = struct {
             .call_arena = call_arena.allocator(),
             .local_arena = local_arena.allocator(),
             .debug_name = "IsolatedContext",
+            .main_world = frame.main_js,
         });
         errdefer browser.env.destroyContext(ctx);
         try ctx.setOrigin(frame.origin);
@@ -1618,7 +1265,6 @@ pub const IsolatedWorld = struct {
         // The page's objects are going away with the root frame; wrappers
         // keyed by their addresses must not survive to alias a new page's.
         self.identity.deinit();
-        self.identity = .{};
     }
 
     fn destroyFrameContext(self: *IsolatedWorld, fc: FrameContext) void {
@@ -1640,25 +1286,33 @@ pub const Command = struct {
     // reference to our CDP instance
     cdp: *CDP,
 
+    // The connection the command came from: sessions it attaches are its.
+    link: *Link,
+
     // The browser context this command targets
     browser_context: ?*BrowserContext,
+
+    // The session the command is routed through: its own sessionId, else the
+    // one of the Target.sendMessageToTarget that wraps it (see dispatch).
+    // Replies and events keep input.session_id.
+    routing_session_id: ?[]const u8 = null,
 
     // The command input (the id, optional session_id, params, ...)
     input: Input,
 
-    // In most cases, Sender is going to be cdp itself. We'll call
-    // sender.sendJSON() and CDP will send it to the client. But some
+    // In most cases, Sender is the connection the command came from. We'll call
+    // sender.sendJSON() and the reply goes to that client. But some
     // commands are dispatched internally, in which cases the Sender will
     // be code to capture the data that we were "sending".
     sender: Sender,
 
     const Sender = union(enum) {
-        cdp: *CDP,
+        link: *Link,
         capture: *std.Io.Writer,
 
         pub fn sendJSON(self: Sender, message: anytype, opts: SendJSONOpts) !void {
             switch (self) {
-                .cdp => |cdp| return cdp.sendJSON(message, opts),
+                .link => |link| return sendTo(link, message, opts.size_hint),
                 .capture => |writer| {
                     return std.json.Stringify.value(message, .{
                         .emit_null_optional_fields = false,
@@ -1678,6 +1332,28 @@ pub const Command = struct {
             );
         }
         return null;
+    }
+
+    // The page target the command is for: the one of the session it was sent
+    // through, else the first one, for clients that send page commands with
+    // no session.
+    pub fn target(self: *const Command) !*Target {
+        const bc = self.browser_context orelse return error.BrowserContextNotLoaded;
+        if (self.routing_session_id) |session_id| {
+            if (bc.attached_sessions.get(session_id)) |attached| {
+                return attached.target;
+            }
+        }
+        return if (bc.targets.items.len > 0) bc.targets.items[0] else error.TargetNotLoaded;
+    }
+
+    // The page session the command was sent through, else its target's
+    // first session. Null without a page target or session.
+    pub fn attachedSession(self: *const Command) ?*BrowserContext.AttachedSession {
+        const bc = self.browser_context orelse return null;
+        const t = self.target() catch return null;
+        const session_id = self.routing_session_id orelse t.session_id orelse return null;
+        return bc.attached_sessions.get(session_id);
     }
 
     pub fn createBrowserContext(self: *Command) !*BrowserContext {
@@ -1797,6 +1473,14 @@ test "cdp: invalid json" {
     try ctx.expectSentError(-32601, "'Target.over9000' wasn't found", .{});
 }
 
+test "cdp: message with a lone surrogate escape" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage("{\"id\":1,\"method\":\"Target.over9000\",\"params\":{\"text\":\"\\ud800\"}}");
+    try ctx.expectSentError(-32601, "'Target.over9000' wasn't found", .{});
+}
+
 test "cdp: invalid sessionId" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1858,6 +1542,26 @@ test "cdp: Page.navigate on the STARTUP session returns -32000" {
         .params = .{ .url = "https://example.com" },
     });
     try ctx.expectSentError(-32000, "No page on the STARTUP session; create a real target with Target.createTarget", .{ .id = 1 });
+}
+
+test "cdp: page-only domains on the STARTUP session return -32000" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    // #4682: patchright dereferences DOM.getDocument's `root`; an error
+    // takes its `_sendMayFail` early return instead.
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getDocument", .sessionId = "STARTUP" });
+    try ctx.expectSentError(-32000, "No page on the STARTUP session; create a real target with Target.createTarget", .{ .id = 1 });
+
+    try ctx.processMessage(.{ .id = 2, .method = "Input.dispatchMouseEvent", .sessionId = "STARTUP" });
+    try ctx.expectSentError(-32000, "No page on the STARTUP session; create a real target with Target.createTarget", .{ .id = 2 });
+
+    // enable/disable still succeed so attaching to the placeholder works.
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.enable", .sessionId = "STARTUP" });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "STARTUP" });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.enable", .sessionId = "STARTUP" });
+    try ctx.expectSentResult(null, .{ .id = 4, .session_id = "STARTUP" });
 }
 
 test "cdp: disconnect latches so the worker keeps exiting" {
@@ -1934,4 +1638,36 @@ test "cdp: syncRequest short-circuits after disconnect" {
         .shutdown_callback = HttpClient.noopShutdown,
     }, null);
     try testing.expectError(error.ClientDisconnected, transfer.submitSync(.{}));
+}
+
+test "cdp: --cookie-jar saves on dispose and --cookie loads it back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "cookies.json");
+
+    const opts = &testing.base.test_config.mode.serve;
+    defer {
+        opts.cookie = null;
+        opts.cookie_jar = null;
+    }
+    opts.cookie = path;
+    opts.cookie_jar = path;
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    {
+        // no file yet: the context starts with an empty jar
+        const bc = try ctx.loadBrowserContext(.{});
+        try testing.expectEqual(0, bc.session.cookie_jar.len);
+        try bc.session.cookie_jar.populateFromResponse("https://example.com/", "sid=abc; Path=/; Max-Age=3600; HttpOnly");
+        ctx.cdp().disposeBrowserContext();
+    }
+
+    // a new context (a reconnect, or a restart) starts logged in
+    const bc = try ctx.loadBrowserContext(.{});
+    const jar = &bc.session.cookie_jar;
+    try testing.expectEqual(1, jar.len);
+    var it = jar.iterator();
+    try testing.expectEqualSlices(u8, "abc", it.next().?.value);
 }

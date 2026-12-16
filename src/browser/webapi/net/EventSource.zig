@@ -23,8 +23,9 @@ const js = @import("../../js/js.zig");
 
 const URL = @import("../../URL.zig");
 const Mime = @import("../../Mime.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Transfer = @import("../../../network/HttpClient.zig").Transfer;
+const CorsGate = @import("../../../network/CorsGate.zig");
 
 const Event = @import("../Event.zig");
 const EventTarget = @import("../EventTarget.zig");
@@ -40,7 +41,7 @@ const EventSource = @This();
 pub const Proto = EventTarget;
 
 _rc: lp.RC = .{},
-_exec: *const Execution,
+_exec: js.ExecutionHandle,
 _proto: *EventTarget,
 _arena: *lp.Arena,
 
@@ -97,7 +98,7 @@ pub fn init(url: []const u8, opts_: ?Opts, exec: *const Execution) !*EventSource
     };
 
     const self = try exec._factory.eventTargetWithAllocator(arena.allocator(), EventSource{
-        ._exec = exec,
+        ._exec = exec.handle(),
         ._arena = arena,
         ._proto = undefined,
         ._url = resolved,
@@ -124,19 +125,19 @@ pub fn init(url: []const u8, opts_: ?Opts, exec: *const Execution) !*EventSource
     return self;
 }
 
-pub fn deinit(self: *EventSource, page: *Page) void {
+pub fn deinit(self: *EventSource, group: *PageGroup) void {
     self._ready_state = .closed;
     if (self._transfer) |transfer| {
         self._transfer = null;
         transfer.cancel();
     }
 
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
-pub fn releaseRef(self: *EventSource, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *EventSource, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *EventSource) void {
@@ -148,7 +149,7 @@ pub fn asEventTarget(self: *EventSource) *EventTarget {
 }
 
 fn connect(self: *EventSource) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return error.InvalidStateError;
     self._skip_lf = false;
     self._bom_checked = false;
     self._line_buf.clearRetainingCapacity();
@@ -168,9 +169,8 @@ fn connect(self: *EventSource) !void {
         .request_mode = .cors,
         .credentials_mode = if (self._with_credentials) .include else .same_origin,
         .resource_type = .eventsource,
-        .streaming = true,
         .header_callback = httpHeaderDoneCallback,
-        .data_callback = httpDataCallback,
+        .stream_callback = httpStreamCallback,
         .done_callback = httpDoneCallback,
         .error_callback = httpErrorCallback,
         .shutdown_callback = httpShutdownCallback,
@@ -225,7 +225,7 @@ fn deactivate(self: *EventSource) void {
         self._transfer = null;
         transfer.cancel();
     }
-    self.releaseRef(self._exec.page);
+    self.releaseRef(self._exec.pageGroup());
 }
 
 fn failConnection(self: *EventSource) void {
@@ -261,7 +261,7 @@ fn scheduleTask(self: *EventSource, comptime task: fn (*EventSource) void, ms: u
     const Wrapper = struct {
         fn run(ctx: *anyopaque) anyerror!?u32 {
             const es: *EventSource = @ptrCast(@alignCast(ctx));
-            defer es.releaseRef(es._exec.page);
+            defer es.releaseRef(es._exec.pageGroup());
             task(es);
             return null;
         }
@@ -273,13 +273,14 @@ fn scheduleTask(self: *EventSource, comptime task: fn (*EventSource) void, ms: u
             const es: *EventSource = @ptrCast(@alignCast(ctx));
             es._ready_state = .closed;
             es.deactivate();
-            es.releaseRef(es._exec.page);
+            es.releaseRef(es._exec.pageGroup());
         }
     };
 
     self.acquireRef();
-    errdefer self.releaseRef(self._exec.page);
-    try self._exec._scheduler.add(self, Wrapper.run, ms, .{
+    errdefer self.releaseRef(self._exec.pageGroup());
+    const exec = self._exec.get() orelse return error.InvalidStateError;
+    try exec._scheduler.add(self, Wrapper.run, ms, .{
         .name = name,
         .finalizer = Wrapper.finalize,
     });
@@ -309,13 +310,18 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
         return .abort;
     }
 
-    if (!self._exec.isSameOrigin(self._url) and !self.corsAllowed(transfer)) {
-        self.failConnection();
-        return .abort;
+    // The transfer belongs to the `Frame` or `Worker`, which an isolated
+    // world's source can be left with once that world is gone.
+    const exec = self._exec.get() orelse return .abort;
+    if (!exec.isSameOrigin(self._url)) {
+        CorsGate.validateResponse(transfer) catch {
+            self.failConnection();
+            return .abort;
+        };
     }
 
     var ls: js.Local.Scope = undefined;
-    self._exec.js.localScope(&ls);
+    exec.js.localScope(&ls);
     defer ls.deinit();
 
     const final_url = try self._arena.dupeSentinel(u8, transfer.req.url, 0);
@@ -327,45 +333,13 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     return .proceed;
 }
 
-// The general http stack doesn't model CORS (fetch/XHR assume it passed),
-// but the EventSource WPTs require enforcement, and it's self-contained
-// enough to do here: the response must echo an acceptable
-// Access-Control-Allow-Origin (plus Allow-Credentials for credentialed
-// requests).
-fn corsAllowed(self: *const EventSource, transfer: *Transfer) bool {
-    var allow_origin: ?[]const u8 = null;
-    var allow_credentials: ?[]const u8 = null;
-    for (transfer.responseHeaders()) |hdr| {
-        if (std.mem.eql(u8, hdr.name, "access-control-allow-origin")) {
-            allow_origin = hdr.value;
-        } else if (std.mem.eql(u8, hdr.name, "access-control-allow-credentials")) {
-            allow_credentials = hdr.value;
-        }
-    }
-
-    const allowed = allow_origin orelse return false;
-    if (std.mem.eql(u8, allowed, "*")) {
-        // the wildcard is not valid for credentialed requests
-        return !self._with_credentials;
-    }
-    const origin = self._exec.origin() orelse "null";
-    if (!std.mem.eql(u8, allowed, origin)) {
-        return false;
-    }
-    if (self._with_credentials) {
-        const creds = allow_credentials orelse return false;
-        return std.mem.eql(u8, creds, "true");
-    }
-    return true;
-}
-
-fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
+fn httpStreamCallback(transfer: *Transfer, data: []const u8) !void {
     const self: *EventSource = @ptrCast(@alignCast(transfer.req.ctx));
     try self.parse(data);
 }
 
-fn httpDoneCallback(ctx: *anyopaque) !void {
-    const self: *EventSource = @ptrCast(@alignCast(ctx));
+fn httpDoneCallback(transfer: *Transfer) !void {
+    const self: *EventSource = @ptrCast(@alignCast(transfer.req.ctx));
     self._transfer = null;
     self.reestablish();
 }
@@ -521,7 +495,7 @@ fn dispatchPending(self: *EventSource) !void {
     const type_buf = self._event_type_buf.items;
     const is_message = type_buf.len == 0;
 
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
 
     if (is_message) {
@@ -543,7 +517,7 @@ fn dispatchPending(self: *EventSource) !void {
 }
 
 fn dispatchEvent(self: *EventSource, comptime name: []const u8) !void {
-    const exec = self._exec;
+    const exec = self._exec.get() orelse return;
     const target = self.asEventTarget();
     if (exec.hasDirectListeners(target, name)) {
         const event = try Event.initTrusted(comptime .wrap(name), .{}, exec.page);
@@ -557,10 +531,6 @@ pub fn getUrl(self: *const EventSource) []const u8 {
 
 fn getReadyState(self: *const EventSource) u16 {
     return @backingInt(self._ready_state);
-}
-
-fn getWithCredentials(self: *const EventSource) bool {
-    return self._with_credentials;
 }
 
 pub const JsApi = struct {
@@ -579,7 +549,7 @@ pub const JsApi = struct {
 
     pub const url = bridge.accessor(EventSource.getUrl, null, .{});
     pub const readyState = bridge.accessor(EventSource.getReadyState, null, .{});
-    pub const withCredentials = bridge.accessor(EventSource.getWithCredentials, null, .{});
+    pub const withCredentials = bridge.fastAccessor("_with_credentials", null);
 
     pub const onopen = EventTarget.handlerAccessor(EventSource, "open");
     pub const onmessage = EventTarget.handlerAccessor(EventSource, "message");

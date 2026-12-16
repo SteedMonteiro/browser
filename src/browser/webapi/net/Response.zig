@@ -21,20 +21,19 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const URL = @import("../../URL.zig");
-const Page = @import("../../Page.zig");
-const Transfer = @import("../../../network/HttpClient.zig").Transfer;
+const PageGroup = @import("../../PageGroup.zig");
+const HttpClient = @import("../../../network/HttpClient.zig");
 
-const Blob = @import("../Blob.zig");
 const AbortSignal = @import("../AbortSignal.zig");
 const ReadableStream = @import("../streams/ReadableStream.zig");
 
 const Headers = @import("Headers.zig");
-const FormData = @import("FormData.zig");
 const body_init = @import("body_init.zig");
+const body_consume = @import("body_consume.zig");
 const TextDecoderStream = @import("../encoding/TextDecoderStream.zig");
 
 const Execution = js.Execution;
-const Allocator = std.mem.Allocator;
+const Transfer = HttpClient.Transfer;
 
 const Response = @This();
 
@@ -52,6 +51,11 @@ _status: u16,
 _arena: *lp.Arena,
 _headers: *Headers,
 _body: Body = .empty,
+// fetch's body, taken from the transfer instead of copied into _arena. When
+// set, _body.bytes points into it.
+_transfer_body: HttpClient.Body = .empty,
+// What V8 has been told about _transfer_body; see report.
+_transfer_body_reported: usize = 0,
 _type: Type,
 _status_text: []const u8,
 _url: [:0]const u8,
@@ -124,7 +128,8 @@ pub fn isNullBodyStatus(status: u16) bool {
 
 // fetch()'s response shell.
 pub fn initPending(exec: *const Execution) !*Response {
-    const arena = try exec.session.getPinnedArena(.large, "Response.pending");
+    // The body doesn't go in here; see takeTransferBody.
+    const arena = try exec.session.getPinnedArena(.small, "Response.pending");
     errdefer arena.release();
     return initWithArena(arena, null, .{ .status = 0 }, exec);
 }
@@ -230,10 +235,7 @@ fn createJson(data: js.Value, opts_: ?InitOpts, exec: *const Execution) !*Respon
     const json = data.toJson(arena.allocator()) catch |err| switch (err) {
         error.JsException => return error.TryCatchRethrow,
         else => return err,
-    };
-    if (std.mem.eql(u8, json, "undefined")) {
-        return error.TypeError;
-    }
+    } orelse return error.TypeError;
 
     const opts = opts_ orelse InitOpts{};
     const status_text = if (opts.statusText) |st| try arena.dupe(u8, st) else "";
@@ -258,20 +260,37 @@ fn createJson(data: js.Value, opts_: ?InitOpts, exec: *const Execution) !*Respon
     return self;
 }
 
-pub fn deinit(self: *Response, _: *Page) void {
+pub fn deinit(self: *Response, _: *PageGroup) void {
     if (self._http_transfer) |resp| {
         resp.cancel();
         self._http_transfer = null;
     }
+    if (self._arena.account) |account| {
+        account.pending -= @intCast(self._transfer_body_reported);
+    }
+    self._transfer_body.deinit();
     self._arena.release();
 }
 
-pub fn releaseRef(self: *Response, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Response, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *Response) void {
     self._rc.acquire();
+}
+
+pub fn takeTransferBody(self: *Response, transfer: *Transfer) void {
+    self._transfer_body = transfer.takeBody();
+    self._body = .{ .bytes = self._transfer_body.items() };
+}
+
+pub fn report(self: *Response) void {
+    self._arena.report();
+    const account = self._arena.account orelse return;
+    const cap = self._transfer_body.capacity();
+    account.pending += @as(i64, @intCast(cap)) - @as(i64, @intCast(self._transfer_body_reported));
+    self._transfer_body_reported = cap;
 }
 
 pub fn getStatus(self: *const Response) u16 {
@@ -284,10 +303,6 @@ fn getStatusText(self: *const Response) []const u8 {
 
 pub fn getURL(self: *const Response) []const u8 {
     return self._url;
-}
-
-fn isRedirected(self: *const Response) bool {
-    return self._is_redirected;
 }
 
 pub fn getHeaders(self: *const Response) *Headers {
@@ -438,7 +453,7 @@ pub fn formData(self: *Response, exec: *const Execution) !js.Promise {
 
 // Returns a ReadableStream<string> that decodes the body as UTF-8, ignoring
 // any Content-Type charset (Fetch's non-standard streaming text accessor).
-pub fn textStream(self: *Response, exec: *const Execution) !*ReadableStream {
+fn textStream(self: *Response, exec: *const Execution) !*ReadableStream {
     const local = exec.js.local.?;
     try self.checkUnusable(local);
 
@@ -453,10 +468,8 @@ pub fn textStream(self: *Response, exec: *const Execution) !*ReadableStream {
     return byte_stream.pipeThrough(.{ .readable = decoder.getReadable(), .writable = decoder.getWritable() }, exec);
 }
 
-const Package = enum { array_buffer, bytes, text, json, blob, form_data };
-
 // a byte body is packaged right away, a stream body once it has been drained.
-fn consumeAs(self: *Response, kind: Package, exec: *const Execution) !js.Promise {
+fn consumeAs(self: *Response, kind: body_consume.Package, exec: *const Execution) !js.Promise {
     const local = exec.js.local.?;
     try self.consume(exec);
 
@@ -468,7 +481,7 @@ fn consumeAs(self: *Response, kind: Package, exec: *const Execution) !js.Promise
 
     const content_type = try self._headers.get("content-type", exec);
     switch (self._body) {
-        .stream => |stream| return StreamConsumer.start(stream, kind, content_type, exec),
+        .stream => |stream| return body_consume.StreamConsumer.start(stream, kind, content_type, exec),
         .errored => {
             var resolver = local.createPromiseResolver();
             resolver.rejectError("response body", .{ .type_error = "Failed to read response body" });
@@ -482,145 +495,33 @@ fn consumeAs(self: *Response, kind: Package, exec: *const Execution) !js.Promise
         .bytes => |b| b,
         else => "",
     };
-    try package(kind, body, content_type, resolver, exec);
+    try body_consume.package(kind, body, content_type, resolver, exec);
     return resolver.promise();
 }
 
-// settles `resolver` with `body` as `kind`.
-fn package(kind: Package, body: []const u8, content_type: ?[]const u8, resolver: js.PromiseResolver, exec: *const Execution) !void {
-    switch (kind) {
-        .array_buffer => resolver.resolve("arrayBuffer", js.ArrayBuffer{ .values = body }),
-        .bytes => resolver.resolve("bytes", js.TypedArray(u8){ .values = body }),
-        .text => resolver.resolve("text", body_init.stripUtf8Bom(body)),
-        .json => {
-            const local = exec.js.local.?;
-            const value = local.parseJSON(body_init.stripUtf8Bom(body)) catch {
-                return resolver.rejectError("json", .{ .syntax_error = "failed to parse" });
+pub fn clone(self: *Response, exec: *const Execution) !*Response {
+    const local = exec.js.local.?;
+    try self.checkUnusable(local);
+
+    switch (self._body) {
+        // No stream tee: a stream body is drained so each copy owns its bytes.
+        // Same as Request.clone().
+        .stream => |stream| {
+            const drained = stream.collectBodyBytes(self._arena.allocator(), .lenient) catch |err| switch (err) {
+                error.TypeError => return local.typeError("Failed to read ReadableStream body"),
+                else => return err,
             };
-            resolver.resolve("json", value);
+            try lockStream(stream, exec);
+            self._body = .{ .bytes = drained };
         },
-        .blob => resolver.resolve("blob", try Blob.initFromBytes(body, content_type orelse "", exec)),
-        .form_data => {
-            const form_data = body_init.parseFormData(body, content_type, exec) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.TypeError => return resolver.rejectError("formData", .{ .type_error = "Failed to parse body as FormData" }),
-            };
-            resolver.resolve("formData", form_data);
-        },
-    }
-}
-
-// Drains a stream body chunk by chunk, then packages the concatenation.
-const StreamConsumer = struct {
-    const ReadableStreamDefaultReader = @import("../streams/ReadableStreamDefaultReader.zig");
-
-    execution: *const Execution,
-    kind: Package,
-    content_type: ?[]const u8,
-    total_len: usize,
-    arena: Allocator,
-    reader: *ReadableStreamDefaultReader,
-    chunks: std.ArrayList([]const u8),
-    resolver: js.PromiseResolver.Global,
-
-    fn start(stream: *ReadableStream, kind: Package, content_type: ?[]const u8, exec: *const Execution) !js.Promise {
-        const local = exec.js.local.?;
-        var resolver = local.createPromiseResolver();
-        const promise = resolver.promise();
-
-        const reader = try stream.getReader(exec);
-
-        const state = try exec.page_arena.create(StreamConsumer);
-        state.* = .{
-            .execution = exec,
-            .kind = kind,
-            .content_type = if (content_type) |ct| try exec.page_arena.dupe(u8, ct) else null,
-            .reader = reader,
-            .chunks = .empty,
-            .total_len = 0,
-            .arena = exec.page_arena,
-            .resolver = try resolver.persist(),
-        };
-
-        try state.pumpRead();
-        return promise;
+        .empty, .bytes, .errored => {},
     }
 
-    fn pumpRead(self: *StreamConsumer) !void {
-        const local = self.execution.js.local.?;
-        const read_promise = try self.reader.read(self.execution);
-
-        const then_fn = local.newCallback(onReadFulfilled, self);
-        const catch_fn = local.newCallback(onReadRejected, self);
-
-        _ = read_promise.thenAndCatch(then_fn, catch_fn) catch {
-            self.finish(local, null);
-        };
-    }
-
-    fn onReadFulfilled(self: *StreamConsumer, result: js.Value) void {
-        const local = self.execution.js.local.?;
-        self._onReadFulfilled(result) catch {
-            self.finish(local, null);
-        };
-    }
-
-    fn _onReadFulfilled(self: *StreamConsumer, result: js.Value) !void {
-        const exec = self.execution;
-        const local = exec.js.local.?;
-
-        if (result.isObject() == false) {
-            return self.finish(local, "Read result is not an object");
-        }
-        const obj = result.toObject();
-
-        if ((try obj.get("done")).toBool()) {
-            const body = try self.concatenateChunks(exec.call_arena);
-            return package(self.kind, body, self.content_type, local.toLocal(self.resolver), exec);
-        }
-
-        const value = try obj.get("value");
-        if (value.isUint8Array() == false) {
-            // A chunk that is not a Uint8Array is a TypeError.
-            return self.finish(local, "Response body chunk is not a Uint8Array");
-        }
-        const chunk_copy = try self.arena.dupe(u8, try local.jsValueToZig([]u8, value));
-        try self.chunks.append(self.arena, chunk_copy);
-        self.total_len += chunk_copy.len;
-        try self.pumpRead();
-    }
-
-    fn onReadRejected(self: *StreamConsumer, reason: js.Value) void {
-        self.finishWithReason(self.execution.js.local.?, reason);
-    }
-
-    fn concatenateChunks(self: *StreamConsumer, allocator: Allocator) ![]const u8 {
-        if (self.chunks.items.len == 0) {
-            return "";
-        }
-        if (self.chunks.items.len == 1) {
-            return self.chunks.items[0];
-        }
-        return std.mem.join(allocator, "", self.chunks.items);
-    }
-
-    fn finish(self: *StreamConsumer, local: *const js.Local, err: ?[]const u8) void {
-        self.reader.releaseLock();
-        local.toLocal(self.resolver).rejectError("stream body", .{ .type_error = err orelse "Failed to read stream" });
-    }
-
-    fn finishWithReason(self: *StreamConsumer, local: *const js.Local, reason: js.Value) void {
-        self.reader.releaseLock();
-        local.toLocal(self.resolver).reject("stream body", reason);
-    }
-};
-
-pub fn clone(self: *const Response, exec: *const Execution) !*Response {
-    try self.checkUnusable(exec.js.local.?);
     const session = exec.session;
     const body_len = switch (self._body) {
         .bytes => |b| b.len,
-        .empty, .stream, .errored => 0,
+        .empty, .errored => 0,
+        .stream => unreachable,
     };
     const arena = try session.getPinnedArena(body_len + self._url.len + 256, "Response.clone");
     errdefer arena.release();
@@ -628,7 +529,7 @@ pub fn clone(self: *const Response, exec: *const Execution) !*Response {
     const body: Body = switch (self._body) {
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .empty => .empty,
-        .stream => .empty, // TODO: implement stream tee for proper cloning
+        .stream => unreachable,
         .errored => .errored,
     };
     const status_text = try arena.dupe(u8, self._status_text);
@@ -676,7 +577,7 @@ pub const JsApi = struct {
     pub const body = bridge.accessor(Response.getBody, null, .{});
     pub const bodyUsed = bridge.accessor(Response.getBodyUsed, null, .{});
     pub const url = bridge.accessor(Response.getURL, null, .{});
-    pub const redirected = bridge.accessor(Response.isRedirected, null, .{});
+    pub const redirected = bridge.fastAccessor("_is_redirected", null);
     pub const arrayBuffer = bridge.function(Response.arrayBuffer, .{});
     pub const blob = bridge.function(Response.blob, .{});
     pub const bytes = bridge.function(Response.bytes, .{});
@@ -688,4 +589,5 @@ pub const JsApi = struct {
 const testing = @import("../../../testing.zig");
 test "WebApi: Response" {
     try testing.htmlRunner("net/response.html", .{});
+    try testing.htmlRunner("net/response_broken_then.html", .{});
 }

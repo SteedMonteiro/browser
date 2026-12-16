@@ -30,7 +30,6 @@ const HtmlElement = @import("../Html.zig");
 const Embed = @This();
 
 pub const Proto = HtmlElement;
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Embed) *Element {
@@ -46,9 +45,6 @@ pub fn asNode(self: *Embed) *Node {
 pub fn getSrc(self: *const Embed, frame: *Frame) ![]const u8 {
     const element = self.asConstElement();
     const src = element.getAttributeInterned("src") orelse return "";
-    if (src.len == 0) {
-        return "";
-    }
     return element.asConstNode().resolveURLReflect(src, frame, .{});
 }
 

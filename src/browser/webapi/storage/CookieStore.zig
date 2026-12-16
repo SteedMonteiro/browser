@@ -36,7 +36,7 @@ const CookieStore = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_exec: ?*Execution = null,
+_exec: ?js.ExecutionHandle = null,
 
 pub fn asEventTarget(self: *CookieStore) *EventTarget {
     return self._proto;
@@ -48,20 +48,21 @@ pub fn asEventTarget(self: *CookieStore) *EventTarget {
 /// Idempotent on re-call.
 pub fn attach(self: *CookieStore, exec: *Execution) !void {
     if (self._exec != null) return;
-    self._exec = exec;
+    self._exec = exec.handle();
     try exec.session.notification.register(.cookie_changed, self, onCookieChanged);
 }
 
 /// Removes this CookieStore from the notification list.
 pub fn detach(self: *CookieStore) void {
-    const exec = self._exec orelse return;
-    exec.session.notification.unregisterAll(self);
+    const handle = self._exec orelse return;
+    handle.pageGroup().session.notification.unregisterAll(self);
     self._exec = null;
 }
 
 fn onCookieChanged(ctx: *anyopaque, data: *const Notification.CookieChanged) !void {
     const self: *CookieStore = @ptrCast(@alignCast(ctx));
-    const exec = self._exec orelse return;
+    const handle = self._exec orelse return;
+    const exec = handle.get() orelse return;
 
     // CookieStore exposes only cookies that script would see for the
     // current document — same filter as `match` (HttpOnly hidden,
@@ -157,7 +158,8 @@ const ChangeCallback = struct {
         // We use the CookieStore's exec here instead of self.exec to detect if
         // the store has been detached. In this case, we don't dispatch the
         // event.
-        const exec = cs._exec orelse return null;
+        const handle = cs._exec orelse return null;
+        const exec = handle.get() orelse return null;
         if (self.partition_key != null and !Cookie.partitionsEqual(self.partition_key, try exec.httpOwner().partitionKey(exec.local_arena))) return null;
         const target = cs.asEventTarget();
 
@@ -361,7 +363,7 @@ fn matchCookies(
 
     const same_site = Cookie.areSameSite(exec.siteForCookies(), target.host);
     var items: std.ArrayList(CookieListItem) = .empty;
-    for (session.cookie_jar.cookies.items) |*cookie| {
+    for (session.cookie_jar.siteCookies(target.host)) |*cookie| {
         // CookieStore exposes only cookies that script would see for the
         // current document. HttpOnly cookies stay hidden.
         if (cookie.appliesTo(&target, .{ .same_site = same_site, .is_http = false, .partition_key = try exec.httpOwner().partitionKey(exec.local_arena) }) == false) {
@@ -535,7 +537,7 @@ fn storeCookie(exec: *const Execution, init_: CookieInit, is_delete: bool) !void
         return err;
     };
     // CookieStore is a script API, so is_http = false.
-    try session.cookie_jar.add(cookie, lp.datetime.timestamp(.real), false);
+    try session.cookie_jar.addFromUrl(url, cookie, lp.datetime.timestamp(.real), false);
 }
 
 // Control characters (U+0000–U+001F and U+007F DEL) and `;` cannot appear in

@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const DOMPoint = @import("DOMPoint.zig");
 const Matrix = @import("DOMMatrixReadOnly.zig");
 
@@ -69,10 +70,10 @@ pub fn init(x_: ?f64, y_: ?f64, z_: ?f64, w_: ?f64, exec: *const js.Execution) !
     return createBare(x_ orelse 0, y_ orelse 0, z_ orelse 0, w_ orelse 1, exec.page);
 }
 
-pub fn deinit(self: *DOMPointReadOnly, page: *Page) void {
+pub fn deinit(self: *DOMPointReadOnly, group: *PageGroup) void {
     switch (self._type) {
-        .generic => page.factory.destroy(self),
-        .mutable => |point| page.factory.destroy(point),
+        .generic => group.factory.destroy(self),
+        .mutable => |point| group.factory.destroy(point),
     }
 }
 
@@ -80,8 +81,8 @@ pub fn acquireRef(self: *DOMPointReadOnly) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *DOMPointReadOnly, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *DOMPointReadOnly, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn createBare(x: f64, y: f64, z: f64, w: f64, page: *Page) !*DOMPointReadOnly {
@@ -132,19 +133,6 @@ fn matrixTransform(self: *const DOMPointReadOnly, matrix_: ?Matrix.DOMMatrixInit
         m[3] * x + m[7] * y + m[11] * z + m[15] * w,
         page,
     );
-}
-
-pub fn getX(self: *const DOMPointReadOnly) f64 {
-    return self._x;
-}
-pub fn getY(self: *const DOMPointReadOnly) f64 {
-    return self._y;
-}
-fn getZ(self: *const DOMPointReadOnly) f64 {
-    return self._z;
-}
-fn getW(self: *const DOMPointReadOnly) f64 {
-    return self._w;
 }
 
 pub fn setCoordinate(self: *DOMPointReadOnly, coordinate: Coordinate, value: f64) !void {
@@ -207,10 +195,10 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(DOMPointReadOnly.init, .{});
     pub const fromPoint = bridge.function(DOMPointReadOnly.fromPoint, .{ .static = true });
-    pub const x = bridge.accessor(DOMPointReadOnly.getX, null, .{});
-    pub const y = bridge.accessor(DOMPointReadOnly.getY, null, .{});
-    pub const z = bridge.accessor(DOMPointReadOnly.getZ, null, .{});
-    pub const w = bridge.accessor(DOMPointReadOnly.getW, null, .{});
+    pub const x = bridge.fastAccessor("_x", null);
+    pub const y = bridge.fastAccessor("_y", null);
+    pub const z = bridge.fastAccessor("_z", null);
+    pub const w = bridge.fastAccessor("_w", null);
 
     pub const matrixTransform = bridge.function(DOMPointReadOnly.matrixTransform, .{});
     pub const toJSON = bridge.function(DOMPointReadOnly.toJSON, .{});

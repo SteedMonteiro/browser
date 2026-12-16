@@ -23,10 +23,17 @@
     \\options:
     \\  --advertise-host <HOST>
     \\          The host to advertise, e.g. in the /json/version response. Useful,
-    \\          for example, when --host is 0.0.0.0. CDP and BiDi WebSocket
-    \\          upgrades accept this name as the Host header, alongside IP
-    \\          literals and localhost.
-    \\          Defaults to --host value.
+    \\          for example, when --host is 0.0.0.0. Every request, WebSocket
+    \\          upgrades included, accepts this name as the Host header,
+    \\          alongside IP literals and localhost.
+    \\          Defaults to --host value, or 127.0.0.1 when --host is 0.0.0.0
+    \\          or ::.
+    \\  --cdp-allow-timezone-override
+    \\          Let the CDP command Emulation.setTimezoneOverride change the
+    \\          time zone at runtime. The zone is one per process: an override
+    \\          set on one connection is also seen by the others. Without this flag
+    \\          the command is accepted and ignored; see also --timezone.
+    \\          Defaults to false.
     \\  --cdp-max-connections <INT>
     \\          Maximum number of simultaneous CDP connections.
     \\          Defaults to 16.
@@ -40,12 +47,6 @@
     \\  --cdp-max-pending-connections <INT>
     \\          Maximum pending connections in the accept queue.
     \\          Defaults to 128.
-    \\  --cookie <PATH>
-    \\          Path to a file to load cookies from (read-only). Either a JSON
-    \\          array in the CDP/Puppeteer format, or a Netscape cookie file (the
-    \\          cookies.txt format written by curl and wget). The format is
-    \\          detected from the file's contents.
-    \\          Defaults to no cookie loading.
     \\  --disable-metrics
     \\          Disables the /metrics endpoint (Prometheus text format).
     \\          Defaults to false (the endpoint is exposed).
@@ -76,8 +77,8 @@
     \\          Defaults to none, rejecting any upgrade that sends an Origin.
     \\  --unix-socket <PATH>
     \\          Listen on this Unix-domain socket (mode 0600) instead of TCP.
-    \\          Must be absolute. Cannot be combined with --host, --port or
-    \\          --advertise-host.
+    \\          Must be absolute, without ':'. Cannot be combined with --host,
+    \\          --port or --advertise-host.
     ,
     .fetch =
     \\usage: {0s} fetch <url>... [OPTIONS] [COMMON_OPTIONS]
@@ -86,29 +87,26 @@
     \\than one URL requires --json.
     \\
     \\options:
-    \\  --cookie <PATH>
-    \\          Path to a file to load cookies from (read-only). Either a JSON
-    \\          array in the CDP/Puppeteer format, or a Netscape cookie file (the
-    \\          cookies.txt format written by curl and wget). The format is
-    \\          detected from the file's contents.
-    \\          Defaults to no cookie loading.
-    \\  --cookie-jar <PATH>
-    \\          Path to a JSON file to save cookies to on exit (write-only).
-    \\          Defaults to no cookie saving.
     \\  --dump <DUMP>
     \\          Dumps the document to stdout.
     \\          Defaults to no dump.
     \\          Allowed values:
     \\              html               Serialized HTML of the DOM.
-    \\              markdown           Converts content to Markdown.
+    \\              markdown           Converts content to Markdown. Asks
+    \\                                 the server for markdown first; when
+    \\                                 it sends some, that is dumped as-is
+    \\                                 (logged as "markdown served"). Not
+    \\                                 with --dump-selector, --wait-selector,
+    \\                                 --wait-script or --inject-script,
+    \\                                 which need the DOM.
     \\              pdf                Text-only rendering of the page as a
     \\                                 PDF file (base64 with --json).
-    \\              png                Text-only rendering of the page as a
-    \\                                 PNG image (base64 with --json).
+    \\              png                Rendering of the page as a PNG image
+    \\                                 (base64 with --json); see --png-mode.
     \\              semantic_tree      JSON-serialized semantic tree.
     \\              semantic_tree_text Pruned plain-text semantic tree.
-    \\              structured_data    JSON-LD, OpenGraph, Twitter card, meta
-    \\                                 and link tags as JSON.
+    \\              structured_data    JSON-LD, microdata, OpenGraph, Twitter
+    \\                                 card, meta and link tags as JSON.
     \\  --dump-max-bytes <INT>
     \\          Soft cap on the dumped html or markdown, in bytes. Output is cut
     \\          at a UTF-8 boundary and a '[truncated]' marker is appended.
@@ -145,11 +143,18 @@
     \\          markdown (text/markdown, or text/plain since many servers send
     \\          .md files that way). The alternate's URL is logged; with
     \\          --json, "url" is where the markdown came from. The alternate
-    \\          loads within what is left of --wait-ms. Defaults to false.
+    \\          loads within what is left of --wait-ms. Cannot be combined with
+    \\          --dump-selector. Defaults to false.
     \\  --metrics
     \\          Write metrics (Prometheus text format) to stdout on exit, after
     \\          any --dump output.
     \\          Defaults to false.
+    \\  --png-mode <MODE>
+    \\          How --dump png draws the page. Allowed values:
+    \\              layout    How the layout engine sees the page. Matching the
+    \\                        positions reported by getBoundingClientRect.
+    \\              reader    The page's text in one readable column.
+    \\          Defaults to layout.
     \\  --strip-mode <STRIP>
     \\          Tag group to remove from dump. Can be passed multiple times.
     \\          Defaults to stripping nothing.
@@ -183,14 +188,26 @@
     \\          Wait for an element matching the CSS selector to appear. Checked after
     \\          --wait-until condition is met.
     \\  --wait-until <UNTIL>
-    \\          Wait until the specified event. Checked before other --wait-* options.
-    \\          Defaults to 'load'. If --wait-selector, --wait-script or
-    \\          --wait-script-file specified, defaults to none.
-    \\          Allowed values: "load", "domcontentloaded", "networkalmostidle",
-    \\          "networkidle", "done".
-    \\          'done' waits for full quiescence (no pending scripts or network);
-    \\          pages with constant background activity never reach it and run
-    \\          to --wait-ms.
+    \\          Wait until the specified event. Allowed values:
+    \\              domcontentloaded  The 'DOMContentLoaded' event. Often too early
+    \\                                for content to be reliably loaded. Pairs well
+    \\                                with another --wait-* (e.g. --wait-selector).
+    \\              done              Full quiescence, no pending scripts/network.
+    \\                                Polling, keepalive requests and telemetry can
+    \\                                hold it until --wait-ms.
+    \\              load              The 'load' event.
+    \\              networkalmostidle At most 2 requests in flight for the last
+    \\                                500ms.
+    \\              networkidle       No network activity for the last 500ms.
+    \\              settled           Experimental. Waits for load, then for the
+    \\                                requests and short timers that page-load work
+    \\                                started, ignoring intervals, long timeouts,
+    \\                                idle callbacks and WebSocket traffic.
+    \\                                Resolves at load when load started nothing.
+    \\          Defaults to 'load'.
+    \\          If --wait-selector, --wait-script or --wait-script-file is specified,
+    \\          this step is skipped unless explicitly specified. If both are
+    \\          specified, this step is run first.
     \\  --with-base
     \\          Add a <base> tag in dump.
     \\          Defaults to false.
@@ -209,28 +226,32 @@
     \\          Also run a CDP (WebSocket) server on this port. Cannot be
     \\          combined with --port (they share one network listener).
     \\          Defaults to disabled.
-    \\  --cookie <PATH>
-    \\          Path to a file to load cookies from (read-only). Either a JSON
-    \\          array in the CDP/Puppeteer format, or a Netscape cookie file (the
-    \\          cookies.txt format written by curl and wget). The format is
-    \\          detected from the file's contents.
-    \\          Defaults to no cookie loading.
-    \\  --cookie-jar <PATH>
-    \\          Path to a JSON file to save cookies to on exit (write-only).
-    \\          Defaults to no cookie saving.
     \\  --host <HOST>
     \\          Host to bind when --port is set (e.g. 0.0.0.0 for all interfaces).
     \\          Defaults to "127.0.0.1".
     \\  --http-session-timeout <INT>
     \\          Seconds before an idle HTTP session (--port) is closed. A later
     \\          request with its Mcp-Session-Id gets 404, so the client starts
-    \\          a new session. The default session is never closed.
+    \\          a new session. The default session is never closed; only its
+    \\          pages are, and it keeps its cookies.
     \\          Defaults to 0, which disables it (sessions live until closed).
+    \\  --list-tools
+    \\          Print every tool name, comma-separated as --tools takes them,
+    \\          and exit.
     \\  --port <INT>
     \\          Serve MCP over HTTP on this port instead of stdio. Clients POST
     \\          JSON-RPC to /mcp; route requests to a session with the
     \\          Mcp-Session-Id header.
     \\          Defaults to stdio (no HTTP server).
+    \\  --tools <NAME>
+    \\          Expose only this tool. Can be passed multiple times, and each
+    \\          value can be a comma-separated list, e.g. --tools goto,tree,click.
+    \\          The others are neither listed nor callable, which keeps their
+    \\          definitions out of the client's context. It is not a sandbox:
+    \\          a listed tool keeps its full reach (run and waitForScript
+    \\          execute scripts, markdown takes a url), and resources are
+    \\          unaffected. See --list-tools for the names.
+    \\          Defaults to every tool.
     ,
     .agent =
     \\agent command
@@ -327,7 +348,10 @@
     \\          Synthesize a replayable .js script from the --task run and write
     \\          it to PATH, instead of printing the answer. Replay it later with
     \\          `run PATH` (no LLM calls). Overwrites PATH if it exists.
-    \\          Requires --task.
+    \\          A script that only reads pages (no clicks, key presses, page
+    \\          JavaScript, logins or files written) is replayed once first; if
+    \\          it fails or returns nothing, the model fixes it against the page
+    \\          the replay ended on. Requires --task.
     \\  --search-engine <ENGINE>
     \\          Which web search API the `search` tool uses. Default: auto,
     \\          which takes the first with a key in the environment, in the
@@ -340,6 +364,10 @@
     \\           One-shot mode: run a single user turn, print the final answer
     \\           to stdout, and exit. Conflicts with the positional script. With
     \\           --save, the answer is suppressed and a script is written instead.
+    \\  --temperature <FLOAT>
+    \\          Sampling temperature for each model request (e.g. 0.1). Ignored
+    \\          by Anthropic; OpenAI reasoning models only accept 1. Without
+    \\          it, the provider's default applies.
     \\  --trace <PATH>
     \\          Write one JSON line per step to PATH: each model call (latency,
     \\          input, cached and output tokens) and each tool call (arguments,
@@ -465,10 +493,14 @@
     \\          Path to a file to load cookies from (read-only). Either a JSON
     \\          array in the CDP/Puppeteer format, or a Netscape cookie file (the
     \\          cookies.txt format written by curl and wget). The format is
-    \\          detected from the file's contents.
+    \\          detected from the file's contents. mcp loads them into its
+    \\          default session only.
     \\          Defaults to no cookie loading.
     \\  --cookie-jar <PATH>
     \\          Path to a JSON file to save cookies to on exit (write-only).
+    \\          serve saves them when a CDP browser context closes instead;
+    \\          with several clients, the last to close wins. mcp saves its
+    \\          default session only.
     \\          Defaults to no cookie saving.
     \\  --cors-store-entry-limit <INT>
     \\          Maximum number of entries kept in the CorsStore. 0 means no limit.
@@ -482,11 +514,36 @@
     \\          Enable an experimental, unstable feature. Can be passed multiple times.
     \\          Behavior may change or be removed without notice.
     \\          Defaults to none enabled.
+    \\             animation     Fire animationstart, animationend and
+    \\                           animationcancel for CSS animations, for pages
+    \\                           that wait on them. Initial implementation can
+    \\                           be CPU-heavy.
+    \\             privatecache  Let the HTTP cache (--http-cache-dir) act as a
+    \\                           private cache: it also stores responses with a
+    \\                           Set-Cookie header (removing the header),
+    \\                           responses marked Cache-Control: private, and
+    \\                           responses to requests with an Authorization
+    \\                           header. Runs without this feature ignore those
+    \\                           entries. The cache and the cookie store have
+    \\                           different lifetimes and are shared
+    \\                           differently, so a cached response without its
+    \\                           Set-Cookie can make later requests fail.
+    \\             sharedbrowser serve only: every CDP connection joins one
+    \\                           browser instead of getting its own. When
+    \\                           the first connection, the one that started
+    \\                           the browser, ends, the others are closed.
+    \\             webgl         getContext returns a WebGL context that draws
+    \\                           nothing, instead of null. Renderers without a
+    \\                           fallback (Compose for Web) then run, and their
+    \\                           accessibility tree holds the page's content.
     \\  --load-resources <RESOURCE>
     \\          Sub-resource to actually request. Can be passed multiple times.
     \\          Defaults to stylesheet for mcp and agent, and to none of them
     \\          otherwise. Passing it replaces the default.
     \\          Allowed values:
+    \\             beacon      Send navigator.sendBeacon requests. Page navigation
+    \\                         cancels inflight beacons.
+    \\
     \\             iframe      When enabled, <iframe> elements are fully loaded.
     \\
     \\             image       <img> sources, so that load/error reflects the real
@@ -494,6 +551,12 @@
     \\                         first 16KB is read, for naturalWidth and
     \\                         naturalHeight (PNG, GIF, JPEG and WebP; 0 for
     \\                         other formats). Delays the window load event.
+    \\
+    \\             media       <audio> and <video> sources, so that error and the
+    \\                         load events reflect the real HTTP status, and
+    \\                         duration when possible. Nothing is decoded: at most
+    \\                         two 16KB ranges are read. Delays the window load
+    \\                         event.
     \\
     \\             stylesheet  Fetch external <link rel=stylesheet> resources so
     \\                         their rules contribute to computed styles (and
@@ -525,7 +588,7 @@
     \\          libcurl's CURLOPT_SSL_EC_CURVES.
     \\  --http-debug
     \\          Enables libcurl verbose output. Output written directly to stderr
-    \\          by licurl and does not follow the configured log format.
+    \\          by libcurl and does not follow the configured log format.
     \\          Defaults to off (not set).
     \\  --http-header <HEADER>
     \\          Extra custom header added to every outgoing HTTP request, including redirections,
@@ -536,8 +599,10 @@
     \\          perfectly well what you are doing.
     \\          Script set headers via CDP or JS can't override a CLI set header.
     \\  --http-max-concurrent <INT>
-    \\          Maximum number of concurrent HTTP requests.
-    \\          Defaults to 40.
+    \\          Maximum number of concurrent HTTP requests, shared by every
+    \\          session.
+    \\          Defaults to 40. For serve, defaults to 8 per
+    \\          --cdp-max-connections with a min of 40 and a max of 256.
     \\  --http-max-host-open <INT>
     \\          Maximum open connections to a given host:port.
     \\          Defaults to 6.
@@ -625,10 +690,29 @@
     \\          Unsupported escape hatch: V8 does not validate flags against the
     \\          prebuilt snapshot, so an incompatible flag can misbehave or
     \\          crash at any point.
+    \\  --v8-gc-auto-min-mb <INT>
+    \\          V8 heap size, in megabytes, below which V8 does not start a full
+    \\          garbage collection on its own. When set to 0, V8 will base the
+    \\          value on what survived the last GC. Higher values typically cost
+    \\          more memory but less CPU.
+    \\          Defaults to 32, 0 keeps the V8 default.
+    \\  --v8-gc-request-min-mb <INT>
+    \\          Heap size, in megabytes, below which cleanup events (e.g.
+    \\          page teardown) do not notify V8 of memory pressure. Low numbers
+    \\          typically cost more CPU but can help keep memory usage down.
+    \\          Defaults to 1 (1MiB) in serve (CDP), mcp and agent mode.
+    \\          V8 GC hints are disabled by default with fetch.
     \\  --v8-max-heap-mb <INT>
     \\          Maximum V8 heap size in megabytes, per browser instance. Values
     \\          below ~16 are clamped by V8 and all behave the same.
     \\          Defaults to the V8 default (based on available memory).
+    \\  --v8-maglev-invocation-count <INT>
+    \\          Roughly equal to the number of calls after which V8 compiles a
+    \\          function with Maglev (its optimizing compiler). Chrome defaults
+    \\          to 400, but it expects free CPU cores and having tabs open for hours.
+    \\          For a short lived page, the cost of compiling generally adds more
+    \\          CPU cost than it saves.
+    \\          Defaults to 2000.
     \\  --watchdog-ms <INT>
     \\          Terminates JavaScript when the browser stalls — stays busy for
     \\          this long without returning to its network poll (e.g. a page
@@ -638,6 +722,9 @@
     \\          Defaults to [a very generous] 30000, disable by setting to 0.
     \\  --web-bot-auth-domain <DOMAIN>
     \\          Your domain, e.g. yourdomain.com.
+    \\          Sends Signature-Agent: "https://<DOMAIN>". The key directory
+    \\          is served at /.well-known/http-message-signatures-directory
+    \\          on that origin.
     \\  --web-bot-auth-key-file <PATH>
     \\          Path to the Ed25519 private key PEM file.
     \\  --web-bot-auth-keyid <STRING>

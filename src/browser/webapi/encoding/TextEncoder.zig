@@ -19,10 +19,9 @@
 const js = @import("../../js/js.zig");
 
 const TextEncoder = @This();
-_pad: bool = false,
 
-pub fn init() TextEncoder {
-    return .{};
+fn init() js.NoIdentity(TextEncoder) {
+    return .fresh;
 }
 
 pub fn encode(_: *const TextEncoder, v_: ?js.Value, exec: *const js.Execution) !js.Value {
@@ -31,9 +30,9 @@ pub fn encode(_: *const TextEncoder, v_: ?js.Value, exec: *const js.Execution) !
     // The input is an optional USVString defaulting to "": undefined is the
     // default, anything else (null included) is stringified.
     const source = blk: {
-        const v = v_ orelse break :blk local.newString("");
+        const v = v_ orelse break :blk try local.newString("");
         if (v.isUndefined()) {
-            break :blk local.newString("");
+            break :blk try local.newString("");
         }
         break :blk try v.toString();
     };
@@ -53,7 +52,7 @@ pub const EncodeIntoResult = struct {
     written: usize,
 };
 
-pub fn encodeInto(_: *const TextEncoder, source_: js.Value, destination_: js.Value) !EncodeIntoResult {
+fn encodeInto(_: *const TextEncoder, source_: js.Value, destination_: js.Value) !EncodeIntoResult {
     // The source is a USVString, so anything is stringified, as encode does.
     // Binding it as a []const u8 would instead hand us the raw bytes of a
     // typed array, which could even alias the destination.
@@ -62,7 +61,7 @@ pub fn encodeInto(_: *const TextEncoder, source_: js.Value, destination_: js.Val
     if (!destination_.isUint8Array()) {
         return error.InvalidArgument;
     }
-    const dest = try destination_.toZig([]u8);
+    const dest = (try destination_.toZig(js.AllowSharedBufferSource)).bytes();
 
     // V8 encodes straight into the destination, never writing a partial
     // sequence, and replaces lone surrogates as the USVString conversion would.
@@ -79,6 +78,7 @@ pub const JsApi = struct {
         pub const name = "TextEncoder";
         pub var class_id: bridge.ClassId = undefined;
         pub const empty_with_no_proto = true;
+        pub const optional_identity = true;
     };
 
     pub const constructor = bridge.constructor(TextEncoder.init, .{});

@@ -24,7 +24,6 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const JS = @import("../js/js.zig");
-const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
 const Parser = @import("../parser/Parser.zig");
 
@@ -87,6 +86,13 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         namespace,
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("s"), ._tag = .s },
+                    ),
+                    'u' => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("u"), ._tag = .u },
                     ),
                     else => {},
                 },
@@ -217,6 +223,34 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{},
                     ),
+                    asUint("rb") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("rb"), ._tag = .rb },
+                    ),
+                    asUint("rp") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("rp"), ._tag = .rp },
+                    ),
+                    asUint("rt") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("rt"), ._tag = .rt },
+                    ),
+                    asUint("tt") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("tt"), ._tag = .tt },
+                    ),
                     else => {},
                 },
                 3 => switch (@as(u24, @bitCast(name[0..3].*))) {
@@ -303,6 +337,55 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         namespace,
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("dfn"), ._tag = .dfn },
+                    ),
+                    asUint("bdi") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("bdi"), ._tag = .bdi },
+                    ),
+                    asUint("bdo") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("bdo"), ._tag = .bdo },
+                    ),
+                    asUint("big") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("big"), ._tag = .big },
+                    ),
+                    asUint("kbd") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("kbd"), ._tag = .kbd },
+                    ),
+                    asUint("rtc") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("rtc"), ._tag = .rtc },
+                    ),
+                    asUint("var") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("var"), ._tag = .@"var" },
+                    ),
+                    asUint("wbr") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("wbr"), ._tag = .wbr },
                     ),
                     else => {},
                 },
@@ -444,6 +527,48 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{},
                     ),
+                    asUint("abbr") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("abbr"), ._tag = .abbr },
+                    ),
+                    asUint("cite") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("cite"), ._tag = .cite },
+                    ),
+                    asUint("mark") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("mark"), ._tag = .mark },
+                    ),
+                    asUint("nobr") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("nobr"), ._tag = .nobr },
+                    ),
+                    asUint("ruby") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("ruby"), ._tag = .ruby },
+                    ),
+                    asUint("samp") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("samp"), ._tag = .samp },
+                    ),
                     else => {},
                 },
                 5 => switch (@as(u40, @bitCast(name[0..5].*))) {
@@ -464,6 +589,13 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                     asUint("title") => return createHtmlElementT(
                         document,
                         Element.Html.Title,
+                        namespace,
+                        attribute_iterator,
+                        .{},
+                    ),
+                    asUint("frame") => return createHtmlElementT(
+                        document,
+                        Element.Html.FrameElement,
                         namespace,
                         attribute_iterator,
                         .{},
@@ -557,6 +689,13 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{},
                     ),
+                    asUint("small") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("small"), ._tag = .small },
+                    ),
                     else => {},
                 },
                 6 => switch (@as(u48, @bitCast(name[0..6].*))) {
@@ -565,7 +704,7 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         Element.Html.Script,
                         namespace,
                         attribute_iterator,
-                        .{},
+                        .{ ._parser_inserted = from_parser, ._force_async = !from_parser },
                     ),
                     asUint("button") => return createHtmlElementT(
                         document,
@@ -672,6 +811,27 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("hgroup"), ._tag = .hgroup },
                     ),
+                    asUint("center") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("center"), ._tag = .center },
+                    ),
+                    asUint("search") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("search"), ._tag = .search },
+                    ),
+                    asUint("strike") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("strike"), ._tag = .strike },
+                    ),
                     else => {},
                 },
                 7 => switch (@as(u56, @bitCast(name[0..7].*))) {
@@ -730,6 +890,20 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         namespace,
                         attribute_iterator,
                         .{},
+                    ),
+                    asUint("acronym") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("acronym"), ._tag = .acronym },
+                    ),
+                    asUint("noembed") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("noembed"), ._tag = .noembed },
                     ),
                     else => {},
                 },
@@ -802,6 +976,30 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("noscript"), ._tag = .noscript },
                     ),
+                    asUint("basefont") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("basefont"), ._tag = .basefont },
+                    ),
+                    asUint("noframes") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("noframes"), ._tag = .noframes },
+                    ),
+                    else => {},
+                },
+                9 => switch (@as(u72, @bitCast(name[0..9].*))) {
+                    asUint("plaintext") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("plaintext"), ._tag = .plaintext },
+                    ),
                     else => {},
                 },
                 10 => switch (@as(u80, @bitCast(name[0..10].*))) {
@@ -811,6 +1009,13 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         namespace,
                         attribute_iterator,
                         .{ ._tag_name = comptime .wrap("blockquote"), ._tag = .blockquote },
+                    ),
+                    asUint("figcaption") => return createHtmlElementT(
+                        document,
+                        Element.Html.Generic,
+                        namespace,
+                        attribute_iterator,
+                        .{ ._tag_name = comptime .wrap("figcaption"), ._tag = .figcaption },
                     ),
                     else => {},
                 },
@@ -1005,9 +1210,9 @@ fn constructForToken(frame: *Frame, definition: *CustomElementDefinition, tag_na
     const object = ls.toLocal(definition.constructor).newInstanceThrow() catch |err| {
         if (err != error.ExecutionTerminated) {
             log.debug(.js, "custom element constructor", .{ .name = name, .err = err, .type = frame._type, .url = frame.url });
-            if (try_catch.exceptionValue()) |exc| {
+            if (try_catch.thrown()) |thrown| {
                 // Spec: report the exception
-                frame.window.reportError(exc, frame) catch {};
+                frame.window.reportException(thrown, frame) catch {};
             }
         }
         return err;
@@ -1059,13 +1264,13 @@ fn createHtmlElementT(document: *const Node.Document, comptime E: type, namespac
     const html_element_ptr = try frame._factory.htmlElement(document, html_element);
     const element = html_element_ptr.asElement();
     element._namespace = namespace;
-    element._attributes.normalize = namespace == .html;
+    element._attributes._bits.normalize = namespace == .html;
     try populateElementAttributes(frame, element, attribute_iterator);
 
     // Check for customized built-in element via "is" attribute. A document
     // without a browsing context has no registry.
     if (document._frame != null) {
-        try Element.Html.Custom.checkAndAttachBuiltIn(element, frame);
+        try Element.Html.Custom.initBuiltIn(element, frame);
     }
 
     const node = element.asNode();
@@ -1088,7 +1293,12 @@ fn createHtmlMediaElementT(document: *const Node.Document, comptime E: type, nam
     const element = media_element.asElement();
     element._namespace = namespace;
     try populateElementAttributes(frame, element, attribute_iterator);
-    return element.asNode();
+    if (document._frame != null) {
+        try Element.Html.Custom.initBuiltIn(element, frame);
+    }
+    const node = element.asNode();
+    try Element.Html.Media.Build.created(node, frame);
+    return node;
 }
 
 fn createSvgElementT(document: *const Node.Document, comptime E: type, tag_name: []const u8, attribute_iterator: anytype, svg_element: E) !*Node {
@@ -1099,17 +1309,17 @@ fn createSvgElementT(document: *const Node.Document, comptime E: type, tag_name:
 
 fn initSvgElement(frame: *Frame, element: *Element, attribute_iterator: anytype) !*Node {
     element._namespace = .svg;
-    element._attributes.normalize = false;
+    element._attributes._bits.normalize = false;
     try populateElementAttributes(frame, element, attribute_iterator);
     return element.asNode();
 }
 
-// Allocation and scratch for nodes of `document`: its frame's, or the page's
-// root frame's for a document without a browsing context. Anything that
-// depends on the browsing context itself goes through `document._frame` and is
-// skipped when that is null.
+// Allocation and scratch for nodes of `document`: its frame's, or the root
+// frame of a Page of its group for a document without a browsing context.
+// Anything that depends on the browsing context itself goes through
+// `document._frame` and is skipped when that is null.
 fn frameOf(document: *const Node.Document) *Frame {
-    return document._frame orelse &document._page.frame;
+    return document._frame orelse &document._page_group.firstPage().frame;
 }
 
 fn populateElementAttributes(frame: *Frame, element: *Element, list: anytype) !void {
@@ -1174,18 +1384,11 @@ fn parserAttributeName(frame: *Frame, qname: Parser.QualName) ![]const u8 {
 // registry by function identity and allocate a detached Custom element with
 // the registered tag name.
 pub fn constructCustomElement(frame: *Frame, new_target: JS.Function) !*Element {
-    var it = frame.window._custom_elements._definitions.iterator();
-    const definition = while (it.next()) |entry| {
-        if (entry.value_ptr.*.constructor.isEqual(new_target)) {
-            break entry.value_ptr.*;
-        }
-    } else return error.IllegalConstructor;
+    const definition = findDefinition(frame, new_target) orelse return error.IllegalConstructor;
 
-    // Customized built-ins (`class Foo extends HTMLDivElement`, etc.) would
-    // need to allocate the extended HTML type rather than Custom. Not yet
-    // supported via direct `new` — upgrade path still works for those.
-    if (definition.isCustomizedBuiltIn()) {
-        return error.IllegalConstructor;
+    // `class extends HTMLElement`, defined with `{extends: "abbr"}`.
+    if (definition.extends) |tag| {
+        return createCustomizedBuiltIn(frame, definition, tag, Element.Html.Generic);
     }
 
     const tag_name = try String.init(frame.page_arena, definition.name, .{});
@@ -1197,6 +1400,48 @@ pub fn constructCustomElement(frame: *Frame, new_target: JS.Function) !*Element 
     if (definition.form_associated) {
         try element.is(Element.Html.Custom).?.registerFormAssociated(frame);
     }
+    return element;
+}
+
+// class MyButton extends HTMLButtonElement
+// new MyButton() <- this
+// (only valid when defined with {extends: "button"})`
+// `Interface` is the builtin whose constructor  super() reached.
+pub fn constructCustomizedBuiltIn(frame: *Frame, new_target: JS.Function, comptime Interface: type) !*Element {
+    const definition = findDefinition(frame, new_target) orelse return error.IllegalConstructor;
+    // An autonomous definition has to extend HTMLElement itself.
+    const tag = definition.extends orelse return error.TypeError;
+    return createCustomizedBuiltIn(frame, definition, tag, Interface);
+}
+
+fn findDefinition(frame: *Frame, new_target: JS.Function) ?*CustomElementDefinition {
+    var it = frame.window._custom_elements._definitions.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.*.constructor.isEqual(new_target)) {
+            return entry.value_ptr.*;
+        }
+    }
+    return null;
+}
+
+fn createCustomizedBuiltIn(frame: *Frame, definition: *CustomElementDefinition, tag: Element.Tag, comptime Interface: type) !*Element {
+    // An interface with subtypes (HTMLMediaElement) is no element's own.
+    if (comptime @hasField(Interface, "_type")) {
+        return error.TypeError;
+    }
+    const node = try createElementNS(frame.document, .html, @tagName(tag), null);
+    const element = node.as(Element);
+    // `extends` has to name an element of the interface super() reached.
+    const matches = if (comptime Interface.Proto == Element.Html)
+        element.is(Interface) != null
+    else if (element.is(Interface.Proto)) |parent|
+        parent.is(Interface) != null
+    else
+        false;
+    if (!matches) {
+        return error.TypeError;
+    }
+    try frame.setCustomizedBuiltInDefinition(element, definition);
     return element;
 }
 

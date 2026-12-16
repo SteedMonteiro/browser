@@ -23,10 +23,12 @@ const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const Factory = @import("../../Factory.zig");
 const StyleManager = @import("../../StyleManager.zig");
+const text_measure = @import("../../text_measure.zig");
 
 const Node = @import("../Node.zig");
 const Window = @import("../Window.zig");
 const Element = @import("../Element.zig");
+const DOMStringMap = @import("DOMStringMap.zig");
 const EventTarget = @import("../EventTarget.zig");
 const ElementInternals = @import("../ElementInternals.zig");
 const global_event_handlers = @import("../global_event_handlers.zig");
@@ -52,6 +54,7 @@ pub const Embed = @import("html/Embed.zig");
 pub const FieldSet = @import("html/FieldSet.zig");
 pub const Font = @import("html/Font.zig");
 pub const Form = @import("html/Form.zig");
+pub const FrameElement = @import("html/FrameElement.zig");
 pub const FrameSet = @import("html/FrameSet.zig");
 pub const Generic = @import("html/Generic.zig");
 pub const Head = @import("html/Head.zig");
@@ -102,15 +105,17 @@ pub const Track = @import("html/Track.zig");
 pub const UL = @import("html/UL.zig");
 pub const Unknown = @import("html/Unknown.zig");
 
-const log = lp.log;
 const TextTransform = StyleManager.TextTransform;
 
 const HtmlElement = @This();
 
 pub const Proto = Element;
 
+// At 1 byte, we fit in the Element's padding, where a chain slot of our own
+// costs most html elements 8 bytes.
+pub const embedded_in_proto = "_html";
+
 _type: Type,
-_proto_canary: if (lp.IS_DEBUG) *Element else void = undefined,
 
 // Special constructor for custom elements (autonomous, `extends HTMLElement`).
 // Two paths:
@@ -129,17 +134,25 @@ pub fn construct(new_target: js.Function, frame: *Frame) !*Element {
     return Frame.node_factory.constructCustomElement(frame, new_target);
 }
 
-// Shared constructor callback for builtin html element interfaces. These types
-// cannot be instantinated (e.g. new HTMLDivElement), but a custom element can
-// be extended, so super() has to create them. All of these types have their
-// constructors routed here.
-pub fn upgradeConstruct(frame: *Frame) !*Element {
-    const node = frame._upgrading_element orelse return error.TypeError;
-    if (frame._upgrading_consumed) {
-        return error.TypeError;
-    }
-    frame._upgrading_consumed = true;
-    return node.is(Element) orelse return error.TypeError;
+// Constructor of a builtin html element interface (HTMLDivElement, ...).
+// `new HTMLDivElement()` is illegal, but a customized built-in extends one, so
+// super() has to create the element. Each interface gets its own instance,
+// so the direct path knows which interface super() reached.
+pub fn BuiltinConstructor(comptime Interface: type) type {
+    return struct {
+        pub const constructor = js.Bridge(Interface).constructor(builtinConstruct, .{ .new_target = true });
+
+        fn builtinConstruct(new_target: js.Function, frame: *Frame) !*Element {
+            if (frame._upgrading_element) |node| {
+                if (frame._upgrading_consumed) {
+                    return error.TypeError;
+                }
+                frame._upgrading_consumed = true;
+                return node.is(Element) orelse return error.TypeError;
+            }
+            return Frame.node_factory.constructCustomizedBuiltIn(frame, new_target, Interface);
+        }
+    };
 }
 
 fn attachInternals(self: *HtmlElement, frame: *Frame) !*ElementInternals {
@@ -153,75 +166,79 @@ fn attachInternals(self: *HtmlElement, frame: *Frame) !*ElementInternals {
     return internals;
 }
 
+// A type with a single tag shares the tag's value, so Element.getTag is a
+// cast. Types shared by several tags keep theirs on the subtype and come
+// after every tag.
 pub const Type = enum(u8) {
-    anchor,
-    area,
-    base,
-    body,
-    br,
-    button,
-    canvas,
-    custom,
-    data,
-    datalist,
-    details,
-    dialog,
-    directory,
-    div,
-    dl,
-    embed,
-    fieldset,
-    font,
-    form,
-    frameset,
-    generic,
+    anchor = @backingInt(Element.Tag.a),
+    area = @backingInt(Element.Tag.area),
+    base = @backingInt(Element.Tag.base),
+    body = @backingInt(Element.Tag.body),
+    br = @backingInt(Element.Tag.br),
+    button = @backingInt(Element.Tag.button),
+    canvas = @backingInt(Element.Tag.canvas),
+    custom = @backingInt(Element.Tag.custom),
+    data = @backingInt(Element.Tag.data),
+    datalist = @backingInt(Element.Tag.datalist),
+    details = @backingInt(Element.Tag.details),
+    dialog = @backingInt(Element.Tag.dialog),
+    directory = @backingInt(Element.Tag.dir),
+    div = @backingInt(Element.Tag.div),
+    dl = @backingInt(Element.Tag.dl),
+    embed = @backingInt(Element.Tag.embed),
+    fieldset = @backingInt(Element.Tag.fieldset),
+    font = @backingInt(Element.Tag.font),
+    form = @backingInt(Element.Tag.form),
+    frame = @backingInt(Element.Tag.frame),
+    frameset = @backingInt(Element.Tag.frameset),
+    head = @backingInt(Element.Tag.head),
+    html = @backingInt(Element.Tag.html),
+    hr = @backingInt(Element.Tag.hr),
+    img = @backingInt(Element.Tag.img),
+    iframe = @backingInt(Element.Tag.iframe),
+    input = @backingInt(Element.Tag.input),
+    label = @backingInt(Element.Tag.label),
+    legend = @backingInt(Element.Tag.legend),
+    li = @backingInt(Element.Tag.li),
+    link = @backingInt(Element.Tag.link),
+    map = @backingInt(Element.Tag.map),
+    marquee = @backingInt(Element.Tag.marquee),
+    meta = @backingInt(Element.Tag.meta),
+    meter = @backingInt(Element.Tag.meter),
+    object = @backingInt(Element.Tag.object),
+    ol = @backingInt(Element.Tag.ol),
+    optgroup = @backingInt(Element.Tag.optgroup),
+    option = @backingInt(Element.Tag.option),
+    output = @backingInt(Element.Tag.output),
+    p = @backingInt(Element.Tag.p),
+    picture = @backingInt(Element.Tag.picture),
+    param = @backingInt(Element.Tag.param),
+    pre = @backingInt(Element.Tag.pre),
+    progress = @backingInt(Element.Tag.progress),
+    script = @backingInt(Element.Tag.script),
+    select = @backingInt(Element.Tag.select),
+    slot = @backingInt(Element.Tag.slot),
+    source = @backingInt(Element.Tag.source),
+    span = @backingInt(Element.Tag.span),
+    style = @backingInt(Element.Tag.style),
+    table = @backingInt(Element.Tag.table),
+    table_caption = @backingInt(Element.Tag.caption),
+    table_row = @backingInt(Element.Tag.tr),
+    template = @backingInt(Element.Tag.template),
+    textarea = @backingInt(Element.Tag.textarea),
+    time = @backingInt(Element.Tag.time),
+    title = @backingInt(Element.Tag.title),
+    track = @backingInt(Element.Tag.track),
+    ul = @backingInt(Element.Tag.ul),
+    unknown = @backingInt(Element.Tag.unknown),
+    generic = Element.tag_count,
     heading,
-    head,
-    html,
-    hr,
-    img,
-    iframe,
-    input,
-    label,
-    legend,
-    li,
-    link,
-    map,
-    marquee,
     media,
-    meta,
-    meter,
     mod,
-    object,
-    ol,
-    optgroup,
-    option,
-    output,
-    p,
-    picture,
-    param,
-    pre,
-    progress,
     quote,
-    script,
-    select,
-    slot,
-    source,
-    span,
-    style,
-    table,
-    table_caption,
     table_cell,
     table_col,
-    table_row,
     table_section,
-    template,
-    textarea,
-    time,
-    title,
-    track,
-    ul,
-    unknown,
 };
 
 pub fn Subtype(comptime tag: Type) type {
@@ -245,6 +262,7 @@ pub fn Subtype(comptime tag: Type) type {
         .fieldset => FieldSet,
         .font => Font,
         .form => Form,
+        .frame => FrameElement,
         .frameset => FrameSet,
         .generic => Generic,
         .heading => Heading,
@@ -333,34 +351,47 @@ pub fn asEventTarget(self: *HtmlElement) *@import("../EventTarget.zig") {
 }
 
 pub fn getInnerText(self: *HtmlElement, writer: *std.Io.Writer, frame: *Frame) !void {
+    return self.getRenderedText(writer, frame, .inner_text);
+}
+
+const RenderedTextMode = enum { inner_text, webdriver };
+
+pub fn getRenderedText(self: *HtmlElement, writer: *std.Io.Writer, frame: *Frame, mode: RenderedTextMode) !void {
     const el = self.asElement();
     // An element that isn't being rendered returns its text content
     const owner = el.ownerFrame(frame) orelse return self.asNode().getTextContent(writer);
     const style_manager = &owner._style_manager;
-    if (self.asNode().isConnected() == false or style_manager.isHidden(el, .{})) {
+    if (self.asNode().isConnected() == false) {
+        return self.asNode().getTextContent(writer);
+    }
+    if (style_manager.contentSkip(el) != .no) {
+        // content-visibility's skipped contents are rendered but not shown.
+        return;
+    }
+    if (style_manager.isHidden(el, .{})) {
         return self.asNode().getTextContent(writer);
     }
 
-    const tag = el.getTag();
-    switch (innerTextDisplay(self, tag)) {
-        .skip, .replaced => return,
+    switch (innerTextDisplay(self, style_manager.usedBox(el), mode)) {
+        .skip, .replaced, .replaced_block => return,
         else => {},
     }
 
     var state = InnerTextState{
         .writer = writer,
+        .mode = mode,
         .scratch = .init(frame.local_arena),
         .style_manager = style_manager,
-        .preserve = tag == .pre,
+        .white_space = style_manager.whiteSpace(el),
         .transform = style_manager.textTransform(el),
     };
     defer state.scratch.deinit();
-    try self.collectInnerText(&state);
+    try self.collectInnerText(&state, false);
 }
 
 pub fn setInnerText(self: *HtmlElement, text: []const u8, frame: *Frame) !void {
     const items = try renderedTextFragment(self.asNode().getDocument(frame), text, frame);
-    try self.asElement().replaceChildren(items, frame);
+    try self.asElement().replaceChildren(.init(items), frame);
 }
 
 pub fn setOuterText(self: *HtmlElement, text: []const u8, frame: *Frame) !void {
@@ -382,7 +413,7 @@ pub fn setOuterText(self: *HtmlElement, text: []const u8, frame: *Frame) !void {
         // node so surrounding text can merge with it.
         items = &.{.{ .text = "" }};
     }
-    try el.replaceWith(items, frame);
+    try el.replaceWith(.init(items), frame);
 
     // Merge with the immediately neighbouring Text nodes (only those two; the
     // tree is not fully normalised, per spec).
@@ -424,15 +455,7 @@ pub fn click(self: *HtmlElement, frame: *Frame) !void {
         .pointerId = -1,
     }, frame)).asEvent();
 
-    if (!try frame._event_manager.dispatchCancelable(self.asEventTarget(), event)) {
-        // toggle the popover_target
-        const explicit: ?*Element = switch (self._type) {
-            .button => self.subtype(Button)._popover_target,
-            .input => self.subtype(Input)._popover_target,
-            else => null,
-        };
-        try popover.runInvokerActivation(self, explicit, frame);
-    }
+    try frame._event_manager.dispatch(self.asEventTarget(), event);
 }
 
 // TODO: Per spec, hidden is a tristate: true | false | "until-found".
@@ -481,6 +504,28 @@ pub fn getTranslate(self: *HtmlElement) bool {
 
 pub fn setTranslate(self: *HtmlElement, translate: bool, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("translate"), .wrap(if (translate) "yes" else "no"), frame);
+}
+
+// spellcheck="true"/"" enables checking, "false" disables it, anything else
+// (or no attribute) inherits from the parent. The default is UA-defined:
+// Chrome checks everything.
+pub fn getSpellcheck(self: *HtmlElement) bool {
+    var node: ?*Node = self.asElement().asNode();
+    while (node) |n| : (node = n.parentNode()) {
+        const el = n.is(Element) orelse continue;
+        const value = el.getAttributeSafe(comptime .wrap("spellcheck")) orelse continue;
+        if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true")) {
+            return true;
+        }
+        if (std.ascii.eqlIgnoreCase(value, "false")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn setSpellcheck(self: *HtmlElement, spellcheck: bool, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(comptime .wrap("spellcheck"), .wrap(if (spellcheck) "true" else "false"), frame);
 }
 
 // The draggable IDL attribute reflects the enumerated content attribute:
@@ -612,7 +657,8 @@ pub fn setTitle(self: *HtmlElement, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("title"), .wrap(value), frame);
 }
 
-/// Reflects the attribute; invalid or missing values inherit editability.
+/// Reflects the attribute only; `isContentEditable` gives the state the
+/// element ends up with (see Element.isEditable).
 pub fn getContentEditable(self: *HtmlElement) []const u8 {
     const raw = self.asElement().getAttributeInterned("contenteditable") orelse return "inherit";
     if (raw.len == 0 or std.ascii.eqlIgnoreCase(raw, "true")) return "true";
@@ -672,6 +718,7 @@ pub fn parseInteger(input: []const u8) ?i32 {
 }
 
 const InnerTextState = struct {
+    mode: RenderedTextMode,
     writer: *std.Io.Writer,
 
     scratch: std.Io.Writer.Allocating,
@@ -695,11 +742,21 @@ const InnerTextState = struct {
     // Trim leading whitespace of the next text run.
     trim_left: bool = true,
 
-    // preserve whitespace (pre tag, in the future white-space: pre)
-    preserve: bool = false,
+    // computed white-space: spaces kept (pre, pre-wrap, break-spaces), or
+    // only newlines (pre-line)
+    white_space: text_measure.WhiteSpace = .{},
 
     // text-transform of the element whose text is being written
     transform: TextTransform = .none,
+
+    // The output so far ends inside a word, so `capitalize` leaves the next
+    // letter as is.
+    in_word: bool = false,
+
+    // A row of the current table has been written, so the next one is
+    // preceded by a newline. Kept per table rather than per row group, so the
+    // rows of <thead>, <tbody> and <tfoot> are separated from each other too.
+    saw_row: bool = false,
 
     fn requireBreaks(self: *InnerTextState, n: u8) void {
         if (n > self.pending_breaks) {
@@ -720,6 +777,7 @@ const InnerTextState = struct {
         // A block boundary trims the whitespace on either side of it.
         self.pre_w = false;
         self.trim_left = true;
+        self.in_word = false;
     }
 
     // Emit a literal separator (table cell tab / row newline).
@@ -729,14 +787,21 @@ const InnerTextState = struct {
         self.wrote_any = true;
         self.pre_w = false;
         self.trim_left = true;
+        self.in_word = false;
     }
 };
 
 const ChildFilter = enum { none, select, optgroup };
 
-fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Error!void {
+// A row group passes its table's row count through to its rows.
+fn collectInnerText(self: *HtmlElement, state: *InnerTextState, row_group: bool) std.Io.Writer.Error!void {
     const el = self.asElement();
     const self_tag = el.getTag();
+
+    if (state.style_manager.contentSkip(el) == .contents) {
+        // content-visibility: hidden renders the box without its children
+        return;
+    }
 
     // special filtering type applied to children based on the tag
     const child_filter: ChildFilter = switch (self_tag) {
@@ -751,18 +816,40 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
         else => false,
     };
 
-    // Track whether we've already emitted a cell/row in this parent so we can
-    // insert tab/newline separators *between* them.
-    var saw_row = false;
+    // Track whether we've already emitted a cell in this row so we can insert
+    // tab separators *between* them.
     var saw_cell = false;
+
+    // Rows are counted per table, so anything else starts its own count.
+    const parent_saw_row = state.saw_row;
+    defer if (!row_group) {
+        state.saw_row = parent_saw_row;
+    };
+    if (!row_group) {
+        state.saw_row = false;
+    }
 
     // The text of an invisible element isn't included, but we still walk all
     // its children, since they can make themeselves visible again.
     const text_hidden = state.style_manager.hasVisibilityHiddenInherited(el);
+    // A closed <details> renders only its summary; its other elements are
+    // display:none, and its loose text isn't rendered either.
+    const closed_details = if (el.is(Details)) |d| d.isClosed() else false;
 
     var it = el.asNode().childrenIterator();
     while (it.next()) |child| {
-        if (Details.isHiddenChild(child)) continue;
+        // A shadow host's child renders only through the slot it's assigned
+        // to, and only if that slot is rendered. A slot's fallback renders
+        // only when nothing is assigned to it.
+        if (child.isOutsideFlatTree()) {
+            continue;
+        }
+        if (el._flags.shadow_host) {
+            const slot = child.assignedSlot(state.style_manager.frame).?;
+            if (state.style_manager.isHidden(slot.asElement(), .{})) {
+                continue;
+            }
+        }
         switch (child._type) {
             .element => {
                 const e = child.subtype(Node.Element);
@@ -775,17 +862,17 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
                             .select => if (tag != .option and tag != .optgroup) continue,
                             .optgroup => if (tag != .option) continue,
                         }
-                        try handleChildElement(e.subtype(HtmlElement), tag, state, &saw_cell, &saw_row);
+                        try handleChildElement(e.subtype(HtmlElement), state, &saw_cell);
                     },
                 }
             },
             .cdata => {
                 const c = child.subtype(Node.CData);
                 switch (c._type) {
-                    .text => {
-                        if (child_filter != .none or text_hidden) {
-                            // Text directly inside <select>/<optgroup> is skipped,
-                            // as is visibility:hidden text
+                    .text, .cdata_section => {
+                        if (child_filter != .none or text_hidden or closed_details) {
+                            // Text directly inside <select>/<optgroup> or a closed
+                            // <details> is skipped, as is visibility:hidden text
                             continue;
                         }
                         if (table_ctx and isAllAsciiWhitespace(c.getData().str())) {
@@ -793,7 +880,7 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
                         }
                         try writeText(c, state);
                     },
-                    .comment, .cdata_section, .processing_instruction => {},
+                    .comment, .processing_instruction => {},
                 }
             },
             else => {},
@@ -801,21 +888,20 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
     }
 }
 
-const Display = enum { skip, replaced, @"inline", block, block_p, transparent, table_cell, table_row };
+const Display = enum { skip, replaced, replaced_block, @"inline", block, block_p, transparent, row_group, table_cell, table_row };
 
 fn handleChildElement(
     he: *HtmlElement,
-    tag: Element.Tag,
     state: *InnerTextState,
     saw_cell: *bool,
-    saw_row: *bool,
 ) !void {
     // doesn't use StyleManger's isHidden, because we don't care if the element
     // is hidden through its parent. If you can el.innerText on an element, the
     // visibility of el.parent doesn't matter. So we only care about visibility
     // on the element itself and then on each child. This is much simpler too.
     const el = he.asElement();
-    if (state.style_manager.hasDisplayNone(el)) {
+    const used = state.style_manager.usedBox(el);
+    if (used == .none) {
         return;
     }
 
@@ -825,12 +911,22 @@ fn handleChildElement(
         state.wrote_any = true;
         state.pre_w = false;
         state.trim_left = true;
+        state.in_word = false;
         return;
     }
 
-    const display = innerTextDisplay(he, tag);
+    const display = innerTextDisplay(he, used, state.mode);
     switch (display) {
-        .skip, .replaced => return,
+        .skip => return,
+        .replaced, .replaced_block => {
+            // `foo<img style="display:block">bar` is "foo\nbar"
+            if (display == .replaced_block) {
+                state.requireBreaks(1);
+            }
+            // `foo<img>bar` capitalizes to "FooBar"
+            state.in_word = false;
+            return;
+        },
         else => {},
     }
 
@@ -842,17 +938,25 @@ fn handleChildElement(
         state.transform = own_transform;
     }
 
+    // just like text-transform, white-space also inherits
+    const parent_white_space = state.white_space;
+    defer state.white_space = parent_white_space;
+    if (state.style_manager.ownWhiteSpace(el)) |white_space| {
+        state.white_space = white_space;
+    }
+
     switch (display) {
-        .skip, .replaced => unreachable,
-        .@"inline", .transparent => try he.collectInnerText(state),
+        .skip, .replaced, .replaced_block => unreachable,
+        .@"inline", .transparent => try he.collectInnerText(state, false),
+        .row_group => try he.collectInnerText(state, true),
         .block => {
             state.requireBreaks(1);
-            try enterBlock(he, tag, state);
+            try he.collectInnerText(state, false);
             state.requireBreaks(1);
         },
         .block_p => {
             state.requireBreaks(2);
-            try he.collectInnerText(state);
+            try he.collectInnerText(state, false);
             state.requireBreaks(2);
         },
         .table_cell => {
@@ -860,60 +964,50 @@ fn handleChildElement(
                 try state.writeSeparator('\t');
             }
             saw_cell.* = true;
-            try he.collectInnerText(state);
+            try he.collectInnerText(state, false);
         },
         .table_row => {
-            if (saw_row.*) {
+            if (state.saw_row) {
                 try state.writeSeparator('\n');
             }
-            saw_row.* = true;
-            try he.collectInnerText(state);
+            state.saw_row = true;
+            try he.collectInnerText(state, false);
         },
     }
 }
 
-// Recurse into a block, enabling whitespace preservation for <pre> subtrees.
-fn enterBlock(he: *HtmlElement, tag: Element.Tag, state: *InnerTextState) std.Io.Writer.Error!void {
-    if (tag == .pre and !state.preserve) {
-        state.preserve = true;
-        defer state.preserve = false;
-        return he.collectInnerText(state);
-    }
-    return he.collectInnerText(state);
-}
-
-fn innerTextDisplay(he: *HtmlElement, tag: Element.Tag) Display {
+// Line breaks follow the used display, as in Chrome; only the cases below keep
+// their tag's.
+fn innerTextDisplay(he: *HtmlElement, used: StyleManager.UsedDisplay, mode: RenderedTextMode) Display {
     return switch (he._type) {
         .br => .@"inline", // handled before this point
+        // Two breaks whatever its display
         .p => .block_p,
-        .table_cell => .table_cell,
-        .table_row => .table_row,
-        .table_caption => .block,
-        // Row groups / column groups are transparent: no break of their own.
-        .table_section => .transparent,
-        .table_col => .skip,
+        // A <select> lays its options out itself, ignoring their display
         .option, .optgroup => .block,
+        // The UA's position:absolute blockifies it, which Flow doesn't see
+        .dialog => .block,
+        .table_col => .skip,
         // Replaced / embedded content whose subtree is not part of innerText.
-        .img, .canvas, .iframe, .embed, .object, .media, .input, .textarea => .replaced,
-        // Never-rendered elements (UA display:none / not parsed as content).
-        .script, .style, .template, .head, .base, .link, .meta, .title, .source, .track, .param, .area, .datalist => .skip,
-        else => if (tag.isHiddenByUaStylesheet())
-            .skip
-        else if (isInnerTextBlockTag(tag))
-            .block
-        else
-            .@"inline",
+        .img, .canvas, .iframe, .embed, .object, .media, .input => replaced(used),
+        // WebDriver visible text includes a textarea's child text, which
+        // represents its default value even after the user edits the control.
+        .textarea => if (mode == .webdriver) .@"inline" else replaced(used),
+        else => switch (used) {
+            .none => .skip,
+            .block => .block,
+            .@"inline" => .@"inline",
+            // Neither adds a break of its own
+            .contents => .transparent,
+            .table_row_group => .row_group,
+            .table_cell => .table_cell,
+            .table_row => .table_row,
+        },
     };
 }
 
-fn isInnerTextBlockTag(tag: Element.Tag) bool {
-    if (tag.isBlock()) {
-        return true;
-    }
-    return switch (tag) {
-        .summary, .details, .dialog, .menu, .dd, .dt, .form, .li => true,
-        else => false,
-    };
+fn replaced(used: StyleManager.UsedDisplay) Display {
+    return if (used == .block) .replaced_block else .replaced;
 }
 
 fn isAllAsciiWhitespace(s: []const u8) bool {
@@ -926,11 +1020,11 @@ fn isAllAsciiWhitespace(s: []const u8) bool {
 }
 
 fn writeText(c: *Node.CData, state: *InnerTextState) !void {
-    // `capitalize` is recognized (getComputedStyle reports it) but not
-    // applied: it needs word-boundary tracking across text runs.
-    if (state.transform != .uppercase and state.transform != .lowercase) {
-        return writeRenderedText(c, state);
+    switch (state.transform) {
+        .none, .inherit, .math_auto => return writeRenderedText(c, state),
+        .capitalize, .uppercase, .lowercase => {},
     }
+    const in_word = state.in_word;
 
     // Every case mapping we apply keeps the UTF-8 length, so the text is
     // rendered to a scratch buffer and mapped in place.
@@ -943,7 +1037,7 @@ fn writeText(c: *Node.CData, state: *InnerTextState) !void {
     try rendered;
 
     const text = scratch.written();
-    applyTextTransform(text, state.transform);
+    applyTextTransform(text, state.transform, in_word);
     try out.writeAll(text);
 }
 
@@ -951,11 +1045,15 @@ fn writeRenderedText(c: *Node.CData, state: *InnerTextState) !void {
     const writer = state.writer;
 
     const s = c.getData().str();
-    if (state.preserve) {
+    if (state.white_space.collapse == false) {
         if (s.len == 0) {
             return;
         }
         try state.flushBreaks();
+        if (state.pre_w) {
+            try writer.writeByte(' ');
+            state.in_word = false;
+        }
         // Preserve whitespace verbatim, normalising CR / CRLF to LF.
         var i: usize = 0;
         while (i < s.len) : (i += 1) {
@@ -972,25 +1070,76 @@ fn writeRenderedText(c: *Node.CData, state: *InnerTextState) !void {
         state.wrote_any = true;
         state.pre_w = false;
         state.trim_left = false;
+        state.in_word = endsInWord(s, state.in_word);
         return;
+    }
+
+    if (state.white_space.newlines) {
+        return writePreLine(s, state);
     }
 
     if (isAllAsciiWhitespace(s)) {
         state.pre_w = state.wrote_any and state.trim_left == false;
+        state.in_word = false;
         return;
     }
 
     try state.flushBreaks();
     if (state.pre_w) {
         try writer.writeByte(' ');
+        state.in_word = false;
     }
     state.pre_w = try c.render(writer, .{ .trim_left = state.trim_left });
     state.wrote_any = true;
     state.trim_left = state.pre_w;
+    // A trailing space is pending, so the word has ended.
+    state.in_word = state.pre_w == false and endsInWord(s, state.in_word);
 }
 
-// Maps `text` in place for `uppercase` / `lowercase`.
-fn applyTextTransform(text: []u8, transform: TextTransform) void {
+// white-space: pre-line. Spaces and tabs collapse to one space, a newline is
+// kept, and the spaces on either side of it are removed (CSS Text §4.1.2).
+fn writePreLine(s: []const u8, state: *InnerTextState) !void {
+    const writer = state.writer;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (ch == '\n' or ch == '\r') {
+            if (ch == '\r' and i + 1 < s.len and s[i + 1] == '\n') {
+                i += 1;
+            }
+            try state.flushBreaks();
+            try writer.writeByte('\n');
+            state.wrote_any = true;
+            state.pre_w = false;
+            state.trim_left = true;
+            state.in_word = false;
+        } else if (std.ascii.isWhitespace(ch)) {
+            if (state.wrote_any and state.trim_left == false) {
+                state.pre_w = true;
+            }
+            state.in_word = false;
+        } else {
+            const start = i;
+            while (i + 1 < s.len and !std.ascii.isWhitespace(s[i + 1])) : (i += 1) {}
+            const word = s[start .. i + 1];
+            try state.flushBreaks();
+            if (state.pre_w) {
+                try writer.writeByte(' ');
+                state.in_word = false;
+            }
+            try writer.writeAll(word);
+            state.wrote_any = true;
+            state.pre_w = false;
+            state.trim_left = false;
+            state.in_word = endsInWord(word, state.in_word);
+        }
+    }
+}
+
+// Maps `text` in place. For `capitalize`, `in_word_before` says whether the
+// output before `text` ends inside a word.
+fn applyTextTransform(text: []u8, transform: TextTransform, in_word_before: bool) void {
+    var in_word = in_word_before;
     var i: usize = 0;
     while (i < text.len) {
         const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
@@ -1001,16 +1150,81 @@ fn applyTextTransform(text: []u8, transform: TextTransform) void {
             i += 1;
             continue;
         };
-        const mapped = switch (transform) {
-            .uppercase => upperCodepoint(cp),
-            .lowercase => lowerCodepoint(cp),
-            else => cp,
-        };
+        var mapped = cp;
+        switch (transform) {
+            .uppercase => mapped = upperCodepoint(cp),
+            .lowercase => mapped = lowerCodepoint(cp),
+            .capitalize => switch (wordClass(cp)) {
+                .word => {
+                    if (in_word == false) {
+                        mapped = titleCodepoint(cp);
+                    }
+                    in_word = true;
+                },
+                .other => in_word = false,
+                .mid => {},
+            },
+            .none, .inherit, .math_auto => {},
+        }
         if (mapped != cp) {
             _ = std.unicode.utf8Encode(mapped, text[i..][0..len]) catch unreachable;
         }
         i += len;
     }
+}
+
+// Whether `text` ends inside a word, given whether the output before it did.
+fn endsInWord(text: []const u8, in_word_before: bool) bool {
+    var end = text.len;
+    while (end > 0) {
+        var start = end - 1;
+        while (start > 0 and text[start] & 0xC0 == 0x80) {
+            start -= 1;
+        }
+        const cp = std.unicode.utf8Decode(text[start..end]) catch return false;
+        switch (wordClass(cp)) {
+            .word => return true,
+            .other => return false,
+            .mid => end = start,
+        }
+    }
+    return in_word_before;
+}
+
+const WordClass = enum {
+    // starts or continues a word: letters, digits and `_` ("2nd", "_foo"
+    // and "state_of" are each one word)
+    word,
+    // continues a word but doesn't start one: apostrophes, middle dot, soft
+    // hyphen, ZWNJ / ZWJ and combining marks ("it's", but "'Quoted'")
+    mid,
+    // ends a word: whitespace, NBSP, ZWSP, other punctuation and symbols
+    other,
+};
+
+// Word boundaries for `capitalize`. Uses the same logic as Chrome.
+fn wordClass(cp: u21) WordClass {
+    return switch (cp) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', 0xAA, 0xB5, 0xBA => .word,
+        '\'', 0xAD, 0xB7, 0x300...0x36F, 0x200C, 0x200D, 0x2019 => .mid,
+        else => switch (cp) {
+            // the rest of ASCII and Latin-1 punctuation, × and ÷, general
+            // and CJK punctuation, CJK ideographs, kana and Hangul
+            0...0xBF, 0xD7, 0xF7, 0x2000...0x206F, 0x2E80...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF => .other,
+            else => .word,
+        },
+    };
+}
+
+// `capitalize` puts a word's first letter in titlecase.
+fn titleCodepoint(cp: u21) u21 {
+    return switch (cp) {
+        0x1C6 => 0x1C5,
+        0x1C9 => 0x1C8,
+        0x1CC => 0x1CB,
+        0x1F3 => 0x1F2,
+        else => upperCodepoint(cp),
+    };
 }
 
 // Simple case mappings that keep the UTF-8 length: Latin-1, Latin
@@ -1100,7 +1314,11 @@ pub const JsApi = struct {
     pub const enterKeyHint = reflect.enumerated("enterkeyhint", &.{ "enter", "done", "go", "next", "previous", "search", "send" }, .{});
 
     pub const constructor = bridge.constructor(HtmlElement.construct, .{ .new_target = true });
-    pub const upgrade_constructor = bridge.constructor(HtmlElement.upgradeConstruct, .{});
+
+    pub const dataset = bridge.accessor(_dataset, null, .{});
+    fn _dataset(self: *HtmlElement, frame: *Frame) !*DOMStringMap {
+        return self.asElement().getDataset(frame);
+    }
 
     pub const innerText = bridge.accessor(_innerText, _setInnerText, .{ .ce_reactions = true });
     fn _innerText(self: *HtmlElement, frame: *Frame) ![]const u8 {
@@ -1126,6 +1344,7 @@ pub const JsApi = struct {
     pub const hidden = bridge.accessor(HtmlElement.getHidden, HtmlElement.setHidden, .{ .ce_reactions = true });
     pub const inert = bridge.accessor(HtmlElement.getInert, HtmlElement.setInert, .{ .ce_reactions = true });
     pub const translate = bridge.accessor(HtmlElement.getTranslate, HtmlElement.setTranslate, .{ .ce_reactions = true });
+    pub const spellcheck = bridge.accessor(HtmlElement.getSpellcheck, HtmlElement.setSpellcheck, .{ .ce_reactions = true });
     pub const accessKeyLabel = bridge.accessor(HtmlElement.getAccessKeyLabel, null, .{});
     pub const popover = bridge.accessor(HtmlElement.getPopover, HtmlElement.setPopover, .{ .ce_reactions = true });
     pub const showPopover = bridge.function(HtmlElement.showPopover, .{});
@@ -1190,6 +1409,8 @@ pub const JsApi = struct {
     pub const onloadstart = EventTarget.handlerAccessor(HtmlElement, "loadstart");
     pub const onlostpointercapture = EventTarget.handlerAccessor(HtmlElement, "lostpointercapture");
     pub const onmousedown = EventTarget.handlerAccessor(HtmlElement, "mousedown");
+    pub const onmouseenter = EventTarget.handlerAccessor(HtmlElement, "mouseenter");
+    pub const onmouseleave = EventTarget.handlerAccessor(HtmlElement, "mouseleave");
     pub const onmousemove = EventTarget.handlerAccessor(HtmlElement, "mousemove");
     pub const onmouseout = EventTarget.handlerAccessor(HtmlElement, "mouseout");
     pub const onmouseover = EventTarget.handlerAccessor(HtmlElement, "mouseover");
@@ -1225,10 +1446,6 @@ pub const JsApi = struct {
     pub const onsuspend = EventTarget.handlerAccessor(HtmlElement, "suspend");
     pub const ontimeupdate = EventTarget.handlerAccessor(HtmlElement, "timeupdate");
     pub const ontoggle = EventTarget.handlerAccessor(HtmlElement, "toggle");
-    pub const ontouchcancel = EventTarget.handlerAccessor(HtmlElement, "touchcancel");
-    pub const ontouchend = EventTarget.handlerAccessor(HtmlElement, "touchend");
-    pub const ontouchmove = EventTarget.handlerAccessor(HtmlElement, "touchmove");
-    pub const ontouchstart = EventTarget.handlerAccessor(HtmlElement, "touchstart");
     pub const ontransitioncancel = EventTarget.handlerAccessor(HtmlElement, "transitioncancel");
     pub const ontransitionend = EventTarget.handlerAccessor(HtmlElement, "transitionend");
     pub const ontransitionrun = EventTarget.handlerAccessor(HtmlElement, "transitionrun");
@@ -1276,4 +1493,7 @@ test "WebApi: HTMLElement.props" {
 }
 test "WebApi: HTMLElement.contenteditable" {
     try testing.htmlRunner("element/html/contenteditable.html", .{});
+}
+test "WebApi: HTMLElement.empty_url_reflect" {
+    try testing.htmlRunner("element/html/empty_url_reflect.html", .{});
 }

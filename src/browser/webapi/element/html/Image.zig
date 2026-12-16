@@ -22,13 +22,22 @@ const lp = @import("lightpanda");
 const js = @import("../../../js/js.zig");
 const Frame = @import("../../../Frame.zig");
 const Factory = @import("../../../Factory.zig");
+const Viewport = @import("../../../Viewport.zig");
+
+const units = @import("../../../css/units.zig");
+const Calc = @import("../../../StyleManager.zig").Calc;
+const MediaQuery = @import("../../../css/MediaQuery.zig");
+const image_dimensions = @import("../../../image_dimensions.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
-const HtmlElement = @import("../Html.zig");
+const DOMException = @import("../../DOMException.zig");
 
-const Picture = @import("Picture.zig");
+const HtmlElement = @import("../Html.zig");
+const reflection = @import("../reflection.zig");
+
 const Source = @import("Source.zig");
+const Picture = @import("Picture.zig");
 
 const log = lp.log;
 const String = lp.String;
@@ -40,6 +49,8 @@ pub const Proto = HtmlElement;
 _generation: u32 = 0,
 // Per spec, false only while a fetch is in flight.
 _complete: bool = true,
+// No source was selected, or its fetch failed.
+_broken: bool = true,
 _natural_width: u32 = 0,
 _natural_height: u32 = 0,
 // Hash of the URL the last update selected, so a <picture> mutation that
@@ -63,6 +74,9 @@ pub fn constructor(w_: ?u32, h_: ?u32, frame: *Frame) !*Image {
     return el.as(Image);
 }
 
+pub fn asHtml(self: *Image) *HtmlElement {
+    return Factory.protoOf(self);
+}
 pub fn asElement(self: *Image) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -76,9 +90,6 @@ pub fn asNode(self: *Image) *Node {
 pub fn getSrc(self: *const Image, frame: *Frame) ![]const u8 {
     const element = self.asConstElement();
     const src = element.getAttributeInterned("src") orelse return "";
-    if (src.len == 0) {
-        return "";
-    }
     return element.asConstNode().resolveURLReflect(src, frame, .{});
 }
 
@@ -110,13 +121,133 @@ fn getNaturalHeight(self: *const Image) u32 {
     return self._natural_height;
 }
 
+fn getWidth(self: *const Image) u32 {
+    return self.getDimension("width", self._natural_width);
+}
+
+fn setWidth(self: *Image, value: u32, frame: *Frame) !void {
+    return self.setDimension("width", value, frame);
+}
+
+fn getHeight(self: *const Image) u32 {
+    return self.getDimension("height", self._natural_height);
+}
+
+fn setHeight(self: *Image, value: u32, frame: *Frame) !void {
+    return self.setDimension("height", value, frame);
+}
+
+// We don't know. Use the attribute if it exists. Fallback to the natural siz
+fn getDimension(self: *const Image, comptime attr: []const u8, natural: u32) u32 {
+    const value = self.asConstElement().getAttributeInterned(attr) orelse return natural;
+    const parsed = reflection.parseInteger(value) orelse return natural;
+    if (parsed < 0 or parsed > std.math.maxInt(i32)) {
+        return natural;
+    }
+    return @intCast(parsed);
+}
+
+fn setDimension(self: *Image, comptime attr: []const u8, value: u32, frame: *Frame) !void {
+    const n = if (value > std.math.maxInt(i32)) 0 else value;
+    const str = try frame.local_arena.print("{d}", .{n});
+    try self.asElement().setAttributeSafe(comptime .wrap(attr), .wrap(str), frame);
+}
+
 fn getComplete(self: *const Image) bool {
     return self._complete;
 }
 
-/// Nothing is decoded here, so the image is always ready to insert.
-pub fn decode(_: *const Image, frame: *Frame) !js.Promise {
-    return frame.js.local.?.resolvePromise(js.Undefined{});
+/// Nothing is decoded here: the image is ready once its load has settled.
+pub fn decode(self: *Image, frame: *Frame) !js.Promise {
+    const resolver = frame.js.local.?.createPromiseResolver();
+    if (self._complete) {
+        settleDecode(resolver, self.isDecodable(self._generation, frame));
+    } else {
+        try frame._image_decodes.pending.append(frame.page_arena, .{
+            .image = self,
+            .generation = self._generation,
+            .resolver = try resolver.persist(),
+        });
+    }
+    return resolver.promise();
+}
+
+/// A frame's decode() promises still waiting on their image's load.
+pub const Decodes = struct {
+    settle_scheduled: bool = false,
+    pending: std.ArrayList(PendingDecode) = .empty,
+
+    const PendingDecode = struct {
+        image: *Image,
+        generation: u32,
+        resolver: js.PromiseResolver.Global,
+    };
+};
+
+/// Settles the decode() promises whose image has finished loading, or has
+/// moved on to another source (which rejects them).
+pub fn settleDecodes(frame: *Frame) void {
+    const decodes = &frame._image_decodes.pending;
+    if (decodes.items.len == 0) {
+        return;
+    }
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // Settling runs microtasks, which can call decode() again and append.
+    var i: usize = 0;
+    while (i < decodes.items.len) {
+        const pending = decodes.items[i];
+        const image = pending.image;
+        if (pending.generation == image._generation and image._complete == false) {
+            i += 1;
+            continue;
+        }
+        _ = decodes.orderedRemove(i);
+        defer pending.resolver.release();
+        settleDecode(ls.toLocal(pending.resolver), image.isDecodable(pending.generation, frame));
+    }
+}
+
+fn isDecodable(self: *Image, generation: u32, frame: *Frame) bool {
+    return generation == self._generation and self._broken == false and
+        self.asElement().getDocument(frame)._frame != null;
+}
+
+fn settleDecode(resolver: js.PromiseResolver, decodable: bool) void {
+    if (decodable) {
+        return resolver.resolve("Image.decode", js.Undefined{});
+    }
+    resolver.reject("Image.decode", DOMException.init("The source image cannot be decoded.", "EncodingError"));
+}
+
+fn scheduleDecodeSettle(frame: *Frame) !void {
+    const decodes = &frame._image_decodes;
+    if (decodes.pending.items.len == 0 or decodes.settle_scheduled) {
+        return;
+    }
+    try frame.js.scheduler.add(frame, struct {
+        fn run(ctx: *anyopaque) !?u32 {
+            const f: *Frame = @ptrCast(@alignCast(ctx));
+            f._image_decodes.settle_scheduled = false;
+            settleDecodes(f);
+            return null;
+        }
+    }.run, 0, .{ .name = "Image.settleDecodes" });
+    decodes.settle_scheduled = true;
+}
+
+// The spec fires `error` when nothing could be selected, unless there was
+// nothing to select from.
+fn hasSourceToSelect(self: *Image) bool {
+    const element = self.asElement();
+    if (element.getAttributeInterned("src") != null or element.getAttributeInterned("srcset") != null) {
+        return true;
+    }
+    const parent = self.asNode()._parent orelse return false;
+    return parent.is(Picture) != null;
 }
 
 /// The one funnel for "this element's selected source may have changed":
@@ -136,24 +267,37 @@ fn imageAddedCallback(self: *Image, frame: *Frame) !void {
 
     self._generation +%= 1;
     self._complete = true;
-    self._natural_width = 0;
-    self._natural_height = 0;
+    self._broken = false;
     if (frame.page.image_data.fetchRemove(self)) |old| frame._session.browser.allocator.free(old.value);
+
+    // Pending decode() calls belong to the previous source and now reject.
+    try scheduleDecodeSettle(frame);
 
     const src = self.selectSource(frame);
     self._selected_hash = std.hash.Wyhash.hash(0, src);
     if (src.len == 0) {
+        self._broken = true;
+        self._natural_width = 0;
+        self._natural_height = 0;
+        if (self.hasSourceToSelect()) {
+            return frame.queueImageEvent(self, .@"error");
+        }
         return;
     }
 
-    // If image loading not desired, we just do fake "load" event.
+    // If image loading not desired, we just do fake "load" event. The image
+    // stays incomplete until it fires.
     if (frame._session.load_resources.image == false) {
         frame.page.status.noteSkipped(.image);
+        self._complete = false;
         return frame.queueImageEvent(self, .load);
     }
 
     Frame.resource_load.image(frame, self, src) catch |err| {
         log.debug(.http, "image fetch", .{ .err = err, .src = src });
+        self._broken = true;
+        self._natural_width = 0;
+        self._natural_height = 0;
         return frame.queueImageEvent(self, .@"error");
     };
 }
@@ -170,7 +314,7 @@ pub fn sourceChanged(self: *Image, frame: *Frame) !void {
 
 fn selectSource(self: *Image, frame: *Frame) []const u8 {
     const node = self.asNode();
-    const viewport_width = (node.ownerFrame(frame) orelse frame).getViewport().width;
+    const viewport = (node.ownerFrame(frame) orelse frame).getViewport();
 
     if (node._parent) |parent| {
         if (parent.is(Picture) != null) {
@@ -181,7 +325,8 @@ fn selectSource(self: *Image, frame: *Frame) []const u8 {
                 }
                 const source = child.is(Source) orelse continue;
                 const srcset = source.selectableSrcset(frame) orelse continue;
-                if (pickCandidate(srcset, "", viewport_width)) |url| {
+                const sizes = source.asConstElement().getAttributeSafe(comptime .wrap("sizes"));
+                if (pickCandidate(srcset, "", sourceSize(sizes, viewport))) |url| {
                     return url;
                 }
             }
@@ -191,7 +336,7 @@ fn selectSource(self: *Image, frame: *Frame) []const u8 {
     const element = self.asElement();
     const src = element.getAttributeInterned("src") orelse "";
     if (element.getAttributeInterned("srcset")) |srcset| {
-        if (pickCandidate(srcset, src, viewport_width)) |url| {
+        if (pickCandidate(srcset, src, sourceSize(element.getAttributeSafe(comptime .wrap("sizes")), viewport))) |url| {
             return url;
         }
     }
@@ -199,9 +344,9 @@ fn selectSource(self: *Image, frame: *Frame) []const u8 {
 }
 
 // Picks the candidate with the smallest density that is still >= 1, falling
-// back to the densest one. `sizes` isn't parsed: a width descriptor is always
-// measured against the full viewport width (the 100vw default).
-fn pickCandidate(srcset: []const u8, src: []const u8, viewport_width: u32) ?[]const u8 {
+// back to the densest one. A width descriptor is measured against the source
+// size (see sourceSize).
+fn pickCandidate(srcset: []const u8, src: []const u8, source_size: f64) ?[]const u8 {
     var best: ?Candidate = null;
     var densest: ?Candidate = null;
     var has_1x = false;
@@ -213,7 +358,7 @@ fn pickCandidate(srcset: []const u8, src: []const u8, viewport_width: u32) ?[]co
             .density => |d| d,
             .width => |w| blk: {
                 has_width = true;
-                break :blk @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(@max(viewport_width, 1)));
+                break :blk @as(f64, @floatFromInt(w)) / @max(source_size, 1);
             },
         };
         if (density == 1) {
@@ -233,6 +378,98 @@ fn pickCandidate(srcset: []const u8, src: []const u8, viewport_width: u32) ?[]co
     }
     const chosen = best orelse densest orelse return null;
     return chosen.url;
+}
+
+/// The width an image is shown at, from a `sizes` attribute (HTML's "parse a
+/// sizes attribute"); 100vw when no entry gives one.
+fn sourceSize(sizes: ?[]const u8, viewport: Viewport) f64 {
+    const full: f64 = @floatFromInt(viewport.width);
+    var rest = sizes orelse return full;
+    while (rest.len > 0) {
+        // Entries are split at commas outside parentheses
+        var depth: usize = 0;
+        var end: usize = 0;
+        while (end < rest.len) : (end += 1) {
+            switch (rest[end]) {
+                '(' => depth += 1,
+                ')' => depth -|= 1,
+                ',' => if (depth == 0) break,
+                else => {},
+            }
+        }
+        const entry = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+        rest = if (end < rest.len) rest[end + 1 ..] else "";
+
+        // The length is the entry's last component value; what comes before
+        // it is the media condition
+        const split = lastComponentStart(entry);
+        const px = lengthPx(entry[split..], viewport) orelse continue;
+
+        // Technically, MeciaQuery.matches isn't exactly what we want. It accepts
+        // `screen 300px`, from here, should be rejected. But that would require
+        // page having an invalid sizes value, which I'm not too fuss about.
+        const condition = std.mem.trim(u8, entry[0..split], &std.ascii.whitespace);
+        if (condition.len > 0 and MediaQuery.matches(condition, viewport) == false) {
+            continue;
+        }
+        return px;
+    }
+    return full;
+}
+
+fn lastComponentStart(entry: []const u8) usize {
+    var i = entry.len;
+    if (i == 0 or entry[i - 1] != ')') {
+        // A token: back to whitespace or the condition's `)`
+        while (i > 0 and !std.ascii.isWhitespace(entry[i - 1]) and entry[i - 1] != ')') : (i -= 1) {}
+        return i;
+    }
+    // A block or a function, calc(...): back to its `(`, then its name
+    var depth: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        switch (entry[i]) {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            else => {},
+        }
+    }
+    while (i > 0 and (std.ascii.isAlphanumeric(entry[i - 1]) or entry[i - 1] == '-')) : (i -= 1) {}
+    return i;
+}
+
+// `auto`, a percentage, a negative length and the units we don't size (ex,
+// ch...) are invalid, which skips the entry
+fn lengthPx(value: []const u8, viewport: Viewport) ?f64 {
+    const width: f64 = @floatFromInt(viewport.width);
+    const height: f64 = @floatFromInt(viewport.height);
+    if (std.ascii.startsWithIgnoreCase(value, "calc(")) {
+        var parser: Calc.Parser = .{ .tokenizer = .{ .input = value } };
+        const calc = parser.calc() orelse return null;
+        if (calc.number or parser.nextToken() != null or calc.terms[@backingInt(Calc.Term.percent)] != 0) {
+            return null;
+        }
+        const t = calc.terms;
+        const size = t[@backingInt(Calc.Term.px)] +
+            t[@backingInt(Calc.Term.vw)] * width / 100 +
+            t[@backingInt(Calc.Term.vh)] * height / 100 +
+            (t[@backingInt(Calc.Term.em)] + t[@backingInt(Calc.Term.rem)]) * 16;
+        // calc() is clamped to the range, never invalid for being negative
+        return if (std.math.isFinite(size)) @max(size, 0) else null;
+    }
+
+    const parsed = units.parse(value) catch return null;
+    const viewport_size = switch (parsed.unit) {
+        // A bare number is only a length when it's 0
+        .none => return if (parsed.value == 0) 0 else null,
+        .vw => width,
+        .vh => height,
+        else => return image_dimensions.length(value),
+    };
+    return if (parsed.value < 0) null else parsed.value * viewport_size / 100;
 }
 
 const Candidate = struct {
@@ -382,12 +619,13 @@ pub const JsApi = struct {
     pub const src = bridge.accessor(Image.getSrc, Image.setSrc, .{ .ce_reactions = true });
     pub const currentSrc = bridge.accessor(Image.getCurrentSrc, null, .{});
     pub const alt = reflect.string("alt");
-    pub const width = reflect.unsignedLong("width", .{});
-    pub const height = reflect.unsignedLong("height", .{});
+    pub const width = bridge.accessor(Image.getWidth, Image.setWidth, .{ .ce_reactions = true });
+    pub const height = bridge.accessor(Image.getHeight, Image.setHeight, .{ .ce_reactions = true });
     pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
     pub const loading = bridge.accessor(Image.getLoading, Image.setLoading, .{ .ce_reactions = true });
     const reflect = Element.Reflect(Image);
     pub const srcset = reflect.string("srcset");
+    pub const sizes = reflect.string("sizes");
     pub const useMap = reflect.string("usemap");
     pub const isMap = reflect.boolean("ismap");
     pub const referrerPolicy = reflect.referrerPolicy();
@@ -434,7 +672,7 @@ pub const Build = struct {
     }
 
     fn isSourceAttribute(name: String) bool {
-        return name.eql(comptime .wrap("src")) or name.eql(comptime .wrap("srcset"));
+        return name.eql(comptime .wrap("src")) or name.eql(comptime .wrap("srcset")) or name.eql(comptime .wrap("sizes"));
     }
 };
 

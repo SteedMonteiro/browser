@@ -31,7 +31,7 @@ const MediaQueryList = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_frame: *Frame,
+_frame: js.FrameHandle,
 _media: []const u8,
 // What listeners last observed; `change` fires when media features flip it.
 _matches: bool,
@@ -41,7 +41,7 @@ pub fn init(query: []const u8, frame: *Frame) !*MediaQueryList {
     const self = try frame._factory.eventTarget(MediaQueryList{
         ._proto = undefined,
         ._media = media,
-        ._frame = frame,
+        ._frame = frame.handle(),
         ._matches = MediaQuery.matchesWithPreferences(media, frame.getViewport(), frame.page.session.browser.emulated_media_preferences),
     });
     try frame._media_query_lists.append(frame.page_arena, self);
@@ -58,8 +58,9 @@ pub fn getMedia(self: *const MediaQueryList) []const u8 {
 
 /// Re-evaluates against the same viewport and media preferences as CSS @media.
 fn getMatches(self: *const MediaQueryList) bool {
-    const page = self._frame.page;
-    return MediaQuery.matchesWithPreferences(self._media, self._frame.getViewport(), page.session.browser.emulated_media_preferences);
+    // A query of a document that is gone matches nothing.
+    const frame = self._frame.get() orelse return false;
+    return MediaQuery.matchesWithPreferences(self._media, frame.getViewport(), frame.page.session.browser.emulated_media_preferences);
 }
 
 pub fn mediaFeaturesChanged(self: *MediaQueryList) void {
@@ -67,7 +68,7 @@ pub fn mediaFeaturesChanged(self: *MediaQueryList) void {
     if (matches == self._matches) return;
     self._matches = matches;
 
-    const frame = self._frame;
+    const frame = self._frame.get() orelse return;
     if (!frame.hasDirectListeners(self.asEventTarget(), "change")) return;
     self.dispatchChange(matches) catch |err| {
         log.debug(.browser, "matchMedia change", .{ .err = err, .media = self._media });
@@ -75,7 +76,7 @@ pub fn mediaFeaturesChanged(self: *MediaQueryList) void {
 }
 
 fn dispatchChange(self: *MediaQueryList, matches: bool) !void {
-    const frame = self._frame;
+    const frame = self._frame.get() orelse return;
     const event = try MediaQueryListEvent.initTrusted(comptime .wrap("change"), .{
         .matches = matches,
         .media = self._media,

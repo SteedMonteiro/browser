@@ -26,6 +26,7 @@ const URL = @import("URL.zig");
 const Frame = @import("Frame.zig");
 const ScriptManagerBase = @import("ScriptManagerBase.zig");
 
+const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 
 const log = lp.log;
@@ -35,7 +36,6 @@ const ScriptManager = @This();
 
 // Re-exports so Frame / Context callers don't need to import Base directly.
 pub const Script = ScriptManagerBase.Script;
-const ModuleSource = ScriptManagerBase.ModuleSource;
 
 base: ScriptManagerBase,
 frame: *Frame,
@@ -43,6 +43,8 @@ frame: *Frame,
 // have we notified the frame that all scripts are loaded (used to fire the
 // "load" event).
 frame_notified_of_completion: bool,
+
+evaluate_scheduled: bool = false,
 
 // Scripts loaded based on a <link rel=preload as=script href=...> found during
 // parsing, keyed by resolved URL.
@@ -70,6 +72,7 @@ pub fn reset(self: *ScriptManager) void {
     self.preloaded_scripts.clearRetainingCapacity();
     self.base.reset();
     self.frame_notified_of_completion = false;
+    self.evaluate_scheduled = false;
 }
 
 // Frees every preloaded Script
@@ -91,7 +94,7 @@ fn tailHook(base: *ScriptManagerBase) void {
     // Page makes this safe to call multiple times.
     frame.documentIsLoaded();
 
-    if (base.async_scripts.first == null and self.frame_notified_of_completion == false) {
+    if (base.async_scripts.first == null and base.ordered_scripts.first == null and base.graph_scripts.first == null and self.frame_notified_of_completion == false) {
         self.frame_notified_of_completion = true;
         frame.scriptsCompletedLoading();
     }
@@ -144,6 +147,8 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
 
     const owned_url = try arena.dupeSentinel(u8, url, 0);
 
+    const settings = corsSettings(if (element) |e| e.asElement() else null, false);
+
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,
@@ -154,6 +159,7 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         .source = .{ .remote = .empty },
         .extra = .preload,
         .hint_element = element,
+        .mute_request_mode = settings.request_mode,
     };
 
     try self.preloaded_scripts.putNoClobber(self.base.allocator, owned_url, .{ .state = .{ .loading = script } });
@@ -162,8 +168,6 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
     if (comptime lp.IS_DEBUG) {
         log.debug(.http, "script queue", .{ .url = owned_url, .ctx = "preload" });
     }
-
-    const settings = corsSettings(if (element) |e| e.asElement() else null, false);
 
     try frame.makeRequest(.{
         .ctx = script,
@@ -175,7 +179,6 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         .credentials_mode = settings.credentials_mode,
         .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
         .header_callback = Script.headerCallback,
-        .data_callback = Script.dataCallback,
         .done_callback = PreloadedScript.doneCallback,
         .error_callback = PreloadedScript.errorCallback,
         .shutdown_callback = PreloadedScript.shutdownCallback,
@@ -258,8 +261,15 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
     const base_url = frame.base();
 
     const src = element.getAttributeInterned("src") orelse {
-        return self.addInlineScript(script_element, kind);
+        return self.addInlineScript(script_element, from_parser, kind);
     };
+
+    // https://html.spec.whatwg.org/#prepare-the-script-element: an empty src
+    // fires error without a fetch. Like Chrome, whitespace counts as empty.
+    if (std.mem.trim(u8, src, "\t\n\x0c\r ").len == 0) {
+        script_element._executed = true;
+        return frame.queueElementEvent(script_element.asHtml(), .@"error");
+    }
 
     // The script is remote (even data: and blob: are synthesized via HttpClient)
 
@@ -280,21 +290,17 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             break :blk .async;
         }
 
-        // Check for defer or module (before checking dynamic script default)
-        if (kind == .module or element.getAttributeInterned("defer") != null) {
-            break :blk .@"defer";
+        if (comptime from_parser) {
+            // dynamic script ignores defre
+            if (kind == .module or element.getAttributeInterned("defer") != null) {
+                break :blk .@"defer";
+            }
+            break :blk .normal;
         }
 
-        // For dynamically-inserted scripts (not from parser), default to async
-        // unless async was explicitly set to false (which removes the attribute)
-        // and defer was set to true (checked above)
-        if (comptime !from_parser) {
-            // Script has src and no explicit async/defer attributes
-            // Per HTML spec, dynamically created scripts default to async
-            break :blk .async;
-        }
-
-        break :blk .normal;
+        // Dynamically-inserted: defer has no effect. Async by default, in
+        // insertion order once force-async is cleared.
+        break :blk if (script_element._force_async) .async else .ordered;
     };
 
     if (comptime lp.IS_DEBUG) {
@@ -317,6 +323,8 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
         .frame = frame,
     } };
 
+    const settings = corsSettings(element, kind == .module);
+
     if (mode != .normal) {
         var preloaded = self.takePreload(remote_url);
         if (preloaded == null and kind == .module) {
@@ -327,6 +335,14 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
                 log.debug(.http, "script adopt", .{ .url = remote_url, .ctx = ctx, .state = if (pre.complete) "done" else "loading" });
             }
             pre.extra = frame_extra;
+
+            // The preload/prescan hint doesn't necessarily know this element's
+            // final `crossorigin` attribute, so recompute `muted` against the
+            // actual consuming <script> now.
+            pre.mute_request_mode = settings.request_mode;
+            if (pre.complete) {
+                pre.muted = settings.request_mode == .no_cors and pre.cors_cross_origin;
+            }
 
             // The adopted Script has its own arena; ours held only the URL
             // resolution, which nothing below needs.
@@ -342,7 +358,11 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             }
             if (pre.complete) {
                 // ...and no doneCallback will trigger evaluation.
-                self.base.evaluate();
+                if (mode == .@"defer") {
+                    self.base.evaluate();
+                } else {
+                    self.evaluateSoon();
+                }
             }
             return;
         }
@@ -357,13 +377,14 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
         .complete = false,
         .url = remote_url,
         .extra = frame_extra,
+        .mute_request_mode = settings.request_mode,
     };
 
     if (mode == .normal) {
         // Blocking: fetch synchronously and evaluate before the parser resumes.
 
-        // A consumed preload (waitForPreload below) is owned by us: its buffer
-        // is borrowed by `script`, so it must outlive eval.
+        // A consumed preload (waitForPreload below) is owned by us: its script
+        // cache is borrowed by `script`, so it must outlive eval.
         var consumed_preload: ?*Script = null;
         defer if (consumed_preload) |p| {
             p.deinit();
@@ -375,15 +396,20 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             defer self.base.endEvaluationWindow(was_evaluating);
 
             if (self.waitForPreload(remote_url)) |pre| {
-                // There was a preloaded script, we borrow it's source and status
+                // There was a preloaded script: take its source (both get
+                // deinit'd) and borrow its status and script cache.
                 consumed_preload = pre;
                 script.source = pre.source;
+                pre.source = .{ .remote = .empty };
                 script.encoding = pre.encoding;
+                script.script_cache = pre.script_cache;
                 script.status = pre.status;
+                // Recompute against this element's crossorigin attribute
+                // rather than trusting pre.muted, since the preload/prescan
+                // hint may have assumed different CORS settings.
+                script.muted = settings.request_mode == .no_cors and pre.cors_cross_origin;
                 script.complete = true;
             } else {
-                const settings = corsSettings(script_element.asElement(), kind == .module);
-
                 const transfer = try self.base.client.newRequest(.{
                     .url = remote_url,
                     .method = .GET,
@@ -400,12 +426,15 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
 
                 const response = try transfer.submitSync(.{});
 
-                // Take the body's arena rather than releasing it: `source`
-                // has to outlive this call, up to script.deinit().
+                // Take the body and its arena rather than releasing them:
+                // `source` has to outlive this call, up to script.deinit().
                 script.source_arena = response.arena;
                 script.source = .{ .remote = response.body };
                 script.setContentType(response.content_type);
+                script.script_cache = response.script_cache;
                 script.status = response.status;
+                script.cors_cross_origin = response.cross_origin;
+                script.muted = settings.request_mode == .no_cors and script.cors_cross_origin;
                 script.complete = true;
             }
             handover = true;
@@ -421,8 +450,9 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
         return self.evalNow(script);
     }
 
-    // async/defer: queue the script and fetch in the background; doneCallback
-    // routes it through the ready_scripts / defer_scripts draining.
+    // async/defer/ordered: queue the script and fetch in the background;
+    // doneCallback routes it through the ready_scripts / defer_scripts /
+    // ordered_scripts draining.
     self.base.scriptList(script).append(&script.node);
 
     const was_evaluating = self.base.is_evaluating;
@@ -431,8 +461,6 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
 
     const transfer = blk: {
         errdefer self.base.scriptList(script).remove(&script.node);
-
-        const settings = corsSettings(script_element.asElement(), kind == .module);
 
         const transfer = try frame.newRequest(.{
             .ctx = script,
@@ -444,7 +472,6 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             .credentials_mode = settings.credentials_mode,
             .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
             .header_callback = Script.headerCallback,
-            .data_callback = Script.dataCallback,
             .done_callback = Script.doneCallback,
             .error_callback = Script.errorCallback,
             // Nothing holds the transfer; teardown cleanup runs through
@@ -466,31 +493,58 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
 
 // A <script> with no src. Runs synchronously right now, except an inline
 // module during parsing, which waits its turn in defer_scripts.
-fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, kind: Script.Extra.FrameExtra.Kind) !void {
+fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, from_parser: bool, kind: Script.Extra.FrameExtra.Kind) !void {
     const node = script_element.asElement().asNode();
+    const first = node.firstChild() orelse {
+        // nothing to execute, but script_element._executed is still false, so
+        // if new content is added, it can still be executed later.
+        return;
+    };
 
-    const source_len = node.childTextContentLen();
+    const frame = self.frame;
+
+    const borrowed: ?[]const u8 = blk: {
+        // In most cases, we should be able to reference the text node's data
+        // directly, avoiding the dupe.
+        if (first.nextSibling() != null) {
+            // normally text nodes should be normalized/joined, but I'm not
+            // sure that's always the case.
+            break :blk null;
+        }
+        const text = first.is(Node.CData.Text) orelse break :blk null;
+        const data = &text.asCData()._data;
+        break :blk if (data.isInline()) null else data.str();
+    };
+
+    const source_len = if (borrowed) |b| b.len else node.childTextContentLen();
     if (source_len == 0) {
-        // if content is appended later, we'll execute it then since
-        // script_element._executed is still false
+        // children, but none of them text: same as no content
         return;
     }
 
-    const frame = self.frame;
-    const arena = try frame.getArena(source_len + @sizeOf(Script) + 1, "SM.addInlineScript");
+    const arena = try frame.getArena(@sizeOf(Script) + if (borrowed == null) source_len else 0, "SM.addInlineScript");
     errdefer arena.release();
 
-    const source = blk: {
-        const buf = try arena.alloc(u8, source_len + 1);
+    const source = borrowed orelse blk: {
+        const buf = try arena.alloc(u8, source_len);
         var writer: std.Io.Writer = .fixed(buf);
         try node.getChildTextContent(&writer);
-        buf[source_len] = 0;
-        break :blk buf[0..source_len :0];
+        break :blk buf;
     };
 
     script_element._executed = true;
 
-    const mode: Script.Extra.FrameExtra.Mode = if (kind == .module) .@"defer" else .normal;
+    const mode: Script.Extra.FrameExtra.Mode = blk: {
+        if (kind != .module) {
+            // classic inline scripts are always normal (ignore defer and async)
+            break :blk .normal;
+        }
+        // moduels are scheduled like remote scripts
+        if (script_element._force_async or script_element.asElement().getAttributeInterned("async") != null) {
+            break :blk .async;
+        }
+        break :blk if (from_parser) .@"defer" else .ordered;
+    };
     const script = try arena.create(Script);
     script.* = .{
         .node = .{},
@@ -506,17 +560,54 @@ fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, k
             .script_element = script_element,
             .frame = frame,
         } },
+        .microtask_pre_execute = !from_parser, //parser already ran it
+        // The sourceURL opt-out is conservative: strings and ordinary comments
+        // containing the marker also keep script-relative positions.
+        .text_position = if (from_parser and std.mem.indexOf(u8, source, "sourceURL=") == null) script_element._text_position else .{},
     };
 
-    // An inline module found during parsing waits its turn in document order.
-    // Once parsing is done, the deferred batch has already drained and won't
-    // run again, so run it immediately instead.
-    if (mode == .@"defer" and self.base.static_scripts_done == false) {
-        self.base.scriptList(script).append(&script.node);
+    switch (mode) {
+        .normal => self.evalNow(script),
+        .async => {
+            // Already complete, so no doneCallback will move it there.
+            self.base.ready_scripts.append(&script.node);
+            self.evaluateSoon();
+        },
+        .ordered => {
+            self.base.ordered_scripts.append(&script.node);
+            self.evaluateSoon();
+        },
+        .@"defer" => {
+            if (self.base.static_scripts_done) {
+                // parsing is complete, we don't process the deferred batch
+                // anymore, so run it now.
+                self.evalNow(script);
+            } else {
+                self.base.defer_scripts.append(&script.node);
+            }
+        },
+    }
+}
+
+// An async or in-order script that is already fetched when its element is
+// prepared still runs from a task, like one fetched later, so the markup and
+// script after its element go first.
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+fn evaluateSoon(self: *ScriptManager) void {
+    if (self.evaluate_scheduled) {
         return;
     }
-
-    self.evalNow(script);
+    self.frame.main_js.scheduler.add(self, struct {
+        fn run(ctx: *anyopaque) !?u32 {
+            const sm: *ScriptManager = @ptrCast(@alignCast(ctx));
+            sm.evaluate_scheduled = false;
+            sm.base.evaluate();
+            return null;
+        }
+    }.run, 0, .{ .name = "ScriptManager.evaluate" }) catch {
+        return self.base.evaluate();
+    };
+    self.evaluate_scheduled = true;
 }
 
 fn evalNow(self: *ScriptManager, script: *Script) void {
@@ -558,13 +649,14 @@ const PreloadedScript = struct {
         }
     }
 
-    fn doneCallback(ctx: *anyopaque) !void {
-        const script: *Script = @ptrCast(@alignCast(ctx));
+    fn doneCallback(transfer: *HttpClient.Transfer) !void {
+        const script: *Script = @ptrCast(@alignCast(transfer.req.ctx));
         if (script.extra != .preload) {
             // Adopted by a real <script> element (addFromElement) while the
             // fetch was in flight; complete it as a normal frame script.
-            return Script.doneCallback(ctx);
+            return Script.doneCallback(transfer);
         }
+        script.source.remote = transfer.takeBody();
         script.complete = true;
         if (comptime lp.IS_DEBUG) {
             log.debug(.http, "script fetch complete", .{ .req = script.url });
@@ -615,6 +707,8 @@ const PreloadedScript = struct {
 };
 
 const testing = @import("../testing.zig");
+const Cache = @import("../network/cache/Cache.zig");
+const SqliteCache = @import("../network/cache/SqliteCache.zig");
 const Inbox = @import("../Inbox.zig");
 
 test "ScriptManager: PreloadedScript.shutdownCallback drops a .loading preload" {
@@ -678,9 +772,13 @@ test "ScriptManager: waitForPreload stops when teardown is pending" {
     defer client.test_inbox = null;
 
     const message_arena = try client.arena_pool.acquire(.tiny, "test teardown message");
+    // the teardown check reads only whether it's a guest's
+    var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
+    link.guest = false;
     inbox.push(message_arena, .{ .cdp = .{
         .raw = try message_arena.dupe(u8, "{}"),
         .input = .{ .method = "Target.closeTarget" },
+        .link = &link,
     } });
 
     try testing.expect(sm.waitForPreload(url) == null);
@@ -772,4 +870,199 @@ test "ScriptManager: a failed preload is consumed, not refetched" {
         \\window.classic_error && window.module_error && window.import_error &&
         \\!window.failed_classic_ran && !window.failed_module_ran
     , 2000);
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+// A classic script fetched cross-origin without a `crossorigin` attribute
+// is fetched in no-cors mode: its response is opaque, so an uncaught
+// exception must be reported to window.onerror as "Script error." with no
+// location, stack, or error object.
+test "ScriptManager: a cross-origin classic script's exceptions are muted" {
+    testing.silenceLog(&.{.page_error});
+
+    const page = try testing.pageTest("mcp_nav.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try ls.local.eval(
+        \\window.caught = null;
+        \\window.addEventListener('error', (e) => {
+        \\  window.caught = { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, error: e.error };
+        \\});
+        \\const s = document.createElement('script');
+        \\s.src = 'http://localhost:9582/src/browser/tests/throws.js';
+        \\document.head.appendChild(s);
+    , null);
+
+    var runner = testing.test_session.runner(.{});
+    try runner.waitForScript(page.frame_id, "window.caught !== null", 2000);
+
+    const caught = try ls.local.exec("JSON.stringify({ ...window.caught, error: window.caught.error == null })", null);
+    try testing.expectEqual(
+        "{\"message\":\"Script error.\",\"filename\":\"\",\"lineno\":0,\"colno\":0,\"error\":true}",
+        try caught.toStringSlice(),
+    );
+}
+
+test "ScriptManager: a same-origin classic script's exceptions are not muted" {
+    testing.silenceLog(&.{.page_error});
+
+    const page = try testing.pageTest("mcp_nav.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try ls.local.eval(
+        \\window.caught = null;
+        \\window.addEventListener('error', (e) => {
+        \\  window.caught = { message: e.message, filename: e.filename, error: e.error };
+        \\});
+        \\const s = document.createElement('script');
+        \\s.src = 'http://127.0.0.1:9582/src/browser/tests/throws.js';
+        \\document.head.appendChild(s);
+    , null);
+
+    var runner = testing.test_session.runner(.{});
+    try runner.waitForScript(page.frame_id, "window.caught !== null", 2000);
+
+    const caught = try ls.local.exec("JSON.stringify({ ...window.caught, error: window.caught.error == null })", null);
+    try testing.expectEqual(
+        "{\"message\":\"Error: boom\",\"filename\":\"http://127.0.0.1:9582/src/browser/tests/throws.js\",\"error\":false}",
+        try caught.toStringSlice(),
+    );
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+// The raw-HTML prescan preloads a <script src=...> before the parser has
+// seen its attributes, so a cross-origin script's preload fetch always runs
+// in no-cors mode (muted=true). When the actual <script crossorigin=...>
+// element is parsed and adopts that preload, `muted` must be recomputed
+// against this element's real CORS settings, not copied from the preload's
+// no-cors guess.
+test "ScriptManager: adopting a preload recomputes muted for the consuming element's CORS mode" {
+    testing.silenceLog(&.{.page_error});
+
+    const page = try testing.pageTest("fixtures/preload_cors_mismatch.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    var runner = testing.test_session.runner(.{});
+    try runner.waitForScript(page.frame_id, "window.caught !== null", 2000);
+
+    const caught = try ls.local.exec("JSON.stringify({ ...window.caught, error: window.caught.error == null })", null);
+    try testing.expectEqual(
+        "{\"message\":\"Error: boom\",\"filename\":\"http://localhost:9582/src/browser/tests/throws.js\",\"error\":false}",
+        try caught.toStringSlice(),
+    );
+}
+
+// V8 keeps the muted flag baked into a code cache rather than the one the
+// consuming compile asks for, so the cached bytes carry the `muted` they were
+// compiled with and a load whose `muted` differs must compile past them.
+// Loading the same cached cross-origin script without, with, then without
+// `crossorigin` must mute, unmute, then mute again.
+test "ScriptManager: a cached cross-origin script's code cache doesn't carry muted across CORS modes" {
+    testing.silenceLog(&.{.page_error});
+
+    const client = &testing.test_session.browser.http_client;
+    var cache: Cache = .{ .kind = .{ .sqlite = try SqliteCache.init(testing.allocator, .memory, 0, false) } };
+    defer cache.deinit();
+    const previous = client.cache;
+    client.cache = &cache;
+    defer client.cache = previous;
+
+    const page = try testing.pageTest("mcp_nav.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try ls.local.eval(
+        \\window.caught = null;
+        \\window.addEventListener('error', (e) => {
+        \\  window.caught = { message: e.message, error: e.error == null };
+        \\});
+        \\window.load = (crossorigin) => {
+        \\  window.caught = null;
+        \\  const s = document.createElement('script');
+        \\  if (crossorigin) s.crossOrigin = 'anonymous';
+        \\  s.src = 'http://localhost:9582/src/browser/tests/throws_cacheable.js';
+        \\  document.head.appendChild(s);
+        \\};
+    , null);
+
+    const muted = "{\"message\":\"Script error.\",\"error\":true}";
+    const unmuted = "{\"message\":\"Error: boom\",\"error\":false}";
+    const steps = [_]struct { load: [:0]const u8, expected: []const u8 }{
+        // Fetched and compiled muted; stores muted bytes.
+        .{ .load = "load(false)", .expected = muted },
+        // A cache hit with muted bytes: must not consume them.
+        .{ .load = "load(true)", .expected = unmuted },
+        // Now unmuted bytes are cached: must not consume them either.
+        .{ .load = "load(false)", .expected = muted },
+    };
+
+    var runner = testing.test_session.runner(.{});
+    for (steps) |step| {
+        try ls.local.eval(step.load, null);
+        try runner.waitForScript(page.frame_id, "window.caught !== null", 2000);
+        const caught = try ls.local.exec("JSON.stringify(window.caught)", null);
+        try testing.expectEqual(step.expected, try caught.toStringSlice());
+    }
+
+    // The last load replaced the bytes again: stored muted.
+    const hit = try cache.get(testing.arena_allocator, testing.arena_allocator, .{
+        .url = "http://localhost:9582/src/browser/tests/throws_cacheable.js",
+        .timestamp = @intCast(std.Io.Timestamp.now(testing.io, .boot).toSeconds()),
+        .request_headers = &.{},
+    });
+    try testing.expect(hit.hit.script_cache != null);
+    try testing.expectEqual(true, hit.hit.script_cache_muted);
+}
+
+// Muting follows the script that threw, not the thrown value: a value with
+// no stack of its own (here an Error-like object, thrown from a timer) is
+// still muted.
+test "ScriptManager: a cross-origin classic script's Error-like exceptions are muted" {
+    testing.silenceLog(&.{.page_error});
+
+    const page = try testing.pageTest("mcp_nav.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try ls.local.eval(
+        \\window.caught = null;
+        \\window.addEventListener('error', (e) => {
+        \\  window.caught = { message: e.message, filename: e.filename, lineno: e.lineno, colno: e.colno, error: e.error };
+        \\});
+        \\const s = document.createElement('script');
+        \\s.src = 'http://localhost:9582/src/browser/tests/throws_error_like.js';
+        \\document.head.appendChild(s);
+    , null);
+
+    var runner = testing.test_session.runner(.{});
+    try runner.waitForScript(page.frame_id, "window.caught !== null", 2000);
+
+    const caught = try ls.local.exec("JSON.stringify({ ...window.caught, error: window.caught.error == null })", null);
+    try testing.expectEqual(
+        "{\"message\":\"Script error.\",\"filename\":\"\",\"lineno\":0,\"colno\":0,\"error\":true}",
+        try caught.toStringSlice(),
+    );
 }

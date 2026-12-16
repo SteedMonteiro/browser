@@ -100,6 +100,16 @@ pub extern "c" fn html5ever_parse_fragment(
     allow_declarative_shadow: bool,
 ) void;
 
+// 0-based, the column in UTF-16 code units.
+pub const TextPosition = extern struct {
+    line: u32,
+    column: u32,
+};
+
+// Where the text of a <script> from html5ever_parse_document(_with_encoding)
+// starts, given its ParsedNode.data.
+pub extern "c" fn html5ever_script_text_position(data: *anyopaque) Nullable(TextPosition);
+
 pub extern "c" fn html5ever_attribute_iterator_next(ctx: *anyopaque) Nullable(Attribute);
 pub extern "c" fn html5ever_attribute_iterator_count(ctx: *anyopaque) usize;
 
@@ -221,6 +231,7 @@ pub extern "c" fn xml5ever_parse_document(
     parseErrorCallback: *const fn (ctx: *anyopaque, StringSlice) callconv(.c) void,
     popCallback: *const fn (ctx: *anyopaque, node_ref: *anyopaque) callconv(.c) void,
     createCommentCallback: *const fn (ctx: *anyopaque, StringSlice) callconv(.c) ?*anyopaque,
+    createCDATASectionCallback: *const fn (ctx: *anyopaque, StringSlice) callconv(.c) ?*anyopaque,
     createProcessingInstruction: *const fn (ctx: *anyopaque, StringSlice, StringSlice) callconv(.c) ?*anyopaque,
     appendDoctypeToDocument: *const fn (ctx: *anyopaque, StringSlice, StringSlice, StringSlice) callconv(.c) void,
     addAttrsIfMissingCallback: *const fn (ctx: *anyopaque, target_ref: *anyopaque, AttributeIterator) callconv(.c) void,
@@ -239,6 +250,17 @@ pub extern "c" fn xml5ever_validate_document(
     ctx: *anyopaque,
     parseErrorCallback: *const fn (ctx: *anyopaque, StringSlice) callconv(.c) void,
 ) void;
+
+// The attributes of `xml`'s root element, if it's an unprefixed `local` whose
+// start tag is complete (see lib.rs).
+pub extern "c" fn xml5ever_root_element(
+    xml: [*c]const u8,
+    len: usize,
+    local: [*c]const u8,
+    local_len: usize,
+    ctx: *anyopaque,
+    callback: *const fn (ctx: *anyopaque, name: StringSlice, value: StringSlice) callconv(.c) void,
+) bool;
 
 // 0: no reference starts with `name`, 1: `name` is a prefix of one,
 // 2: `name` is one, its codepoints are in `out` (out[1] == 0 for a single one).
@@ -350,6 +372,13 @@ pub extern "c" fn encoding_decoder_decode(
 
 pub extern "c" fn encoding_decoder_free(decoder: *anyopaque) void;
 
+pub extern "c" fn encoding_decoder_max_utf8_buffer_length(decoder: *anyopaque, input_len: usize) usize;
+
+// A decoder in caller-owned memory, never freed (see lib.rs).
+pub extern "c" fn encoding_decoder_size() usize;
+pub extern "c" fn encoding_decoder_align() usize;
+pub extern "c" fn encoding_decoder_init(handle: *anyopaque, out: *anyopaque) u8;
+
 // Encoding API (UTF-8 to legacy encoding with NCR fallback)
 const EncodeResult = extern struct {
     status: u8,
@@ -380,6 +409,7 @@ pub const PrescanResource = enum(u32) {
     script = 0,
     module = 1,
     base = 2,
+    stylesheet = 3,
     _,
 };
 

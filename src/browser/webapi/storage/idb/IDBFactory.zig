@@ -55,6 +55,10 @@ pub fn open(_: *IDBFactory, name: []const u8, version: ?u64, exec: *Execution) !
         ._gate_waiter = .{ .ctx = exec.js, .wake = OpenContext.wakeUp, .cancel = OpenContext.cancelParked },
     });
 
+    // Take the strong ref before scheduling: once scheduled, the event fires whatever we return.
+    try request.strongRef(exec);
+    errdefer if (request.takeRef()) |s| s.release();
+
     try exec.js.scheduler.add(ctx, OpenContext.run, 0, .{
         .name = "IDBFactory.open",
         .finalizer = OpenContext.cancelled,
@@ -89,7 +93,7 @@ const OpenContext = struct {
         if (self._upgrade) |txn| {
             self.request._txn = .none;
             txn._db._txn = null;
-            txn.releaseRef(self.exec.page);
+            txn.releaseRef(self.exec.page.group);
         }
         self.exec._factory.destroy(self);
     }
@@ -182,7 +186,7 @@ const OpenContext = struct {
         const failed = txn.aborted() or db._closed;
         self.request._txn = .none;
         db._txn = null;
-        txn.releaseRef(exec.page);
+        txn.releaseRef(exec.page.group);
 
         if (failed) {
             self.request._result = .{ .none = js.Undefined{} };
@@ -267,7 +271,7 @@ const OpenContext = struct {
             errdefer {
                 self.request._txn = .none;
                 db._txn = null;
-                txn.releaseRef(exec.page);
+                txn.releaseRef(exec.page.group);
             }
             self.request._txn = .{ .borrowed = txn };
             db._txn = txn;
@@ -310,6 +314,10 @@ pub fn deleteDatabase(_: *IDBFactory, name: []const u8, exec: *Execution) !*IDBR
         .exec = exec,
         ._gate_waiter = .{ .ctx = exec.js, .wake = DeleteContext.wakeUp, .cancel = DeleteContext.cancelParked },
     });
+
+    // See open.
+    try request.strongRef(exec);
+    errdefer if (request.takeRef()) |s| s.release();
 
     try exec.js.scheduler.add(ctx, DeleteContext.run, 0, .{
         .name = "IDBFactory.deleteDatabase",

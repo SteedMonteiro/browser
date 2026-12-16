@@ -16,7 +16,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
@@ -25,7 +24,9 @@ const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
 const Transfer = @import("../../network/HttpClient.zig").Transfer;
 
+const Event = @import("Event.zig");
 const EventTarget = @import("EventTarget.zig");
+const MessagePort = @import("MessagePort.zig");
 const MessageEvent = @import("event/MessageEvent.zig");
 const ErrorEvent = @import("event/ErrorEvent.zig");
 const DedicatedWorkerGlobalScope = @import("DedicatedWorkerGlobalScope.zig");
@@ -48,15 +49,17 @@ _frame_id: u32,
 _loader_id: u32,
 
 _proto: *EventTarget,
-_frame: *Frame,
+/// `Frame` that created the `Worker`, which goes away with it.
+_frame: js.FrameHandle,
 _arena: *lp.Arena,
-_worker_scope: *DedicatedWorkerGlobalScope,
+/// null once deinitialized. Another `Frame` can keep the `Worker` object past
+/// that.
+_worker_scope: ?*DedicatedWorkerGlobalScope,
 
 _url: [:0]const u8,
 _type: WorkerType = .classic,
 _script_loaded: bool = false,
 _script_arena: ?*lp.Arena = null,
-_script_buffer: std.ArrayList(u8) = .empty,
 _http_transfer: ?*Transfer = null,
 
 // Event handlers
@@ -72,28 +75,32 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
     errdefer arena.release();
 
     const resolved_url = try URL.resolve(arena.allocator(), frame.base(), url, .{ .encoding = frame.charset });
-    const self = try frame.page.factory.eventTargetWithAllocator(arena.allocator(), Worker{
+    const self = try frame._factory.eventTarget(Worker{
         ._arena = arena,
         ._proto = undefined,
-        ._frame = frame,
+        ._frame = frame.handle(),
         ._url = resolved_url,
         ._type = if (options) |o| o.type else .classic,
-        ._worker_scope = undefined,
+        ._worker_scope = null,
         ._frame_id = session.nextFrameId(),
         ._loader_id = session.nextLoaderId(),
     });
-    const dedicated_worker = try DedicatedWorkerGlobalScope.init(self, resolved_url);
+    errdefer frame._factory.destroy(self);
+
+    const dedicated_worker = try DedicatedWorkerGlobalScope.init(self, resolved_url, frame);
     errdefer dedicated_worker.deinit();
 
     self._worker_scope = dedicated_worker;
     try frame.trackWorker(self);
+    // The errdefers above free what Frame.deinit would deinit again.
+    errdefer frame.removeWorker(self);
 
     if (session.load_resources.worker == false) {
         frame.page.status.noteSkipped(.worker);
         return self;
     }
 
-    self._script_arena = try session.getArena(.large, "Worker.script");
+    self._script_arena = try session.getArena(.small, "Worker.script");
     errdefer self.releaseScriptArena();
 
     const transfer = frame.newRequest(.{
@@ -107,13 +114,11 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
         .request_mode = .same_origin,
         .credentials_mode = .same_origin,
         .header_callback = httpHeaderCallback,
-        .data_callback = httpDataCallback,
         .done_callback = httpDoneCallback,
         .error_callback = httpErrorCallback,
         .shutdown_callback = httpShutdownCallback,
     }) catch |err| {
         log.debug(.browser, "Worker request", .{ .url = resolved_url, .err = err });
-        frame.removeWorker(self);
         return err;
     };
 
@@ -125,7 +130,6 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
 
     transfer.submit() catch |err| {
         log.debug(.browser, "Worker request", .{ .url = resolved_url, .err = err });
-        frame.removeWorker(self);
         return err;
     };
     return self;
@@ -136,8 +140,11 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
 pub fn deinit(self: *Worker) void {
     self.terminate();
     self.releaseScriptArena();
-    self._worker_scope.deinit();
-    self._frame.page.event_listeners.removeTarget(self.asEventTarget());
+    if (self._worker_scope) |scope| {
+        self._worker_scope = null;
+        scope.deinit();
+    }
+    self._frame.pageGroup().event_listeners.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
@@ -157,23 +164,17 @@ fn httpHeaderCallback(transfer: *Transfer) !Transfer.HeaderResult {
         return .abort;
     }
 
-    try self._script_buffer.ensureTotalCapacityPrecise(self._script_arena.?.allocator(), transfer.bodyLen());
-
     return .proceed;
 }
 
-fn httpDataCallback(transfer: *Transfer, data: []const u8) !void {
+fn httpDoneCallback(transfer: *Transfer) !void {
     const self: *Worker = @ptrCast(@alignCast(transfer.req.ctx));
-    try self._script_buffer.appendSlice(self._script_arena.?.allocator(), data);
-}
-
-fn httpDoneCallback(ctx: *anyopaque) !void {
-    const self: *Worker = @ptrCast(@alignCast(ctx));
     self._http_transfer = null;
     defer self.releaseScriptArena();
 
     const url = self._url;
-    const script = self._script_buffer.items;
+    // Evaluated synchronously, so borrowing the transfer's body is fine.
+    const script = transfer.responseBody();
 
     if (comptime lp.IS_DEBUG) {
         log.info(.browser, "worker fetch done", .{
@@ -186,8 +187,9 @@ fn httpDoneCallback(ctx: *anyopaque) !void {
 }
 
 fn loadInitialScript(self: *Worker, script: []const u8) !void {
-    if (self._worker_scope._closed) return;
-    const js_context = self._worker_scope._proto.js;
+    const worker_scope = self._worker_scope orelse return;
+    if (worker_scope._closed) return;
+    const js_context = worker_scope._proto.js;
 
     if (js_context.env.terminatePending()) {
         return;
@@ -207,7 +209,7 @@ fn loadInitialScript(self: *Worker, script: []const u8) !void {
     // httpErrorCallback path.
     defer {
         self._script_loaded = true;
-        self._worker_scope.drainPendingMessages();
+        worker_scope.drainPendingMessages();
     }
 
     var ls: js.Local.Scope = undefined;
@@ -234,7 +236,7 @@ fn loadInitialScript(self: *Worker, script: []const u8) !void {
             self.fireErrorEvent(caught.exception orelse @errorName(err), null);
             return;
         },
-        .module => js_context.module(false, &ls.local, script, self._url, true) catch |err| {
+        .module => js_context.module(false, &ls.local, script, self._url, .{}, true, null, null) catch |err| {
             if (js_context.env.terminatePending()) {
                 return;
             }
@@ -260,7 +262,7 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     const self: *Worker = @ptrCast(@alignCast(ctx));
     self._http_transfer = null;
     self.releaseScriptArena();
-    if (self._worker_scope._closed) return;
+    if (self._worker_scope) |scope| if (scope._closed) return;
 
     // TransferCanceled is not a load failure: terminate() (or worker teardown)
     // cancelled a still-inflight script fetch. We shouldn't fireErrorEvent
@@ -278,17 +280,33 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     // dropped at the "no listener" check) rather than accumulating until
     // worker teardown. Future postMessages then schedule normally.
     self._script_loaded = true;
-    self._worker_scope.drainPendingMessages();
+    if (self._worker_scope) |worker_scope| {
+        worker_scope.drainPendingMessages();
+    }
 
     if (!canceled) {
-        self.fireErrorEvent(@errorName(err), null);
+        self.fireLoadError() catch |fire_err| {
+            log.debug(.browser, "worker fire error", .{ .err = fire_err });
+        };
     }
+}
+
+// A script that fails to load gets a plain Event, not an ErrorEvent.
+fn fireLoadError(self: *Worker) !void {
+    const frame = self._frame.get() orelse return;
+    const target = self.asEventTarget();
+    if (!frame._event_manager.hasDirectListeners(target, "error")) {
+        return;
+    }
+    const event = try Event.initTrusted(comptime .wrap("error"), .{}, frame.page);
+    try frame._event_manager.dispatchDirect(target, event, .{
+        .context = "Worker.onerror",
+    });
 }
 
 fn releaseScriptArena(self: *Worker) void {
     const arena = self._script_arena orelse return;
     self._script_arena = null;
-    self._script_buffer = .empty;
     arena.release();
 }
 
@@ -300,12 +318,15 @@ fn fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Glo
 }
 
 fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Global) !void {
-    if (self._worker_scope._closed) {
+    if (self._worker_scope) |scope| if (scope._closed) {
         if (error_value) |value| value.release();
         return;
-    }
-    const frame = self._frame;
+    };
     const target = self.asEventTarget();
+    const frame = self._frame.get() orelse {
+        if (error_value) |ev| ev.release();
+        return;
+    };
     // Check if there are any listeners
     if (!frame._event_manager.hasDirectListeners(target, "error")) {
         if (error_value) |ev| ev.release();
@@ -326,27 +347,38 @@ fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Gl
 }
 
 pub fn terminate(self: *Worker) void {
-    self._worker_scope.close();
+    if (self._worker_scope) |scope| {
+        scope.close();
+    }
 }
 
 // Posts a message from the frame to the worker.
-pub fn postMessage(self: *Worker, data: js.Value) !void {
-    try self._worker_scope.receiveMessage(data);
+pub fn postMessage(self: *Worker, data: js.Value, transfer: ?js.Value, exec: *js.Execution) !void {
+    const ports = try MessagePort.transferList(transfer);
+    const worker_scope = self._worker_scope orelse {
+        // Dropped, as for a terminated worker. It's still serialized, into the
+        // caller's realm, so the transferred ports detach and bad data throws.
+        const cloned = try MessagePort.cloneMessage(data, ports, exec);
+        cloned.release();
+        return;
+    };
+    if (worker_scope._closed) {
+        const cloned = try MessagePort.cloneMessage(data, ports, exec);
+        cloned.release();
+        return;
+    }
+    try worker_scope.receiveMessage(data, ports);
 }
 
 // Called internally by DedicatedWorkerGlobalScope when it wants to post a message to us
-pub fn receiveMessage(self: *Worker, data: js.Value) !void {
-    if (self._worker_scope._closed) return;
-    const frame = self._frame;
-    const cloned_data = blk: {
-        var ls: js.Local.Scope = undefined;
-        frame.js.localScope(&ls);
-        defer ls.deinit();
+pub fn receiveMessage(self: *Worker, data: js.Value, transfer: []const *MessagePort) !void {
+    if (self._worker_scope) |scope| if (scope._closed) return;
+    // The worker doesn't run past the frame that created it.
+    const frame = self._frame.get() orelse return;
 
-        // clones from where it currently is (the Worker context) to our Page's context
-        const cloned = data.structuredCloneTo(&ls.local) catch |err| break :blk err;
-        break :blk cloned.persist();
-    };
+    // clones from where it currently is (the Worker context) to our Page's context
+    const message = try MessagePort.cloneMessage(data, transfer, &frame.js.execution);
+    errdefer message.release();
 
     const message_arena = try frame.getArena(.tiny, "Worker.receiveMessage");
     errdefer message_arena.release();
@@ -354,26 +386,26 @@ pub fn receiveMessage(self: *Worker, data: js.Value) !void {
     const callback = try message_arena.create(ReceiveMessageCallback);
     callback.* = .{
         .worker = self,
-        .data = cloned_data,
+        .message = message,
         .arena = message_arena,
     };
 
     try frame.js.scheduler.add(callback, ReceiveMessageCallback.run, 0, .{
         .name = "Worker.receiveMessage",
+        .kind = .message,
+        .parent = message.task,
         .finalizer = ReceiveMessageCallback.cancelled,
     });
 }
 
 const ReceiveMessageCallback = struct {
-    data: anyerror!js.Value.Global,
+    message: MessagePort.Message,
     arena: *lp.Arena,
     worker: *Worker,
 
     fn cancelled(ctx: *anyopaque) void {
         const self: *ReceiveMessageCallback = @ptrCast(@alignCast(ctx));
-        if (self.data) |d| {
-            d.release();
-        } else |_| {}
+        self.message.release();
         self.deinit();
     }
 
@@ -384,22 +416,28 @@ const ReceiveMessageCallback = struct {
     fn run(ctx: *anyopaque) !?u32 {
         const self: *ReceiveMessageCallback = @ptrCast(@alignCast(ctx));
         defer self.deinit();
+        defer self.message.releasePorts();
 
         const worker = self.worker;
-        if (worker._worker_scope._closed) {
-            if (self.data) |data| data.release() else |_| {}
+        if (worker._worker_scope) |scope| if (scope._closed) {
+            if (self.message.data) |d| d.release();
             return null;
-        }
-        const frame = worker._frame;
+        };
         const target = worker.asEventTarget();
+        const frame = worker._frame.get() orelse {
+            if (self.message.data) |d| {
+                d.release();
+            }
+            return null;
+        };
 
-        // If data is null, structured clone failed - fire messageerror
-        const data = self.data catch |err| {
+        // If data is null, deserialization failed - fire messageerror
+        const data = self.message.data orelse {
             if (!frame._event_manager.hasDirectListeners(target, "messageerror")) {
                 return null;
             }
             const event = (try MessageEvent.initTrusted(comptime .wrap("messageerror"), .{
-                .data = .{ .string = @errorName(err) },
+                .ports = self.message.ports,
                 .bubbles = false,
                 .cancelable = false,
             }, frame.page)).asEvent();
@@ -415,6 +453,7 @@ const ReceiveMessageCallback = struct {
 
         const event = (try MessageEvent.initTrusted(comptime .wrap("message"), .{
             .data = .{ .value = data },
+            .ports = self.message.ports,
             .bubbles = false,
             .cancelable = false,
         }, frame.page)).asEvent();

@@ -1,4 +1,6 @@
 <!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <div id=attr1 ClasS="sHow"></div>
@@ -32,6 +34,10 @@
   testing.expectEqual('sHow', an1.value);
   testing.expectEqual(el1.getAttributeNode('class'), an1);
   testing.expectEqual(null, an1.namespaceURI);
+  testing.expectEqual(true, an1.specified);
+  testing.expectEqual(true, 'specified' in Attr.prototype);
+  testing.expectEqual(true, el1.attributes[0].specified);
+  testing.expectEqual(true, document.createAttribute('data-x').specified);
 
   const script_id_node = $('#attributes').getAttributeNode('id')
   testing.withError((err) => {
@@ -434,7 +440,7 @@
   {
     const XLINK = 'http://www.w3.org/1999/xlink';
     const el = document.createElement('div');
-    el.setAttribute('xlink:href', '#a');
+    el.setAttributeNS(XLINK, 'xlink:href', '#a');
     el.setAttribute('title', 't');
 
     testing.expectEqual('#a', el.getAttributeNodeNS(XLINK, 'href').value);
@@ -450,6 +456,15 @@
 
     const attr = document.createAttribute('data-n');
     attr.value = '1';
+    testing.diverges('Chrome: setAttribute("xlink:href") has a null namespace; we match it by its xlink: prefix', () => {
+      const plain = document.createElement('div');
+      plain.setAttribute('xlink:href', '#b');
+      testing.expectEqual('#b', plain.getAttributeNodeNS(XLINK, 'href').value);
+      testing.expectEqual('#b', plain.getAttributeNS(XLINK, 'href'));
+      plain.removeAttributeNS(XLINK, 'href');
+      testing.expectEqual(false, plain.hasAttribute('xlink:href'));
+    });
+
     testing.expectEqual(null, el.setAttributeNodeNS(attr));
     testing.expectEqual(el, attr.ownerElement);
 

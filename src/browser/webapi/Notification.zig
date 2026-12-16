@@ -19,7 +19,7 @@
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const EventTarget = @import("EventTarget.zig");
 
@@ -79,13 +79,13 @@ pub fn init(title: []const u8, options_: ?Options, exec: *const Execution) !*Not
     });
 }
 
-pub fn deinit(self: *Notification, page: *Page) void {
-    page.removeTarget(self._proto);
+pub fn deinit(self: *Notification, group: *PageGroup) void {
+    group.removeTarget(self._proto);
     self._arena.release();
 }
 
-pub fn releaseRef(self: *Notification, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Notification, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *Notification) void {
@@ -130,15 +130,6 @@ fn getLang(self: *const Notification) []const u8 {
 fn getDir(self: *const Notification) []const u8 {
     return self._dir;
 }
-fn getSilent(self: *const Notification) bool {
-    return self._silent;
-}
-fn getRequireInteraction(self: *const Notification) bool {
-    return self._require_interaction;
-}
-fn getRenotify(self: *const Notification) bool {
-    return self._renotify;
-}
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Notification);
@@ -164,9 +155,9 @@ pub const JsApi = struct {
     pub const tag = bridge.accessor(getTag, null, .{});
     pub const lang = bridge.accessor(getLang, null, .{});
     pub const dir = bridge.accessor(getDir, null, .{});
-    pub const silent = bridge.accessor(getSilent, null, .{});
-    pub const requireInteraction = bridge.accessor(getRequireInteraction, null, .{});
-    pub const renotify = bridge.accessor(getRenotify, null, .{});
+    pub const silent = bridge.fastAccessor("_silent", null);
+    pub const requireInteraction = bridge.fastAccessor("_require_interaction", null);
+    pub const renotify = bridge.fastAccessor("_renotify", null);
 };
 
 const testing = @import("../../testing.zig");

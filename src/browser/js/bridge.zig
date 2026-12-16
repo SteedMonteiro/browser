@@ -20,7 +20,6 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const Frame = @import("../Frame.zig");
-const Factory = @import("../Factory.zig");
 const reflect = @import("../reflect.zig");
 
 const js = @import("js.zig");
@@ -40,6 +39,10 @@ pub fn Builder(comptime T: type) type {
 
         pub fn accessor(comptime getter: anytype, comptime setter: anytype, comptime opts: Caller.Function.Opts) Accessor {
             return Accessor.init(T, getter, setter, opts);
+        }
+
+        pub fn fastAccessor(comptime getter_field: []const u8, comptime setter: anytype) FastAccessor {
+            return .init(T, getter_field, setter);
         }
 
         pub fn function(comptime func: anytype, comptime opts: Caller.Function.Opts) Function {
@@ -68,6 +71,10 @@ pub fn Builder(comptime T: type) type {
 
         pub fn iterator(comptime func: anytype, comptime opts: Iterator.Opts) Iterator {
             return Iterator.init(T, func, opts);
+        }
+
+        pub fn arrayIterator(comptime opts: ArrayIterator) ArrayIterator {
+            return opts;
         }
 
         pub fn callable(comptime func: anytype, comptime opts: Callable.Opts) Callable {
@@ -119,18 +126,6 @@ pub const Constructor = struct {
                     }
                     defer caller.deinit();
 
-                    // Constructors are a JS-execution boundary, just like
-                    // [CEReactions] methods. Open a reactions scope so any
-                    // callbacks queued by the user's constructor body (or
-                    // by attribute_changed reactions queued before invocation)
-                    // drain at the constructor's exit, not later.
-                    const ce_frame: ?*Frame = switch (caller.local.ctx.global) {
-                        .frame => |frame| frame,
-                        .worker => null,
-                    };
-                    const ce_checkpoint: usize = if (ce_frame) |frame| frame._ce_reactions.push() else 0;
-                    defer if (ce_frame) |frame| frame._ce_reactions.popAndInvoke(ce_checkpoint, frame);
-
                     caller.constructor(T, func, handle.?, .{
                         .new_target = opts.new_target,
                     });
@@ -145,6 +140,7 @@ pub const Function = struct {
     arity: usize,
     noop: bool = false,
     wpt_only: bool = false,
+    unforgeable: bool = false, // Web IDL [LegacyUnforgeable]
     js_name: ?[:0]const u8 = null,
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
@@ -156,9 +152,10 @@ pub const Function = struct {
             .cache = opts.cache,
             .static = opts.static,
             .wpt_only = opts.wpt_only,
+            .unforgeable = opts.unforgeable,
             .js_name = opts.js_name,
             .exposed = opts.exposed,
-            .rejects_bad_receiver = returnsPromise(@TypeOf(func)),
+            .rejects_bad_receiver = reflect.returnsPromise(@TypeOf(func)),
             .arity = getArity(@TypeOf(func), if (opts.static) 0 else 1),
             .func = if (opts.noop) noopFunction else struct {
                 fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
@@ -169,14 +166,6 @@ pub const Function = struct {
     }
 
     pub fn noopFunction(_: ?*const v8.FunctionCallbackInfo) callconv(.c) void {}
-
-    fn returnsPromise(comptime F: type) bool {
-        const R = @typeInfo(F).@"fn".return_type orelse return false;
-        return switch (@typeInfo(R)) {
-            .error_union => |eu| eu.payload,
-            else => R,
-        } == js.Promise;
-    }
 
     fn getArity(comptime T: type, comptime start: usize) usize {
         const Execution = js.Execution;
@@ -208,9 +197,8 @@ pub const Function = struct {
                 break;
             }
 
-            // A slice of js.Value is always bound as variadic (see
-            // Caller.getArgs) and variadics contribute 0 to length.
-            if (@typeInfo(PT) == .pointer and @typeInfo(PT).pointer.size == .slice and @typeInfo(PT).pointer.child == js.Value) {
+            // a rest parameter contributes 0 to length
+            if (@typeInfo(PT) == .@"struct" and @hasDecl(PT, "js_variadic")) {
                 break;
             }
             count += 1;
@@ -254,14 +242,52 @@ pub const Accessor = struct {
         }
 
         if (@typeInfo(@TypeOf(setter)) != .null) {
+            const setter_opts = if (opts.cache == null) opts else blk: {
+                // strip caching opts from the setter
+                var o = opts;
+                o.cache = null;
+                break :blk o;
+            };
             accessor.setter = struct {
                 fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
-                    Caller.Function.call(T, handle.?, setter, opts);
+                    Caller.Function.call(T, handle.?, setter, setter_opts);
                 }
             }.wrap;
         }
 
         return accessor;
+    }
+};
+
+// An accessor whose getter reads a field of T, which lets it have a V8 Fast
+// API variant (see Caller.FastFunction). The setter is a regular one.
+pub const FastAccessor = struct {
+    getter: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
+    setter: ?*const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void = null,
+    fast_getter: *const v8.CFunction,
+
+    fn init(comptime T: type, comptime getter_field: []const u8, comptime setter: anytype) FastAccessor {
+        var fast_accessor = FastAccessor{
+            .fast_getter = Caller.FastFunction.createFieldGetter(T, getter_field),
+            .getter = struct {
+                fn _wrap(self: *const T) @FieldType(T, getter_field) {
+                    return @field(self, getter_field);
+                }
+                fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
+                    Caller.Function.call(T, handle.?, _wrap, .{});
+                }
+            }.wrap,
+        };
+
+        if (@typeInfo(@TypeOf(setter)) != .null) {
+            fast_accessor.setter = struct {
+                fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
+                    Caller.Function.call(T, handle.?, setter, .{});
+                }
+            }.wrap;
+        }
+
+        return fast_accessor;
     }
 };
 
@@ -661,6 +687,13 @@ pub const Iterator = struct {
     }
 };
 
+// An interface with an indexed getter thatgets `Array.prototype`.values as its
+// Iff it's also `iterable<T>`, The `forEach`, `entries`, `keys` and `values` from
+// `iterable<T>.
+pub const ArrayIterator = struct {
+    iterable: bool,
+};
+
 const Callable = struct {
     func: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
 
@@ -707,12 +740,15 @@ pub const Property = struct {
 };
 
 pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
-    const v8_isolate = v8.v8__PropertyCallbackInfo__GetIsolate(handle).?;
+    // The window being read, not the caller's: a property read doesn't enter
+    // the receiver's context, so the parent reading `iframe.contentWindow.abc`
+    // is still in the parent's current context.
+    const holder = v8.v8__PropertyCallbackInfo__This(handle).?;
 
     // During snapshot creation, there's no Context in embedder data yet.
     // I hate this check, but there doesn't seem to be a way to add this method
     // to the global, without triggering it during snapshot creation.
-    const v8_context = v8.v8__Isolate__GetCurrentContext(v8_isolate) orelse return js.Intercepted.no;
+    const v8_context = v8.v8__Object__GetCreationContext(holder) orelse return js.Intercepted.no;
     const ctx: *Context = @ptrCast(@alignCast(v8.v8__Context__GetAlignedPointerFromEmbedderData(v8_context, 1) orelse return js.Intercepted.no));
 
     var caller: Caller = undefined;
@@ -721,10 +757,6 @@ pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8
 
     const local = &caller.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const property: []const u8 = js.String.toSlice(.{ .local = local, .handle = @ptrCast(c_name.?) }) catch {
         return js.Intercepted.no;
     };
@@ -732,8 +764,16 @@ pub fn unknownWindowPropertyCallback(c_name: ?*const v8.Name, handle: ?*const v8
     // Only Page contexts have document.getElementById lookup
     switch (local.ctx.global) {
         .frame => |frame| {
+            // a child frame's name wins over an element id, as the spec's
+            // named access on Window object orders them
+            if (frame.window.getNamedFrame(property, frame)) |access| {
+                const js_val = local.zigValueToJs(access, .{}) catch return js.Intercepted.no;
+                var pc = Caller.PropertyCallbackInfo{ .handle = handle.? };
+                pc.getReturnValue().set(js_val);
+                return js.Intercepted.yes;
+            }
             const document = frame.document;
-            if (document.getElementById(property, frame)) |el| {
+            if (document.getElementById(property)) |el| {
                 const js_val = local.zigValueToJs(el, .{}) catch return js.Intercepted.no;
                 var pc = Caller.PropertyCallbackInfo{ .handle = handle.? };
                 pc.getReturnValue().set(js_val);
@@ -996,6 +1036,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/TaskController.zig"),
     @import("../webapi/TaskSignal.zig"),
     @import("../webapi/event/TaskPriorityChangeEvent.zig"),
+    @import("../webapi/event/SecurityPolicyViolationEvent.zig"),
     @import("../webapi/CData.zig"),
     @import("../webapi/cdata/Comment.zig"),
     @import("../webapi/cdata/Text.zig"),
@@ -1012,6 +1053,13 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/css/CSSRuleList.zig"),
     @import("../webapi/css/CSSStyleDeclaration.zig"),
     @import("../webapi/css/CSSStyleRule.zig"),
+    @import("../webapi/css/GenericRule.zig"),
+    @import("../webapi/css/CSSGroupingRule.zig"),
+    @import("../webapi/css/CSSConditionRule.zig"),
+    @import("../webapi/css/CSSMediaRule.zig"),
+    @import("../webapi/css/CSSSupportsRule.zig"),
+    @import("../webapi/css/CSSLayerBlockRule.zig"),
+    @import("../webapi/css/MediaList.zig"),
     @import("../webapi/css/CSSStyleSheet.zig"),
     @import("../webapi/css/CSSStyleProperties.zig"),
     @import("../webapi/css/FontFace.zig"),
@@ -1067,6 +1115,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/element/html/Embed.zig"),
     @import("../webapi/element/html/FieldSet.zig"),
     @import("../webapi/element/html/Font.zig"),
+    @import("../webapi/element/html/FrameElement.zig"),
     @import("../webapi/element/html/FrameSet.zig"),
     @import("../webapi/element/html/Form.zig"),
     @import("../webapi/element/html/Generic.zig"),
@@ -1167,6 +1216,8 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/svg/AnimatedEnumeration.zig"),
     @import("../webapi/svg/PreserveAspectRatio.zig"),
     @import("../webapi/svg/AnimatedPreserveAspectRatio.zig"),
+    @import("../webapi/svg/Rect.zig"),
+    @import("../webapi/svg/AnimatedRect.zig"),
     @import("../webapi/svg/PointList.zig"),
     @import("../webapi/svg/TransformList.zig"),
     @import("../webapi/svg/AnimatedTransformList.zig"),
@@ -1185,11 +1236,13 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/event/BlobEvent.zig"),
     @import("../webapi/event/ProgressEvent.zig"),
     @import("../webapi/event/NavigationCurrentEntryChangeEvent.zig"),
+    @import("../webapi/event/NavigateEvent.zig"),
     @import("../webapi/event/PageTransitionEvent.zig"),
     @import("../webapi/event/PopStateEvent.zig"),
     @import("../webapi/event/HashChangeEvent.zig"),
     @import("../webapi/event/MediaQueryListEvent.zig"),
     @import("../webapi/event/AnimationPlaybackEvent.zig"),
+    @import("../webapi/event/AnimationEvent.zig"),
     @import("../webapi/event/BeforeUnloadEvent.zig"),
     @import("../webapi/event/StorageEvent.zig"),
     @import("../webapi/event/DeviceMotionEvent.zig"),
@@ -1210,6 +1263,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/event/PromiseRejectionEvent.zig"),
     @import("../webapi/event/SubmitEvent.zig"),
     @import("../webapi/event/FormDataEvent.zig"),
+    @import("../webapi/event/ClipboardEvent.zig"),
     @import("../webapi/event/ToggleEvent.zig"),
     @import("../webapi/MessageChannel.zig"),
     @import("../webapi/MessagePort.zig"),
@@ -1220,6 +1274,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/ServiceWorkerContainer.zig"),
     @import("../webapi/ServiceWorkerRegistration.zig"),
     @import("../webapi/media/MediaError.zig"),
+    @import("../webapi/media/TimeRanges.zig"),
     @import("../webapi/media/TextTrack.zig"),
     @import("../webapi/media/TextTrackCue.zig"),
     @import("../webapi/media/TextTrackCueList.zig"),
@@ -1227,9 +1282,11 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/media/VTTCue.zig"),
     @import("../webapi/media/VTTRegion.zig"),
     @import("../webapi/animation/Animation.zig"),
+    @import("../webapi/animation/DocumentTimeline.zig"),
     @import("../webapi/EventTarget.zig"),
     @import("../webapi/Location.zig"),
     @import("../webapi/ModelContext.zig"),
+    @import("../webapi/event/ToolEvent.zig"),
     @import("../webapi/Navigator.zig"),
     @import("../webapi/NavigatorUAData.zig"),
     @import("../webapi/Notification.zig"),
@@ -1266,12 +1323,17 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/Performance.zig"),
     @import("../webapi/EventCounts.zig"),
     @import("../webapi/PluginArray.zig"),
+    @import("../webapi/MimeTypeArray.zig"),
     @import("../webapi/MutationObserver.zig"),
     @import("../webapi/IntersectionObserver.zig"),
     @import("../webapi/geolocation/Geolocation.zig"),
     @import("../webapi/geolocation/GeolocationPosition.zig"),
     @import("../webapi/geolocation/GeolocationCoordinates.zig"),
     @import("../webapi/geolocation/GeolocationPositionError.zig"),
+    @import("../webapi/payment/PaymentRequest.zig"),
+    @import("../webapi/payment/PaymentResponse.zig"),
+    @import("../webapi/payment/PaymentRequestUpdateEvent.zig"),
+    @import("../webapi/payment/PaymentMethodChangeEvent.zig"),
     @import("../webapi/CustomElementRegistry.zig"),
     @import("../webapi/ResizeObserver.zig"),
     @import("../webapi/IdleDeadline.zig"),
@@ -1281,18 +1343,22 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/FileReader.zig"),
     @import("../webapi/DataTransfer.zig"),
     @import("../webapi/Screen.zig"),
+    @import("../webapi/Clipboard.zig"),
     @import("../webapi/VisualViewport.zig"),
     @import("../webapi/PerformanceObserver.zig"),
     @import("../webapi/navigation/Navigation.zig"),
     @import("../webapi/navigation/NavigationHistoryEntry.zig"),
     @import("../webapi/navigation/NavigationActivation.zig"),
+    @import("../webapi/navigation/NavigationDestination.zig"),
     @import("../webapi/canvas/CanvasRenderingContext2D.zig"),
     @import("../webapi/canvas/WebGLRenderingContext.zig"),
+    @import("../webapi/canvas/WebGL2RenderingContext.zig"),
     @import("../webapi/canvas/OffscreenCanvas.zig"),
     @import("../webapi/canvas/OffscreenCanvasRenderingContext2D.zig"),
     @import("../webapi/canvas/TextMetrics.zig"),
     @import("../webapi/canvas/CanvasGradient.zig"),
     @import("../webapi/canvas/CanvasPattern.zig"),
+    @import("../webapi/canvas/Path2D.zig"),
     @import("../webapi/SubtleCrypto.zig"),
     @import("../webapi/CryptoKey.zig"),
     @import("../webapi/Selection.zig"),
@@ -1317,6 +1383,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/webaudio/PeriodicWave.zig"),
     @import("../webapi/webaudio/BaseAudioContext.zig"),
     @import("../webapi/webaudio/OfflineAudioContext.zig"),
+    @import("../webapi/webaudio/AudioContext.zig"),
     @import("../webapi/webaudio/OfflineAudioCompletionEvent.zig"),
     @import("../webapi/webaudio/AudioNode.zig"),
     @import("../webapi/webaudio/AudioDestinationNode.zig"),
@@ -1325,6 +1392,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/webaudio/ConstantSourceNode.zig"),
     @import("../webapi/webaudio/OscillatorNode.zig"),
     @import("../webapi/webaudio/GainNode.zig"),
+    @import("../webapi/webaudio/ConvolverNode.zig"),
     @import("../webapi/webaudio/DynamicsCompressorNode.zig"),
 });
 
@@ -1398,13 +1466,17 @@ const worker_common_apis = [_]type{
     @import("../webapi/TaskController.zig"),
     @import("../webapi/TaskSignal.zig"),
     @import("../webapi/event/TaskPriorityChangeEvent.zig"),
+    @import("../webapi/event/SecurityPolicyViolationEvent.zig"),
     @import("../webapi/URL.zig"),
     @import("../webapi/URLPattern.zig"),
     @import("../webapi/canvas/OffscreenCanvas.zig"),
     @import("../webapi/canvas/OffscreenCanvasRenderingContext2D.zig"),
+    @import("../webapi/canvas/WebGLRenderingContext.zig"),
+    @import("../webapi/canvas/WebGL2RenderingContext.zig"),
     @import("../webapi/canvas/TextMetrics.zig"),
     @import("../webapi/canvas/CanvasGradient.zig"),
     @import("../webapi/canvas/CanvasPattern.zig"),
+    @import("../webapi/canvas/Path2D.zig"),
     @import("../webapi/net/WebSocket.zig"),
     @import("../webapi/net/EventSource.zig"),
     @import("../webapi/FileReader.zig"),
@@ -1473,6 +1545,12 @@ pub const JsApis = blk: {
 };
 
 // Whether Child is Ancestor or inherits from it, following the Proto chain.
+// A cross-origin Window or Location: members are own properties, the prototype
+// is null and the interface isn't exposed on the global.
+pub fn isCrossOrigin(comptime JsApi: type) bool {
+    return @hasDecl(JsApi.Meta, "cross_origin") and JsApi.Meta.cross_origin;
+}
+
 pub fn inheritsOrIs(comptime Child: type, comptime Ancestor: type) bool {
     comptime {
         const target = Ancestor.bridge.type;

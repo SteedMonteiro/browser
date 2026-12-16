@@ -4,11 +4,10 @@
 <h1 align="center">Lightpanda Browser</h1>
 <p align="center">
 <strong>The headless browser built from scratch for AI agents and automation.</strong><br>
-Not a Chromium fork. Not a WebKit patch. A new browser, written in Zig.</strong><br>
+Not a Chromium fork. Not a WebKit patch. A new browser, written in Zig.<br>
 16x lighter and 9x faster than Chromium.
 </p>
 
-</div>
 <div align="center">
 
 [![License](https://img.shields.io/github/license/lightpanda-io/browser)](https://github.com/lightpanda-io/browser/blob/main/LICENSE)
@@ -19,10 +18,10 @@ Not a Chromium fork. Not a WebKit patch. A new browser, written in Zig.</strong>
 </div>
 <div align="center">
 
-[<img width="350px" src="https://cdn.lightpanda.io/assets/images/github/execution-time-v2.svg">
+[<img width="350px" alt="Execution time: Lightpanda 9x faster than headless Chrome" src="https://cdn.lightpanda.io/assets/images/github/execution-time-v2.svg">
 ](https://github.com/lightpanda-io/demo)
 &emsp;
-[<img width="350px" src="https://cdn.lightpanda.io/assets/images/github/memory-frame-v2.svg">
+[<img width="350px" alt="Peak memory: Lightpanda uses 16x less than headless Chrome" src="https://cdn.lightpanda.io/assets/images/github/memory-frame-v2.svg">
 ](https://github.com/lightpanda-io/demo)
 </div>
 
@@ -38,69 +37,40 @@ See [benchmark details](https://github.com/lightpanda-io/demo/blob/main/BENCHMAR
 
 ## Quick start
 
+> [!TIP]
+> Working from Claude Code, Codex, Cursor or another coding agent? Add the
+> [Lightpanda skill](https://github.com/lightpanda-io/agent-skill): the agent
+> installs Lightpanda and picks the right interface (MCP, `fetch`, CDP or agent mode).
+>
+> ```console
+> npx skills add lightpanda-io/agent-skill
+> ```
+
 ### Install
 
-**Package Managers**
-
-Latest nightly from Homebrew:
+On Linux or macOS, or Windows through [WSL2](https://lightpanda.io/docs/run-locally/installation/one-liner#windows--wsl2), install the latest release:
 ```console
-brew install lightpanda-io/browser/lightpanda
+curl -fsSL https://pkg.lightpanda.io/install.sh | bash
 ```
 
-Latest nightly from Arch Linux User Repository:
+Or install the nightly build, or pin a [release](https://github.com/lightpanda-io/browser/releases) with `bash -s <version>`:
 ```console
-yay -S lightpanda-nightly-bin
+curl -fsSL https://pkg.lightpanda.io/install.sh | bash -s nightly
 ```
 
-**Download from the nightly builds**
+Other ways to install Lightpanda:
 
-You can download the last binary from the [nightly
-builds](https://github.com/lightpanda-io/browser/releases/tag/nightly) for
-Linux and MacOS for both x86_64 and aarch64.
+- [Homebrew](https://lightpanda.io/docs/run-locally/installation/package-managers#homebrew)
+- [Debian/Ubuntu (APT)](https://lightpanda.io/docs/run-locally/installation/package-managers#debianubuntu)
+- [Arch Linux (AUR)](https://lightpanda.io/docs/run-locally/installation/package-managers#arch-linux-user-repository)
+- [Nix](https://lightpanda.io/docs/run-locally/installation/package-managers#nix)
+- [npm](https://lightpanda.io/docs/run-locally/installation/package-managers#npm), for Node.js projects
+- [pip](https://lightpanda.io/docs/guides/use-python), for Python projects
+- [Docker](https://lightpanda.io/docs/run-locally/installation/docker)
+- Binaries on GitHub: the [latest release](https://github.com/lightpanda-io/browser/releases/latest) or the [nightly build](https://github.com/lightpanda-io/browser/releases/tag/nightly)
+- [Build from sources](#build-from-sources)
 
-*For Linux*
-```console
-curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-x86_64-linux && \
-chmod a+x ./lightpanda
-```
-
-Verify the binary before running anything:
-```console
-./lightpanda version
-```
-
-[Linux aarch64 is also available](https://github.com/lightpanda-io/browser/releases/tag/nightly)
-
-> **Note:** The Linux release binaries are linked against glibc. On musl-based Linux distributions (Alpine, etc.) the binary fails with `cannot execute: required file not found` because the glibc dynamic linker is missing. Use a glibc-based base image (e.g., `FROM debian:bookworm-slim` or `FROM ubuntu:24.04`) or [build from sources](#build-from-sources).
->
-> **Android / Termux:** there is no native Android build. The Linux aarch64 binary needs the glibc loader (`/lib/ld-linux-aarch64.so.1`), which Android's Bionic libc does not provide, so it fails with the same `cannot execute: required file not found` error.
-
-*For MacOS*
-```console
-curl -L -o lightpanda https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-aarch64-macos && \
-chmod a+x ./lightpanda
-```
-
-[MacOS x86_64 is also available](https://github.com/lightpanda-io/browser/releases/tag/nightly)
-
-*For Windows + WSL2*
-
-Lightpanda has no native Windows binary. Install it inside WSL following the Linux steps above.
-
-WSL not installed? Run `wsl --install` from an administrator shell, restart, then open `wsl`.
-See [Microsoft's WSL install guide](https://learn.microsoft.com/en-us/windows/wsl/install) for details.
-
-Your automation client (Puppeteer, Playwright, etc.) can run either inside WSL or on the Windows host. WSL forwards `localhost:9222` automatically.
-
-**Install from Docker**
-
-Lightpanda provides [official Docker
-images](https://hub.docker.com/r/lightpanda/browser) for both Linux amd64 and
-arm64 architectures.
-The following command fetches the Docker image and starts a new container exposing Lightpanda's CDP server on port `9222`.
-```console
-docker run -d --name lightpanda -p 127.0.0.1:9222:9222 lightpanda/browser:latest
-```
+See the [system requirements](https://lightpanda.io/docs/run-locally/installation/system-requirements).
 
 ### Dump a URL
 
@@ -410,7 +380,9 @@ model at runtime.
 It supports Anthropic, OpenAI, Gemini, Google Vertex AI, Mistral, Hugging
 Face, the multi-lab gateways [Vercel AI Gateway](https://vercel.com/ai-gateway)
 and [OpenRouter](https://openrouter.ai) (one key for hundreds of models), any OpenAI-compatible endpoint via
-`OPENAI_BASE_URL`, and local models via Ollama or llama.cpp. You can also run
+`OPENAI_BASE_URL`, local models via Ollama, llama.cpp or [LLMD](https://zml.ai/llmd),
+and OpenAI Codex with a ChatGPT subscription instead of an API key (run
+`/provider codex` in the REPL to log in). You can also run
 without an LLM using `--no-llm`, which drops you into the REPL. See the
 [agent documentation](https://lightpanda.io/docs/usage/agent) for the full
 reference.
@@ -446,6 +418,10 @@ Add to your MCP configuration:
 }
 ```
 
+To keep the tool definitions out of the client's context, expose only the
+tools you need with `--tools goto,tree,click`. `lightpanda mcp --list-tools`
+prints every tool name in that format.
+
 #### HTTP transport and independent sessions
 
 For serving several agents from one process, start the MCP server over HTTP
@@ -468,7 +444,23 @@ longer clobber each other's page:
 - The `session_new`, `session_list` and `session_close` tools manage sessions
   explicitly. Sending `DELETE /mcp` with an `Mcp-Session-Id` closes that session.
 
-[Read full documentation](https://lightpanda.io/docs/open-source/guides/mcp-server)
+The `run` tool runs a [PandaScript](https://lightpanda.io/docs/usage/pandascript)
+in the caller's session, as `lightpanda run` does, and returns its console
+output and the value it returns. It takes the source as `script`, or the `path`
+of a file that `save` wrote. Pages the script opens are closed when it ends;
+cookies and storage stay, so a login carries over to the next `run`. An optional
+`timeout` in milliseconds (default 60000) stops a stuck script. A backend can
+drive Lightpanda with one POST:
+
+```bash
+curl -s http://127.0.0.1:9223/mcp -H 'Content-Type: application/json' -d '{
+  "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+  "params": { "name": "run", "arguments": { "script":
+    "const page = new Page();\nawait page.goto(\"https://example.com\");\nreturn page.extract({ title: \"title\", links: [\"a\"] });" } }
+}'
+```
+
+[Read full documentation](https://lightpanda.io/docs/usage/mcp)
 
 #### Application diagnostics and observing an agent
 
@@ -595,19 +587,18 @@ For full details, see our [Web Platform Tests results](https://perf.lightpanda.i
 - [x] Respect `robots.txt` with option `--obey-robots`
 - [x] CDP and Webdriver Bidi
 - [x] Adblocker
+- [x] Layout built for agents (still improving)
 
 ## Build from sources
 
 ### Prerequisites
 
-Lightpanda is written with [Zig](https://ziglang.org/) `0.15.2`. You have to
+Lightpanda is written with [Zig](https://ziglang.org/) `0.17.0`. You have to
 install it with the right version in order to build the project.
 
 Lightpanda also depends on
 [v8](https://chromium.googlesource.com/v8/v8.git),
 [Libcurl](https://curl.se/libcurl/) and [html5ever](https://github.com/servo/html5ever).
-
-To be able to build the v8 engine, you have to install some libs:
 
 For **Debian/Ubuntu based Linux**:
 
@@ -616,9 +607,11 @@ sudo apt install xz-utils ca-certificates \
     pkg-config libglib2.0-dev \
     clang make curl git
 ```
+`pkg-config` and `libglib2.0-dev` are only needed to build V8 from source (see
+below).
 You also need to [install Rust](https://rust-lang.org/tools/install/).
 
-For systems with [**Nix**](https://nixos.org/download/), you can use the devShell:
+For systems with [**Nix**](https://nixos.org/download/), you can use the devShell.
 ```
 nix develop
 ```
@@ -630,15 +623,22 @@ brew install cmake
 
 ### Build and run
 
-You can build the entire browser with `make build` or `make build-dev` for debug
+Run `make download-v8` once first to fetch the prebuilt V8 archive; both
+`make` and `zig build` pick it up. Without it, or on a platform with no
+published archive (the download then fails), the build compiles V8 from source,
+which takes several minutes. See
+[CONTRIBUTING.md](CONTRIBUTING.md#skip-the-v8-source-build) for details.
+
+Then build the entire browser with `make build` or `make build-dev` for debug
 env.
 
 But you can directly use the zig command: `zig build run`.
 
 #### Embed v8 snapshot
 
-Lighpanda uses v8 snapshot. By default, it is created on startup but you can
-embed it by using the following commands:
+Lightpanda uses a v8 snapshot. `make build` builds and embeds it. With a plain
+`zig build`, it is created on startup instead, unless you embed it by using the
+following commands:
 
 Generate the snapshot.
 ```
@@ -665,7 +665,7 @@ TEST_FILTER="WebApi: #selector_all" make test   # Filter main + subtest (separat
 TEST_VERBOSE=true make test
 TEST_FAIL_FIRST=true make test
 METRICS=true make test                          # Capture allocation/duration metrics as JSON
-TEST_JOBS=1 make test                           # Run in one process (default: up to 4, or 1 when filtered)
+TEST_JOBS=1 make test                           # Run in one process (default: one per CPU up to 16, or 1 when filtered)
 ```
 
 ### End to end tests
@@ -806,4 +806,4 @@ Supporting Javascript with real performance meant building from scratch rather t
 
 - Not based on Chromium, Blink, or WebKit
 - Written in Zig, a low-level language with explicit memory control
-- No graphical rendering engine
+- Sees pages the way an agent needs to, not the way a human does

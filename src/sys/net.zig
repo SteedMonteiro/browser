@@ -1,7 +1,7 @@
 // Copyright (C) 2023-2026  Lightpanda (Selecy SAS)
 //
 // Francis Bouvier <francis@lightpanda.io>
-// Pierres Tachoire <pierre@lightpanda.io>
+// Pierre Tachoire <pierre@lightpanda.io>
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as
@@ -173,7 +173,7 @@ pub fn shutdown(sock: socket_t, how: ShutdownHow) !void {
     }
 }
 
-pub fn getsockname(sock: socket_t, addr: *posix.sockaddr, len: *posix.socklen_t) !void {
+fn getsockname(sock: socket_t, addr: *posix.sockaddr, len: *posix.socklen_t) !void {
     const rc = c.getsockname(sock, addr, len);
     if (rc != 0) {
         return errnoError(c.errno(rc));

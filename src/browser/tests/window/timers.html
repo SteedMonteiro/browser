@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <script id=setInterval type=module>
@@ -108,4 +109,26 @@
       testing.expectEqual('negative,overflow', fired.join());
     });
   }
+</script>
+
+<script id=requestIdleCallback type=module>
+  const state = await testing.async();
+
+  const deadlines = [];
+  const record = (d) => {
+    deadlines.push(d);
+    if (deadlines.length == 2) {
+      state.resolve();
+    }
+  };
+  requestIdleCallback(record);
+  requestIdleCallback(record);
+
+  await state.done(() => {
+    const [a, b] = deadlines;
+    testing.expectTrue(a instanceof IdleDeadline);
+    testing.expectEqual('number', typeof a.timeRemaining());
+    testing.expectEqual(false, a.didTimeout);
+    testing.expectFalse(a === b);
+  });
 </script>

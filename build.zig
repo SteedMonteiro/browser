@@ -44,6 +44,7 @@ pub fn build(b: *Build) !void {
     const enable_csan = b.option(std.zig.SanitizeC, "csan", "Enable C Sanitizers");
 
     const prebuilt_v8_path_option = b.option([]const u8, "prebuilt_v8_path", "Path to a prebuilt libc_v8.a or libc_v8.so");
+    const prebuilt_rust_path = b.option([]const u8, "prebuilt_rust_path", "Path to a prebuilt liblightpanda_ffi.a (skips invoking cargo)");
 
     const dev_fast = b.option(bool, "dev_fast", "Linux debug builds: shared V8 + self-hosted backend. Implies -Dshared_v8, -Duse_llvm=false and a bundled-CRT target") orelse
         (builtin.target.os.tag == .linux and builtin.target.cpu.arch == .x86_64 and
@@ -78,8 +79,12 @@ pub fn build(b: *Build) !void {
     // target rather than the dev_fast bundled-CRT query, so debug and release
     // builds share one set of dependency objects in the cache.
     const debug_deps = b.option(bool, "debug_deps", "Build the C and Rust dependencies in debug instead of fast") orelse false;
+    const libc_file = b.option(Build.LazyPath, "libc_file", "libc paths file (zig libc) for targets Zig ships no libc for");
+    const rust_target = b.option([]const u8, "rust_target", "Rust target triple for cargo, when it can't be derived from -Dtarget");
     const deps: Deps = .{
         .target = requested_target,
+        .libc_file = libc_file,
+        .rust_target = rust_target,
         .optimize = if (debug_deps) .debug else .fast,
     };
 
@@ -133,9 +138,9 @@ pub fn build(b: *Build) !void {
     const v8_for_link = if (orderfile != null and v8_archive != null and !shared_v8) markHotSections(b, v8_archive.?) else v8_archive;
     linkV8(b, lightpanda_module, enable_asan, enable_tsan, v8_for_link, shared_v8);
     linkCurl(b, lightpanda_module, deps, enable_tsan, orderfile != null);
-    linkRust(b, lightpanda_module, deps);
+    linkRust(b, lightpanda_module, deps, prebuilt_rust_path);
     linkZenai(b, lightpanda_module);
-    linkIsocline(b, lightpanda_module);
+    linkIsocline(b, lightpanda_module, deps);
     linkSqlite(b, lightpanda_module, deps, enable_csan, enable_tsan, orderfile != null);
     linkPcre2(b, lightpanda_module, deps, enable_csan, enable_tsan, orderfile != null);
 
@@ -192,6 +197,16 @@ pub fn build(b: *Build) !void {
         run_step.dependOn(&run_cmd.step);
     }
 
+    {
+        // fixture server, for opening src/browser/tests in another browser
+        const exe = addExe(b, exe_config, "lightpanda-test-server", "test_server_check", "src/main_test_server.zig");
+        const run_cmd = b.addRunArtifact(exe);
+        // fixtures are served relative to the cwd
+        run_cmd.setCwd(b.path("."));
+        const run_step = b.step("test-server", "Serve the test fixtures on 127.0.0.1:9582 (WebSocket 9584)");
+        run_step.dependOn(&run_cmd.step);
+    }
+
     addGenerator(b, exe_config, "skills", "Generate LLM skill docs (zig-out/skills/<name>/SKILL.md)");
     addGenerator(b, exe_config, "docs", "Generate reference partials for the docs site (zig-out/docs/*.mdx)");
 
@@ -234,6 +249,8 @@ pub fn build(b: *Build) !void {
 const Deps = struct {
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
+    libc_file: ?Build.LazyPath = null,
+    rust_target: ?[]const u8 = null,
 };
 
 const ExeConfig = struct {
@@ -344,7 +361,7 @@ fn findPrebuiltV8(b: *Build, target: Build.ResolvedTarget, dev_fast: bool) ?[]co
     };
     b.dependOnFileMetadata(b.path(path));
     std.debug.print("Using prebuilt V8: {s}\n", .{path});
-    return path;
+    return rootPath(b, path);
 }
 
 fn rootPath(b: *Build, sub_path: []const u8) []const u8 {
@@ -427,16 +444,24 @@ fn linkV8(
     mod.addImport("v8", dep.module("v8"));
 }
 
-fn linkRust(b: *Build, mod: *Build.Module, deps: Deps) void {
+fn linkRust(b: *Build, mod: *Build.Module, deps: Deps, prebuilt_rust_path: ?[]const u8) void {
+    if (prebuilt_rust_path) |path| {
+        mod.addObjectFile(.{ .cwd_relative = path });
+        return;
+    }
+
     // Cargo's "dev" profile writes to target/debug.
-    const profile, const out_subdir = if (deps.optimize == .debug) .{ "dev", "debug" } else .{ "release", "release" };
+    const profile, const profile_dir = if (deps.optimize == .debug) .{ "dev", "debug" } else .{ "release", "release" };
 
     // One cargo workspace, one staticlib (src/rust/Cargo.toml explains why).
-    const exec_cargo = b.addSystemCommand(&.{
-        "cargo",           "build",
-        "--profile",       profile,
-        "--manifest-path", "src/rust/ffi/Cargo.toml",
-    });
+    const exec_cargo = b.addSystemCommand(&.{ "cargo", "build", "--profile", profile, "--manifest-path" });
+    exec_cargo.addFileArg(b.path("src/rust/ffi/Cargo.toml"));
+
+    const out_subdir = if (deps.target.query.isNative()) profile_dir else blk: {
+        const triple = deps.rust_target orelse rustTriple(b, deps.target.result);
+        exec_cargo.addArgs(&.{ "--target", triple });
+        break :blk b.pathJoin(&.{ triple, profile_dir });
+    };
 
     addDirInputs(b, exec_cargo, "src/rust", "target") catch |err| {
         std.debug.panic("walk src/rust: {t}", .{err});
@@ -527,7 +552,7 @@ fn linkSqlite(b: *Build, mod: *Build.Module, deps: Deps, enable_csan: ?std.zig.S
 
     mod.linkLibrary(lib);
 
-    mod.addImport("sqlite3", translateC(b, mod, dep.path("sqlite3.h")).mod);
+    mod.addImport("sqlite3", translateC(b, mod, deps, dep.path("sqlite3.h")).mod);
 }
 
 fn linkPcre2(b: *Build, mod: *Build.Module, deps: Deps, enable_csan: ?std.zig.SanitizeC, is_tsan: bool, section: bool) void {
@@ -542,7 +567,7 @@ fn linkPcre2(b: *Build, mod: *Build.Module, deps: Deps, enable_csan: ?std.zig.Sa
     lib.root_module.sanitize_thread = is_tsan;
     mod.linkLibrary(lib);
 
-    const translator = translateC(b, mod, lib.getEmittedIncludeTree().path(b, "pcre2.h"));
+    const translator = translateC(b, mod, deps, lib.getEmittedIncludeTree().path(b, "pcre2.h"));
     translator.defineCMacro("PCRE2_CODE_UNIT_WIDTH", "8");
     mod.addImport("pcre2", translator.mod);
 }
@@ -552,7 +577,7 @@ fn linkCurl(b: *Build, mod: *Build.Module, deps: Deps, is_tsan: bool, section: b
     mod.linkLibrary(curl);
 
     const dep = b.dependency("curl", .{});
-    const translator = translateC(b, mod, dep.path("include/curl/curl.h"));
+    const translator = translateC(b, mod, deps, dep.path("include/curl/curl.h"));
     translator.addIncludePath(dep.path("include"));
     mod.addImport("curl", translator.mod);
 
@@ -563,10 +588,8 @@ fn linkCurl(b: *Build, mod: *Build.Module, deps: Deps, is_tsan: bool, section: b
     mod.linkLibrary(zlib);
 
     const brotli = buildBrotli(b, deps.target, deps.optimize, is_tsan, section);
-    inline for (brotli) |lib| {
-        curl.root_module.linkLibrary(lib);
-        mod.linkLibrary(lib);
-    }
+    curl.root_module.linkLibrary(brotli);
+    mod.linkLibrary(brotli);
 
     const zstd = buildZstd(b, deps.target, deps.optimize, is_tsan, section);
     curl.root_module.linkLibrary(zstd);
@@ -624,17 +647,17 @@ fn buildZlib(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Optimiz
     return lib;
 }
 
-fn buildBrotli(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Optimize, is_tsan: bool, section: bool) [3]*Build.Step.Compile {
+fn buildBrotli(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Optimize, is_tsan: bool, section: bool) *Build.Step.Compile {
     const dep = b.dependency("brotli", .{});
 
     const mod = cLibModule(b, target, optimize, is_tsan);
     mod.addIncludePath(dep.path("c/include"));
 
-    const brotlicmn = sectionize(b.addLibrary(.{ .name = "brotlicommon", .root_module = mod }), section);
-    const brotlidec = sectionize(b.addLibrary(.{ .name = "brotlidec", .root_module = mod }), section);
-    const brotlienc = sectionize(b.addLibrary(.{ .name = "brotlienc", .root_module = mod }), section);
-
-    brotlicmn.installHeadersDirectory(dep.path("c/include/brotli"), "brotli", .{});
+    // One archive: common, dec and enc share a module, so separate libraries
+    // each carried every object, which -fincremental's linker rejects as
+    // duplicate definitions.
+    const lib = sectionize(b.addLibrary(.{ .name = "brotli", .root_module = mod }), section);
+    lib.installHeadersDirectory(dep.path("c/include/brotli"), "brotli", .{});
     mod.addCSourceFiles(.{
         .root = dep.path("c/common"),
         .files = &.{
@@ -663,7 +686,7 @@ fn buildBrotli(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Optim
         },
     });
 
-    return .{ brotlicmn, brotlidec, brotlienc };
+    return lib;
 }
 
 fn buildZstd(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Optimize, is_tsan: bool, section: bool) *Build.Step.Compile {
@@ -1054,24 +1077,38 @@ fn linkZenai(b: *Build, mod: *Build.Module) void {
     mod.addImport("zenai", dep.module("zenai"));
 }
 
-fn linkIsocline(b: *Build, mod: *Build.Module) void {
+fn linkIsocline(b: *Build, mod: *Build.Module, deps: Deps) void {
     const dep = b.dependency("isocline", .{});
     mod.addIncludePath(dep.path("include"));
     mod.addCSourceFile(.{
         .file = dep.path("src/isocline.c"),
     });
 
-    mod.addImport("isocline", translateC(b, mod, dep.path("include/isocline.h")).mod);
+    mod.addImport("isocline", translateC(b, mod, deps, dep.path("include/isocline.h")).mod);
 }
 
-fn translateC(b: *Build, mod: *Build.Module, header: Build.LazyPath) Translator {
+fn translateC(b: *Build, mod: *Build.Module, deps: Deps, header: Build.LazyPath) Translator {
     return .init(b.dependency("translate_c", .{}), .{
         .c_source_file = header,
         .target = mod.resolved_target.?,
         .optimize = mod.optimize.?,
+        .libc_file = deps.libc_file,
         // Zig 0.16's built-in translate-c defaulted to this.
         .default_init = true,
     });
+}
+
+/// The Rust target triple for a Zig target, for cross-compiling with cargo.
+fn rustTriple(b: *Build, target: std.Target) []const u8 {
+    const arch = @tagName(target.cpu.arch);
+    return switch (target.os.tag) {
+        .linux => if (target.abi.isMusl())
+            b.fmt("{s}-unknown-linux-musl", .{arch})
+        else
+            b.fmt("{s}-unknown-linux-gnu", .{arch}),
+        .macos => b.fmt("{s}-apple-darwin", .{arch}),
+        else => |tag| std.debug.panic("no Rust target triple for {t}; pass -Drust_target", .{tag}),
+    };
 }
 
 /// Resolves the semantic version of the build.

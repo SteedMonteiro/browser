@@ -34,22 +34,21 @@ pub const DefaultController = TransformStreamDefaultController;
 /// The transformers implemented in Zig.
 pub const ZigTransformer = union(enum) {
     text_encoder,
-    text_decoder: struct { ignore_bom: bool },
+    text_decoder: *TextDecoderStream.Decoder,
     compressor: *compress.Compressor,
     decompressor: *compress.Decompressor,
 
     fn transform(self: ZigTransformer, controller: *TransformStreamDefaultController, chunk: js.Value) !void {
         return switch (self) {
             .text_encoder => TextEncoderStream.encodeTransform(controller, chunk),
-            .text_decoder => |opts| TextDecoderStream.decodeTransform(controller, chunk, opts.ignore_bom),
-            inline .compressor, .decompressor => |t| t.transform(controller, chunk),
+            inline .text_decoder, .compressor, .decompressor => |t| t.transform(controller, chunk),
         };
     }
 
     fn flush(self: ZigTransformer, controller: *TransformStreamDefaultController) !void {
         return switch (self) {
-            .text_encoder, .text_decoder => {},
-            inline .compressor, .decompressor => |t| t.flush(controller),
+            .text_encoder => {},
+            inline .text_decoder, .compressor, .decompressor => |t| t.flush(controller),
         };
     }
 };
@@ -113,7 +112,14 @@ pub fn initWithZigTransformer(zig_transformer: ZigTransformer, exec: *const Exec
     return self;
 }
 
+// The transformer and the readable side work in the realm the stream was
+// created in.
+fn realm(self: *const TransformStream) !*js.Context {
+    return self._readable._execution.js() orelse error.InvalidStateError;
+}
+
 pub fn transformWrite(self: *TransformStream, chunk: js.Value, exec: *const Execution) !void {
+    _ = try self.realm();
     if (self._controller._zig_transformer) |zig| {
         // Zig-level transform (used by TextEncoderStream etc.)
         return zig.transform(self._controller, chunk);
@@ -126,11 +132,12 @@ pub fn transformWrite(self: *TransformStream, chunk: js.Value, exec: *const Exec
 
         try ls.toLocal(transform_fn).call(void, .{ chunk, self._controller });
     } else {
-        try self._readable._controller.enqueue(.{ .string = try chunk.toStringSlice() });
+        try self._readable._controller.enqueueValue(chunk);
     }
 }
 
 pub fn transformClose(self: *TransformStream, exec: *const Execution) !void {
+    _ = try self.realm();
     if (self._controller._zig_transformer) |zig| {
         try zig.flush(self._controller);
     } else if (self._controller._flush_fn) |flush_fn| {
@@ -206,7 +213,7 @@ pub const TransformStreamDefaultController = struct {
     }
 
     /// Enqueue a raw JS value, preserving its type. Used by the JS-facing API.
-    pub fn enqueueValue(self: *TransformStreamDefaultController, value: js.Value) !void {
+    fn enqueueValue(self: *TransformStreamDefaultController, value: js.Value) !void {
         try self._stream._readable._controller.enqueueValue(value);
     }
 
@@ -217,8 +224,9 @@ pub const TransformStreamDefaultController = struct {
 
     /// Errors both sides with the same TypeError object.
     pub fn typeError(self: *TransformStreamDefaultController, message: []const u8) !void {
+        const context = try self._stream.realm();
         var ls: js.Local.Scope = undefined;
-        self._stream._readable._execution.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
 
         const local = &ls.local;

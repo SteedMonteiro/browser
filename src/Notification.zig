@@ -56,6 +56,7 @@ const Allocator = std.mem.Allocator;
 // to receive events from all its tabs.
 const ModelContextTool = @import("browser/webapi/ModelContext.zig").Tool;
 const Cookie = @import("browser/webapi/storage/Cookie.zig");
+const Node = @import("browser/webapi/Node.zig");
 
 const Notification = @This();
 // Every event type (which are hard-coded), has a list of Listeners.
@@ -74,12 +75,14 @@ const EventListeners = struct {
     frame_remove: List = .{},
     frame_destroyed: List = .{},
     frame_created: List = .{},
+    popup_opened: List = .{},
     frame_navigate: List = .{},
     frame_navigated: List = .{},
     frame_navigated_within_document: List = .{},
     frame_navigate_failed: List = .{},
     frame_network_idle: List = .{},
     frame_network_almost_idle: List = .{},
+    frame_settled: List = .{},
     frame_child_frame_created: List = .{},
     frame_child_frame_detached: List = .{},
     frame_dom_content_loaded: List = .{},
@@ -95,7 +98,9 @@ const EventListeners = struct {
     http_request_served_from_cache: List = .{},
     http_response_data: List = .{},
     http_response_header_done: List = .{},
+    file_chooser_opening: List = .{},
     javascript_dialog_opening: List = .{},
+    javascript_dialog_closed: List = .{},
     console_message: List = .{},
     runtime_console_message: List = .{},
     javascript_error: List = .{},
@@ -105,18 +110,21 @@ const EventListeners = struct {
     cookie_changed: List = .{},
     download_will_begin: List = .{},
     download_progress: List = .{},
+    download_data: List = .{},
 };
 
 const Events = union(enum) {
     frame_remove: FrameRemove,
     frame_destroyed: *const Frame,
     frame_created: *Frame,
+    popup_opened: *const PopupOpened,
     frame_navigate: *const FrameNavigate,
     frame_navigated: *const FrameNavigated,
     frame_navigated_within_document: *const FrameNavigatedWithinDocument,
     frame_navigate_failed: *const FrameNavigateFailed,
     frame_network_idle: *const FrameNetworkIdle,
     frame_network_almost_idle: *const FrameNetworkAlmostIdle,
+    frame_settled: *const FrameSettled,
     frame_child_frame_created: *const FrameChildFrameCreated,
     frame_child_frame_detached: *const FrameChildFrameDetached,
     frame_dom_content_loaded: *const FrameDOMContentLoaded,
@@ -132,7 +140,9 @@ const Events = union(enum) {
     http_request_done: *const RequestDone,
     http_response_data: *const ResponseData,
     http_response_header_done: *const ResponseHeaderDone,
+    file_chooser_opening: *const FileChooserOpening,
     javascript_dialog_opening: *const JavascriptDialogOpening,
+    javascript_dialog_closed: *const JavascriptDialogClosed,
     console_message: *const ConsoleMessage,
     runtime_console_message: *const ConsoleMessage,
     javascript_error: *const @import("Diagnostics.zig").Event,
@@ -142,10 +152,23 @@ const Events = union(enum) {
     cookie_changed: *const CookieChanged,
     download_will_begin: *const DownloadWillBegin,
     download_progress: *const DownloadProgress,
+    download_data: *const DownloadData,
 };
 pub const EventType = std.meta.FieldEnum(Events);
 
-pub const FrameRemove = struct {};
+pub const PopupOpened = struct {
+    // The root frame of the popup's Page.
+    popup: *Frame,
+    // The frame whose script opened it, also for a noopener popup.
+    opener: *Frame,
+};
+
+pub const FrameRemove = struct {
+    // Root frame id of the Page being removed.
+    frame_id: u32,
+    // The Page is closed, not replaced by a navigation.
+    closing: bool = false,
+};
 
 pub const FrameNavigate = struct {
     req_id: u32,
@@ -208,6 +231,13 @@ pub const FrameNetworkIdle = struct {
 };
 
 pub const FrameNetworkAlmostIdle = struct {
+    req_id: u32,
+    frame_id: u32,
+    loader_id: u32,
+    timestamp: u64,
+};
+
+pub const FrameSettled = struct {
     req_id: u32,
     frame_id: u32,
     loader_id: u32,
@@ -283,7 +313,7 @@ pub const ResponseHeaderDone = struct {
 
 pub const RequestDone = struct {
     transfer: *Transfer,
-    content_length: usize,
+    encoded_data_length: usize,
 };
 
 pub const RequestFail = struct {
@@ -300,7 +330,16 @@ pub const RequestServedFromCache = struct {
     transfer: *Transfer,
 };
 
+// An <input type=file> was activated by the user (a trusted click, or a
+// click its listeners or label ran): a browser would show its file chooser.
+pub const FileChooserOpening = struct {
+    frame_id: u32,
+    input: *Node,
+    multiple: bool,
+};
+
 pub const JavascriptDialogOpening = struct {
+    frame_id: u32,
     url: [:0]const u8,
     message: []const u8,
     dialog_type: []const u8,
@@ -310,6 +349,17 @@ pub const JavascriptDialogOpening = struct {
     // Headless mode auto-dismisses if no listener fills it in: confirm→false,
     // prompt→null, alert→void (default-zero DialogResponse).
     response: *DialogResponse,
+};
+
+// Dispatched right after javascript_dialog_opening: dialogs never wait, so
+// by then the dialog has its answer.
+pub const JavascriptDialogClosed = struct {
+    frame_id: u32,
+    dialog_type: []const u8,
+    result: bool,
+    // What an accepted prompt() returned. Null for alert, confirm and a
+    // dismissed prompt.
+    user_input: ?[]const u8,
 };
 
 pub const ModelContextToolEvent = struct {
@@ -345,10 +395,12 @@ pub const DownloadWillBegin = struct {
     guid: []const u8,
     url: []const u8,
     suggested_filename: []const u8,
+    // The response's Content-Type, if it had one.
+    content_type: ?[]const u8,
 };
 
-// Emitted by Frame as a download is written to disk: once when it starts
-// (`.in_progress`) and once when the body is fully written (`.completed`).
+// Emitted by Download: once when it starts (`.in_progress`) and once when it
+// ends (`.completed`, or `.canceled` if it failed).
 // The CDP browser domain turns this into a `Browser.downloadProgress` event.
 pub const DownloadProgress = struct {
     guid: []const u8,
@@ -361,6 +413,11 @@ pub const DownloadProgress = struct {
         completed,
         canceled,
     };
+};
+
+pub const DownloadData = struct {
+    guid: []const u8,
+    data: []const u8,
 };
 
 pub const DialogResponse = struct {
@@ -384,6 +441,8 @@ pub const ConsoleMessageType = enum {
 };
 
 pub const ConsoleMessage = struct {
+    // The frame the message was logged in (a worker's is its owner's).
+    frame_id: u32,
     timestamp: u64,
     source: enum {
         xml,
@@ -399,7 +458,7 @@ pub const ConsoleMessage = struct {
         worker,
     },
     type: ConsoleMessageType,
-    values: []js.Value,
+    values: []const js.Value,
     // The caller's: the context the message was logged in.
     local: *const js.Local,
     url: ?[]const u8 = null,
@@ -418,6 +477,7 @@ pub fn hasListeners(self: *const Notification, comptime event: EventType) bool {
 // Chrome logs as "Uncaught …" or "Uncaught (in promise) …" and sends as
 // Runtime.exceptionThrown.
 pub const ExceptionThrown = struct {
+    frame_id: u32,
     timestamp: u64,
     value: js.Value,
     location: js.Value.ErrorLocation,
@@ -522,6 +582,8 @@ pub fn dispatch(self: *Notification, comptime event: EventType, data: ArgType(ev
 
     var node = list.first;
     while (node) |n| {
+        // A listener can unregister itself.
+        node = n.next;
         const listener: *Listener = @fieldParentPtr("node", n);
         const func: EventFunc(event) = @ptrCast(@alignCast(listener.func));
         func(listener.receiver, data) catch |err| {
@@ -532,7 +594,6 @@ pub fn dispatch(self: *Notification, comptime event: EventType, data: ArgType(ev
                 .listener = listener.struct_name,
             });
         };
-        node = n.next;
     }
 }
 

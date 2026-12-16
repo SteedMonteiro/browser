@@ -16,14 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-const lp = @import("lightpanda");
 const std = @import("std");
+const lp = @import("lightpanda");
+
 const js = @import("../../../js/js.zig");
-const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
+const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const StyleSheetList = @import("../../css/StyleSheetList.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
 
 const HtmlElement = @import("../Html.zig");
@@ -39,7 +41,14 @@ _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 // old rules are dropped instead of accumulating in `document.styleSheets`.
 // Mirrors `Style._sheet`.
 _sheet: ?*@import("../../css/CSSStyleSheet.zig") = null,
+// Bumped each time the link is (re)processed or disconnected. A queued
+// load/error from an earlier pass no longer matches and is dropped.
+_generation: u32 = 0,
+_processed_rel: []const u8 = "",
 
+pub fn asHtml(self: *Link) *HtmlElement {
+    return Factory.protoOf(self);
+}
 pub fn asElement(self: *Link) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -53,19 +62,12 @@ pub fn asNode(self: *Link) *Node {
 pub fn getHref(self: *Link, frame: *Frame) ![]const u8 {
     const element = self.asElement();
     const href = element.getAttributeInterned("href") orelse return "";
-    if (href.len == 0) {
-        return "";
-    }
     return element.asNode().resolveURLReflect(href, frame, .{});
 }
 
 pub fn setHref(self: *Link, value: []const u8, frame: *Frame) !void {
     const element = self.asElement();
     try element.setAttributeSafe(comptime .wrap("href"), .wrap(value), frame);
-
-    if (element.asNode().isConnected()) {
-        try self.linkAddedCallback(frame);
-    }
 }
 
 fn getRel(self: *Link) []const u8 {
@@ -112,12 +114,14 @@ fn setRelList(self: *Link, value: String, frame: *Frame) !void {
 }
 
 pub fn linkAddedCallback(self: *Link, frame: *Frame) !void {
+    self._generation +%= 1;
     // if we're planning on navigating to another frame, don't trigger load event.
     if (frame.isGoingAway()) {
         return;
     }
 
     const element = self.asElement();
+    self._processed_rel = element.getAttributeInterned("rel") orelse "";
 
     // A document without a browsing context (DOMParser et al.) loads nothing.
     if (element.getDocument(frame)._frame == null) {
@@ -133,34 +137,51 @@ pub fn linkAddedCallback(self: *Link, frame: *Frame) !void {
 
     // Opt-in fetch for `rel="stylesheet"` — drives `frame.loadExternalStylesheet`,
     // which fires the load/error event itself.
-    if (std.mem.eql(u8, rel, "stylesheet")) {
+    if (isStylesheet(rel)) {
         return frame.loadExternalStylesheet(self, href);
     }
 
     if (std.mem.eql(u8, rel, "preload")) {
         const as = element.getAttributeSafe(comptime .wrap("as")) orelse "";
         if (std.ascii.eqlIgnoreCase(as, "script")) {
-            if (Frame.preload.scriptHint(frame, Factory.protoOf(self), href)) {
+            if (Frame.preload.scriptHint(frame, self.asHtml(), href)) {
                 // load/error fires when the fetch settles
                 return;
             }
         }
         // synthetic load, fires next tick
-        return frame.queueLoad(Factory.protoOf(self));
+        return frame.queueLoad(self.asHtml());
     }
 
     if (std.mem.eql(u8, rel, "modulepreload")) {
         // "as" defaults to script in this case
         const as = element.getAttributeSafe(comptime .wrap("as")) orelse "";
         if (as.len == 0 or std.ascii.eqlIgnoreCase(as, "script")) {
-            if (Frame.preload.moduleHint(frame, Factory.protoOf(self), href)) {
+            if (Frame.preload.moduleHint(frame, self.asHtml(), href)) {
                 // load/error fires when the fetch settles
                 return;
             }
         }
         // synthetic load, fires next tick
-        return frame.queueLoad(Factory.protoOf(self));
+        return frame.queueLoad(self.asHtml());
     }
+}
+
+// `rel` is a set of case-insensitive keywords: VitePress writes
+// `rel="preload stylesheet"`. An alternate style sheet is not applied.
+fn isStylesheet(rel: []const u8) bool {
+    return hasRelKeyword(rel, "stylesheet") and !hasRelKeyword(rel, "alternate");
+}
+
+pub fn hasRelKeyword(rel: []const u8, keyword: []const u8) bool {
+    // HTML whitespace: unlike std.ascii.whitespace, no vertical tab
+    var it = std.mem.tokenizeAny(u8, rel, "\t\n\x0C\r ");
+    while (it.next()) |k| {
+        if (std.ascii.eqlIgnoreCase(k, keyword)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 pub const JsApi = struct {
@@ -172,7 +193,6 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Link);
-    pub const nonce = reflect.string("nonce");
 
     pub const as = reflect.enumerated("as", &.{ "fetch", "audio", "document", "embed", "font", "image", "manifest", "object", "report", "script", "sharedworker", "style", "track", "video", "worker", "xslt" }, .{});
     pub const rel = bridge.accessor(Link.getRel, Link.setRel, .{ .ce_reactions = true });
@@ -195,6 +215,40 @@ pub const JsApi = struct {
 // links in HTML go through `linkAddedCallback` at element-create time,
 // with attributes already populated by `populateElementAttributes`.
 pub const Build = struct {
+    pub fn attributeChange(element: *Element, name: String, value: String, frame: *Frame) !void {
+        const link = element.as(Link);
+        if (name.eql(comptime .wrap("media"))) {
+            // regardless of the media, the sheet stays loaded, the media only
+            // decides if its rules apply.
+            if (link._sheet) |sheet| {
+                sheet.rulesModified(frame);
+            }
+            return;
+        }
+        const is_rel = name.eql(comptime .wrap("rel"));
+        if (!is_rel and !name.eql(comptime .wrap("href"))) return;
+        if (is_rel and std.mem.eql(u8, value.str(), link._processed_rel)) return;
+        if (element.asNode().isConnected()) {
+            try link.linkAddedCallback(element.ownerFrame(frame) orelse return);
+        }
+    }
+
+    pub fn attributeRemove(element: *Element, name: String, frame: *Frame) !void {
+        try attributeChange(element, name, .wrap(""), frame);
+    }
+
+    pub fn disconnected(element: *Element, _: *Frame) !void {
+        element.as(Link)._generation +%= 1;
+    }
+
+    // A moved link keeps its sheet. That sheet takes the link's new position.
+    pub fn connected(element: *Element, frame: *Frame) !void {
+        const sheet = element.as(Link)._sheet orelse return;
+        const sheets = try StyleSheetList.forNode(element.asNode(), frame) orelse return;
+        try sheets.reposition(sheet, frame);
+        sheet.rulesModified(frame);
+    }
+
     pub fn created(node: *Node, frame: *Frame) !void {
         const self = node.as(Link);
         return self.linkAddedCallback(frame);
@@ -211,8 +265,25 @@ test "WebApi: HTML.Link external stylesheet" {
     try testing.htmlRunner("css/external_stylesheet.html", .{ .load_resources = .{ .stylesheet = true } });
 }
 
+test "WebApi: HTML.Link stylesheet prescan" {
+    try testing.htmlRunner("css/stylesheet_prescan.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
+test "WebApi: HTML.Link stylesheet rel keywords" {
+    try testing.htmlRunner("css/stylesheet_rel.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
 test "WebApi: HTML.Link external stylesheet charset" {
     try testing.htmlRunner("css/stylesheet_charset.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
+test "WebApi: HTML.Link stylesheet media" {
+    try testing.htmlRunner("css/stylesheet_media.html", .{ .load_resources = .{ .stylesheet = true } });
+}
+
+test "WebApi: HTML.Link external stylesheet event ordering" {
+    testing.silenceLog(&.{.http});
+    try testing.htmlRunner("css/stylesheet_event_order.html", .{ .load_resources = .{ .stylesheet = true } });
 }
 
 // Regression: a synchronous external-stylesheet fetch must not strand the

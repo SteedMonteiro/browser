@@ -50,6 +50,7 @@ const FormField = struct {
     value: ?[]const u8,
     placeholder: ?[]const u8,
     options: []SelectOption,
+    validation_message: []const u8 = "",
 
     pub fn jsonStringify(self: *const FormField, jw: anytype) !void {
         try jw.beginObject();
@@ -81,6 +82,11 @@ const FormField = struct {
         if (self.value) |v| {
             try jw.objectField("value");
             try jw.write(v);
+        }
+
+        if (self.validation_message.len != 0) {
+            try jw.objectField("validationMessage");
+            try jw.write(self.validation_message);
         }
 
         if (self.placeholder) |v| {
@@ -158,22 +164,22 @@ pub fn collectForms(
     arena: Allocator,
     root: *Node,
     frame: *Frame,
+    include_validation: bool,
 ) ![]FormInfo {
     var forms: std.ArrayList(FormInfo) = .empty;
 
-    var tw = TreeWalker.Full.init(root, .{});
-    while (tw.next()) |node| {
-        const form = node.is(Element.Html.Form) orelse continue;
+    var tw = TreeWalker.Full.ElementsOf(Element.Html.Form).init(root, .{});
+    while (tw.next()) |form| {
         const el = form.asElement();
 
-        const fields = try collectFormFields(arena, form, frame);
+        const fields = try collectFormFields(arena, form, frame, include_validation);
         if (fields.len == 0) continue;
 
         const action_attr = el.getAttributeInterned("action");
         const method_str = form.getMethod();
 
         try forms.append(arena, .{
-            .node = node,
+            .node = el.asNode(),
             .action = if (action_attr) |a| if (a.len > 0) a else null else null,
             .method = method_str,
             .fields = fields,
@@ -187,11 +193,12 @@ fn collectFormFields(
     arena: Allocator,
     form: *Element.Html.Form,
     frame: *Frame,
+    include_validation: bool,
 ) ![]FormField {
     var fields: std.ArrayList(FormField) = .empty;
 
     var elements = try form.getElements(frame);
-    var it = try elements.iterator();
+    var it = elements.iterator();
     while (it.next()) |el| {
         const node = el.asNode();
 
@@ -209,6 +216,7 @@ fn collectFormFields(
                 .required = el.getAttributeInterned("required") != null,
                 .disabled = is_disabled,
                 .value = input.getRedactedValue(),
+                .validation_message = if (include_validation) input.getRedactedValidationMessage(frame) else "",
                 .placeholder = el.getAttributeInterned("placeholder"),
                 .options = &.{},
             });
@@ -223,7 +231,8 @@ fn collectFormFields(
                 .input_type = null,
                 .required = el.getAttributeInterned("required") != null,
                 .disabled = is_disabled,
-                .value = textarea.getValue(),
+                .value = try textarea.getValue(arena),
+                .validation_message = if (include_validation) textarea.getValidationMessage() else "",
                 .placeholder = el.getAttributeInterned("placeholder"),
                 .options = &.{},
             });
@@ -241,6 +250,7 @@ fn collectFormFields(
                 .required = el.getAttributeInterned("required") != null,
                 .disabled = is_disabled,
                 .value = select.getValue(frame),
+                .validation_message = if (include_validation) select.getValidationMessage() else "",
                 .placeholder = null,
                 .options = options,
             });
@@ -259,13 +269,8 @@ fn collectSelectOptions(
     frame: *Frame,
 ) ![]SelectOption {
     var options: std.ArrayList(SelectOption) = .empty;
-    const Option = Element.Html.Option;
-
-    var tw = TreeWalker.Full.init(select_node, .{});
-    while (tw.next()) |node| {
-        const el = node.is(Element) orelse continue;
-        const option = el.is(Option) orelse continue;
-
+    var tw = TreeWalker.Full.ElementsOf(Element.Html.Option).init(select_node, .{});
+    while (tw.next()) |option| {
         try options.append(arena, .{
             .value = option.getValue(frame),
             .text = option.getText(frame),
@@ -284,7 +289,7 @@ fn testForms(html: []const u8) ![]FormInfo {
     const div = try doc.createElement("div", null, frame);
     try Frame.parse.htmlAsChildren(frame, div.asNode(), html);
 
-    return collectForms(frame.call_arena, div.asNode(), frame);
+    return collectForms(frame.call_arena, div.asNode(), frame, false);
 }
 
 test "browser.forms: login form" {
@@ -306,6 +311,20 @@ test "browser.forms: login form" {
     try testing.expect(forms[0].fields[0].required);
     try testing.expect(!forms[0].fields[0].disabled);
     try testing.expectEqual("password", forms[0].fields[1].name.?);
+}
+
+test "browser.forms: password value is redacted only when set" {
+    const forms = try testForms(
+        \\<form>
+        \\  <input type="password" name="empty">
+        \\  <input type="password" name="filled" value="secret">
+        \\</form>
+    );
+    defer testing.test_session.closeAllPages();
+
+    try testing.expectEqual(2, forms[0].fields.len);
+    try testing.expectEqual("", forms[0].fields[0].value.?);
+    try testing.expectEqual("*****", forms[0].fields[1].value.?);
 }
 
 test "browser.forms: form with select" {

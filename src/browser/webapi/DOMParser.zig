@@ -27,10 +27,10 @@ const Document = @import("Document.zig");
 
 const DOMParser = @This();
 
-_frame: *Frame,
+_frame: js.FrameHandle,
 
 pub fn init(frame: *Frame) !*DOMParser {
-    return frame._factory.create(DOMParser{ ._frame = frame });
+    return frame._factory.create(DOMParser{ ._frame = frame.handle() });
 }
 
 pub fn parseFromString(
@@ -38,7 +38,8 @@ pub fn parseFromString(
     html: []const u8,
     mime_type: []const u8,
 ) !*Document {
-    const frame = self._frame;
+    // The documents it creates belong to its frame, which is gone.
+    const frame = self._frame.get() orelse return error.InvalidStateError;
     const target_mime = std.meta.stringToEnum(SupportedType, mime_type) orelse return error.TypeError;
 
     switch (target_mime) {
@@ -72,8 +73,8 @@ const parsererror_ns = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 fn parserErrorDocument(frame: *Frame) !*Document.XMLDocument {
     const doc = try frame._factory.document(Document.XMLDocument{ ._proto = undefined });
     const root = try Frame.node_factory.createElementNS(doc.asDocument(), .unknown, "parsererror", null);
-    const page = doc.asDocument()._page;
-    try page.element_namespace_uris.put(page.arena, root.as(Node.Element), parsererror_ns);
+    const group = doc.asDocument()._page_group;
+    try group.element_namespace_uris.put(group.arena, root.as(Node.Element), parsererror_ns);
     const text = try Frame.node_factory.createTextNode(doc.asDocument(), "error");
     _ = try root.appendChild(text, frame);
     _ = try doc.asNode().appendChild(root, frame);

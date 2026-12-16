@@ -23,6 +23,7 @@ const Notification = @import("../../Notification.zig");
 
 const js = @import("../js/js.zig");
 const URL = @import("../URL.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 
 const Console = @import("Console.zig");
@@ -61,7 +62,7 @@ const log = lp.log;
 const Execution = js.Execution;
 
 pub fn registerTypes() []const type {
-    return &.{ Window, CrossOriginWindow };
+    return &.{ Window, CrossOriginWindow, CrossOriginLocation };
 }
 
 const Window = @This();
@@ -69,13 +70,13 @@ const Window = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_frame: *Frame,
+_frame: js.FrameHandle,
 _document: *Document,
 _css: CSS = .init,
 _crypto: Crypto = .init,
 _console: Console = .init,
 _navigator: *Navigator,
-_model_context: ModelContext = .init,
+_model_context: ?*ModelContext = null,
 _screen: *Screen,
 _visual_viewport: *VisualViewport,
 _performance: *Performance,
@@ -110,14 +111,19 @@ _cross_origin_wrapper: CrossOriginWindow,
 // we're still alive. Only valid if `!_opener.?._closed`.
 _opener: ?*Window = null,
 
-// True after window.close. The Frame itself stays alive (parked in
-// page.closed_frames until Page.deinit) so cached references to this Window
-// don't dangle, but the popup is neutered: dropped from page.popups, its
-// transfers aborted, scheduler reset, and unreachable for events / name lookup.
+// True after window.close. The popup's Page stays alive (parked in its group
+// until the group goes) so cached references to this Window don't dangle, but
+// it is neutered: its transfers aborted, scheduler reset, and unreachable for
+// events / name lookup.
 _closed: bool = false,
 
-// Popup name (owned by page.arena)
+// Browsing context name (owned by the group's arena)
 _name: []const u8 = "",
+
+pub fn deinit(self: *Window, group: *PageGroup) void {
+    self._document.deinit(group);
+    self._location.releaseRef(group);
+}
 
 pub fn asEventTarget(self: *Window) *EventTarget {
     return self._proto;
@@ -165,19 +171,22 @@ pub fn setName(self: *Window, name: []const u8, frame: *Frame) !void {
     self._name = try frame.page_arena.dupe(u8, name);
 }
 
-pub fn getTop(self: *Window, frame: *Frame) Access {
-    var p = self._frame;
+pub fn getTop(self: *Window, frame: *Frame) ?Access {
+    var p = self._frame.get() orelse return null;
     while (p.parent) |parent| {
         p = parent;
     }
     return Access.init(frame.window, p.window);
 }
 
-fn getParent(self: *Window, frame: *Frame) Access {
-    if (self._frame.parent) |p| {
+fn getParent(self: *Window, frame: *Frame) ?Access {
+    const target = self._frame.get() orelse return null;
+    if (target.parent) |p| {
         return Access.init(frame.window, p.window);
     }
-    return .{ .window = self };
+    // A top-level window is its own parent. Seen from another origin it is
+    // the same cross-origin view as `top`, not the window itself.
+    return Access.init(frame.window, self);
 }
 
 pub fn getDocument(self: *Window) *Document {
@@ -268,8 +277,13 @@ fn getScheduler(self: *Window) *Scheduler {
     return &self._scheduler;
 }
 
-pub fn getModelContext(self: *Window) *ModelContext {
-    return &self._model_context;
+pub fn getModelContext(self: *Window) !*ModelContext {
+    if (self._model_context) |mc| {
+        return mc;
+    }
+    const mc = try ModelContext.init(self);
+    self._model_context = mc;
+    return mc;
 }
 
 fn getScreen(self: *Window) *Screen {
@@ -304,19 +318,23 @@ fn setPerformance(self: *Window, value: js.Value) void {
     self.replaceGlobalProperty(value, "performance");
 }
 
-fn bucketForOrigin(self: *Window) *storage.Bucket {
-    return self._frame._session.storage_shed.getOrPut(
-        self._frame._session.browser.app.allocator,
-        self._frame.js.origin.key,
+/// As in Chrome, null for a window without a browsing context.
+fn bucketForOrigin(self: *Window) ?*storage.Bucket {
+    const frame = self._frame.get() orelse return null;
+    return frame._session.storage_shed.getOrPut(
+        frame._session.browser.app.allocator,
+        frame.js.origin.key,
     ) catch @panic("OOM");
 }
 
-fn getLocalStorage(self: *Window) *storage.Lookup {
-    return &self.bucketForOrigin().local;
+fn getLocalStorage(self: *Window) ?*storage.Lookup {
+    const bucket = self.bucketForOrigin() orelse return null;
+    return &bucket.local;
 }
 
-fn getSessionStorage(self: *Window) *storage.Lookup {
-    return &self.bucketForOrigin().session;
+fn getSessionStorage(self: *Window) ?*storage.Lookup {
+    const bucket = self.bucketForOrigin() orelse return null;
+    return &bucket.session;
 }
 
 fn getCookieStore(self: *Window, exec: *Execution) !*CookieStore {
@@ -349,7 +367,8 @@ fn getCaches(self: *Window, exec: *Execution) !*CacheStorage {
 }
 
 pub fn getOrigin(self: *const Window) []const u8 {
-    return self._frame.origin orelse "null";
+    const frame = self._frame.get() orelse return "null";
+    return frame.origin orelse "null";
 }
 
 pub fn setOrigin(self: *Window, value: js.Value) void {
@@ -361,11 +380,20 @@ fn getSelection(self: *const Window) *Selection {
 }
 
 fn getIsSecureContext(self: *const Window) bool {
-    return self._frame.isSecureContext();
+    const frame = self._frame.get() orelse return false;
+    return frame.isSecureContext();
 }
 
-fn getFrameElement(self: *const Window) ?*Element.Html.IFrame {
-    return self._frame.iframe;
+fn getFrameElement(self: *const Window, frame: *Frame) ?*Element.Html.IFrame {
+    const current = self._frame.get() orelse return null;
+    const container = current.iframe orelse return null;
+    // The container's node document must be same origin-domain with the
+    // current settings object, the caller's.
+    const container_frame = current.parent orelse return null;
+    if (!Access.sameOrigin(container_frame.window, frame.window)) {
+        return null;
+    }
+    return container;
 }
 
 pub fn getLocation(self: *const Window) *Location {
@@ -377,7 +405,7 @@ fn setLocation(self: *Window, url: [:0]const u8, frame: *Frame) !void {
     return self._location.assign(url, frame);
 }
 
-pub fn getHistory(self: *Window) *History {
+fn getHistory(self: *Window) *History {
     return &self._history;
 }
 
@@ -425,20 +453,20 @@ pub fn fetch(_: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exe
     return Fetch.init(input, options, exec);
 }
 
-pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: []js.Value.Global, exec: *js.Execution) !u32 {
+pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), exec: *js.Execution) !u32 {
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = false,
-        .params = params,
+        .params = params.values,
         .name = "window.setTimeout",
     });
 }
 
-pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: []js.Value.Global, exec: *js.Execution) !u32 {
+pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), exec: *js.Execution) !u32 {
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = true,
-        .params = params,
+        .params = params.values,
         .name = "window.setInterval",
     });
 }
@@ -486,7 +514,19 @@ fn cancelIdleCallback(self: *Window, id: u32) void {
     self._timers.clear(id);
 }
 
+// JS's reportError(e), and any exception without a throw site to read: the
+// location comes from the value (see js.Thrown.errorLocation).
 pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
+    return self.reportException(.{ .value = err }, frame);
+}
+
+// HTML's "report an exception".
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+// When muted, the page only sees "Script error.", with no location or error
+// object. Our log and the CDP notification still get the real details.
+pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
+    const err = thrown.value;
+
     // Per spec's "in error reporting mode": an exception thrown while an
     // error is being reported (e.g. by an "error" listener) is not reported
     // again, which would otherwise recurse without bound.
@@ -501,16 +541,18 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     frame.js.call_depth = call_depth + 1;
     defer frame.js.call_depth = call_depth;
 
-    frame.page.recordJsError(error.JsException);
+    const message = err.toStringSlice() catch "Unknown error";
     frame._session.reportJsError(err, .exception, frame._frame_id, frame.url);
-    frame.page.status.noteException(err.toStringSlice() catch "");
 
-    const location = err.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
+    frame.page.recordJsError(error.JsException);
+    frame.page.status.noteException(message);
+
+    const location = thrown.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
 
     const target = self.asEventTarget();
     if (!frame._event_manager.hasDirectListeners(target, "error")) {
         log.warn(.page_error, "uncaught exception", .{
-            .message = err.toStringSlice() catch "Unknown error",
+            .message = message,
             .url = location.url,
             .line = location.line,
             .column = location.column,
@@ -522,9 +564,17 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     self._reporting_error = true;
     defer self._reporting_error = false;
 
-    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), .{
+    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), if (location.muted) .{
+        .@"error" = null,
+        .message = "Script error.",
+        .filename = "",
+        .lineno = 0,
+        .colno = 0,
+        .bubbles = false,
+        .cancelable = true,
+    } else .{
         .@"error" = try err.persist(),
-        .message = err.toStringSlice() catch "Unknown error",
+        .message = message,
         .filename = location.url,
         .lineno = location.line,
         .colno = location.column,
@@ -534,7 +584,7 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 
     const event = error_event.asEvent();
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     // window.onerror is called with the event's fields (see Listener.run).
     try frame._event_manager.dispatchDirect(target, event, .{
@@ -543,11 +593,12 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     });
 
     if (!event._prevent_default) {
+        // From err and location, not error_event, which may be muted.
         log.warn(.page_error, "uncaught exception", .{
-            .message = error_event._message,
-            .url = error_event._filename,
-            .line = error_event._line_number,
-            .column = error_event._column_number,
+            .message = message,
+            .url = location.url,
+            .line = location.line,
+            .column = location.column,
         });
         notifyExceptionThrown(err, location, .exception, frame);
     }
@@ -558,33 +609,35 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 // Runtime.exceptionThrown.
 pub fn notifyExceptionThrown(err: js.Value, location: js.Value.ErrorLocation, kind: @FieldType(Notification.ExceptionThrown, "kind"), frame: *Frame) void {
     frame._session.notification.dispatch(.exception_thrown, &.{
-        .timestamp = lp.datetime.timestamp(.boot),
+        .frame_id = frame._frame_id,
+        // Runtime.Timestamp: milliseconds since the epoch.
+        .timestamp = lp.datetime.milliTimestamp(.real),
         .value = err,
         .location = location,
         .kind = kind,
     });
 }
 
-pub fn matchMedia(self: *const Window, query: []const u8, _: *Frame) !*MediaQueryList {
-    return MediaQueryList.init(query, self._frame);
+pub fn matchMedia(self: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
+    return MediaQueryList.init(query, self._frame.get() orelse frame);
 }
 
 pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleProperties {
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
-    const gop = try page.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
+    const gop = try page.group.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
     if (!gop.found_existing) {
         if (pseudo == .other) {
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });
         }
-        gop.value_ptr.* = try CSSStyleProperties.init(element, true, frame);
-        gop.value_ptr.*._proto._pseudo = pseudo;
+        gop.value_ptr.* = try CSSStyleProperties.init(.{ .computed = element }, frame);
+        gop.value_ptr.*.asCSSStyleDeclaration()._pseudo = pseudo;
     }
     return gop.value_ptr.*;
 }
 
 // window.open(url?, target?, features?) — v1 scope:
-//   * Always creates a new popup Frame on the Page (sibling to the root).
+//   * Opens a new Page, in our group unless it's noopener.
 //   * Honors `noopener` / `noreferrer` tokens in `features` (opener=null,
 //     return value=null). Geometry (width, height, ...) ignored.
 //   * `target` values `_self` / `_parent` / `_top` navigate the current frame.
@@ -628,13 +681,12 @@ pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?
         return Access.init(frame.window, nav_target.window);
     }
 
-    const page = frame.page;
-
-    // Name-based reuse: if a popup with this name already exists, reuse it.
+    // Name-based reuse: if a window of our group has this name, reuse it.
     // `_blank` is reserved and never reuses.
     const is_named = target.len > 0 and !std.ascii.eqlIgnoreCase(target, "_blank");
     if (is_named) {
-        if (page.findPopupByName(target)) |existing| {
+        if (frame.page_group.findWindowByName(target)) |existing_page| {
+            const existing = &existing_page.frame;
             if (raw_url.len > 0) {
                 try frame.scheduleNavigation(raw_url, .{
                     .reason = .script,
@@ -648,7 +700,6 @@ pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?
         }
     }
 
-    // Spawn a new popup Frame as a sibling of the root.
     const popup = try frame.openPopup(.{
         .url = raw_url,
         .name = target,
@@ -666,10 +717,10 @@ pub fn close(self: *Window) void {
         return;
     }
 
-    // Per spec, close() is only honored on script-opened windows. That
-    // maps exactly to membership in page.popups.
-    const frame = self._frame;
-    if (std.mem.findScalar(*Frame, frame.page.popups.items, frame) == null) {
+    // Per spec, close() is only honored on script-opened windows.
+    const frame = self._frame.get() orelse return;
+    const page = frame.page;
+    if (frame != &page.frame or !page.script_opened) {
         return;
     }
 
@@ -677,53 +728,74 @@ pub fn close(self: *Window) void {
     // (window.open(...) returns the window). It would be nice to be able to
     // free this now (just like it would be nice to be more pro-active about
     // freeing workers), but, for now, we don't have the infrastructure to do
-    // this safely so doing it on page tear down is our only option.
-    frame.discard() catch @panic("OOM");
+    // this safely so the Page's group tears it down.
+    frame._session.closePopup(page) catch @panic("OOM");
+}
+
+// Fires `offline` or `online` at the frame's window, synchronously:
+// navigator.onLine changed (see Session.setOffline). Nothing for a window that
+// was closed or removed.
+pub fn fireOnlineChange(frame: *Frame, offline: bool) !void {
+    if (frame.window._closed) {
+        return;
+    }
+    const target = frame.window.asEventTarget();
+    const name = if (offline) "offline" else "online";
+    if (frame._event_manager.hasDirectListeners(target, name)) {
+        const event = try Event.initTrusted(.wrap(name), .{}, frame.page);
+        try frame._event_manager.dispatchDirect(target, event, .{ .context = "online change" });
+    }
 }
 
 pub fn focus(_: *Window) void {}
 pub fn blur(_: *Window) void {}
 
 pub fn stop(self: *Window) void {
-    self._frame.stopLoading();
+    const frame = self._frame.get() orelse return;
+    frame.stopLoading();
 }
 
-pub fn postMessage(self: *Window, message: js.Value, target_origin: ?[]const u8, transfer: ?[]const *MessagePort, frame: *Frame) !void {
-    // For now, we ignore targetOrigin checking and just dispatch the message
-    // In a full implementation, we would validate the origin
-    _ = target_origin;
+// postMessage(message, targetOrigin, transfer) or postMessage(message, options).
+pub fn postMessage(self: *Window, message: js.Value, target_origin_or_options: ?js.Value, transfer: ?js.Value, frame: *Frame) !void {
+    // Like Chrome, nothing is posted to a window without a browsing context.
+    const target_frame = self._frame.get() orelse return;
 
-    const target_frame = self._frame;
-    const source_window = target_frame.js.getIncumbent().window;
+    // postMessage(message, targetOrigin, transfer) or
+    // postMessage(message, { targetOrigin, transfer }), where an absent
+    // targetOrigin is "/".
+    var transfer_arg = transfer;
+    var target_origin_arg: ?js.Value = null;
+    if (target_origin_or_options) |arg| {
+        if (arg.isObject()) {
+            transfer_arg = arg;
+            const value = try arg.toObject().get("targetOrigin");
+            if (!value.isUndefined()) {
+                target_origin_arg = value;
+            }
+        } else if (!arg.isNullOrUndefined()) {
+            target_origin_arg = arg;
+        }
+    }
+
+    // If the sender's realm gone, like Chrome, the message is still delivered
+    // but without a source.
+    const maybe_incumbent = target_frame.js.getIncumbent();
+    const source_window: ?*Window = if (maybe_incumbent) |sender| sender.window else null;
+    const target_origin = try parseTargetOrigin(target_origin_arg, maybe_incumbent, target_frame, frame);
+
+    const ports = try MessagePort.transferList(transfer_arg);
 
     const arena = try target_frame.getArena(.medium, "Window.postMessage");
     errdefer arena.release();
 
-    // StructuredSerialize runs synchronously (per spec): clone the message into
-    // the target window's realm now. The receiver gets a fresh, independent copy
-    // minted in its own realm (not the source realm's object), an unserializable
-    // value throws a DataCloneError to the caller, and the source-realm temp
-    // doesn't leak into the destination context. Mirrors Worker.postMessage.
-    const cloned = blk: {
-        var ls: js.Local.Scope = undefined;
-        target_frame.js.localScope(&ls);
-        defer ls.deinit();
-
-        // Contain any V8 exception from a failed serialization so it surfaces as
-        // a clean DataCloneError; deinit() (no rethrow) clears it.
-        var try_catch: js.TryCatch = undefined;
-        try_catch.init(&ls.local);
-        defer try_catch.deinit();
-
-        const c = message.structuredCloneTo(&ls.local) catch {
-            return error.DataClone;
-        };
-        break :blk try c.persist();
-    };
+    // Clone the message into the target window's realm now: the receiver gets
+    // a fresh copy minted in its own realm, and the transferred ports move
+    // there. Mirrors Worker.postMessage.
+    const cloned = try MessagePort.cloneMessage(message, ports, &target_frame.js.execution);
     errdefer cloned.release();
 
-    // Origin should be the source window's origin (where the message came from)
-    const origin = try source_window._location.getOrigin(&frame.js.execution);
+    // Origin should be the source window's origin (where the message came from).
+    const origin = if (source_window) |source| try source._location.getOrigin(&frame.js.execution) else "null";
     const callback = try arena.create(PostMessageCallback);
     callback.* = .{
         .arena = arena,
@@ -731,13 +803,70 @@ pub fn postMessage(self: *Window, message: js.Value, target_origin: ?[]const u8,
         .frame = target_frame,
         .source = source_window,
         .origin = try arena.dupe(u8, origin),
-        .ports = if (transfer) |t| try arena.dupe(*MessagePort, t) else &.{},
+        .target_origin = switch (target_origin) {
+            .any => .any,
+            .origin => |o| .{ .origin = if (o) |v| try arena.dupe(u8, v) else null },
+        },
     };
 
     try target_frame.js.scheduler.add(callback, PostMessageCallback.run, 0, .{
         .name = "postMessage",
+        .kind = .message,
+        .parent = cloned.task,
         .finalizer = PostMessageCallback.cancelled,
     });
+}
+
+// The origin a postMessage is for: "*" is any, "/" the sender's own,
+// anything else the origin of that absolute URL (SyntaxError if it isn't
+// one, or if its origin is opaque, as in Chrome). A null origin matches no
+// window.
+// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
+const TargetOrigin = union(enum) {
+    any,
+    origin: ?[]const u8,
+};
+
+fn parseTargetOrigin(value: ?js.Value, maybe_incumbent: ?*const Frame, target: *const Frame, frame: *Frame) !TargetOrigin {
+    const target_origin = if (value) |v| try v.toStringSlice() else "/";
+    if (std.mem.eql(u8, target_origin, "*")) {
+        return .any;
+    }
+    if (std.mem.eql(u8, target_origin, "/")) {
+        // The sender's realm is gone and its origin with it, so "/" can't
+        // match anything.
+        const incumbent = maybe_incumbent orelse return .{ .origin = null };
+        if (incumbent.origin == null and incumbent == target) {
+            // An opaque origin is only same-origin with itself. We represent
+            // every opaque origin as null (can't tell them apart), so the only
+            // window it can match is the sender's own.
+            return .any;
+        }
+        return .{ .origin = incumbent.origin };
+    }
+    var url = try parseTargetOriginURL(frame.call_arena, target_origin);
+    if (std.mem.eql(u8, URL.getProtocol(url), "blob:")) {
+        // A blob: URL's origin is its inner URL's.
+        url = try parseTargetOriginURL(frame.call_arena, url["blob:".len..]);
+    }
+
+    // Schemes whose URLs have a tuple origin. getOrigin only knows http(s),
+    // so the others never match a window, but they aren't an error.
+    const tuple_schemes = [_][]const u8{ "http:", "https:", "ws:", "wss:", "ftp:", "file:" };
+    const protocol = URL.getProtocol(url);
+    for (tuple_schemes) |scheme| {
+        if (std.mem.eql(u8, protocol, scheme)) {
+            return .{ .origin = try URL.getOrigin(frame.call_arena, url) };
+        }
+    }
+    return error.SyntaxError;
+}
+
+fn parseTargetOriginURL(arena: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
+    return URL.resolve(arena, "", raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SyntaxError,
+    };
 }
 
 const base64 = @import("encoding/base64.zig");
@@ -755,14 +884,43 @@ pub fn structuredClone(_: *const Window, value: js.Value) !js.Value {
     return value.structuredClone() catch error.TryCatchRethrow;
 }
 
-fn getFrame(self: *Window, idx: usize) !?*Window {
-    const frame = self._frame;
-    const frames = frame.child_frames.items;
+fn getFrame(self: *Window, idx: usize, frame: *Frame) ?Access {
+    const child = self.childFrame(idx) orelse return null;
+    return Access.init(frame.window, child);
+}
+
+fn childFrame(self: *Window, idx: usize) ?*Window {
+    const frames = self.orderedChildFrames();
     if (idx >= frames.len) {
         return null;
     }
+    return frames[idx].window;
+}
 
-    if (frame.child_frames_sorted == false) {
+// The first child frame, in tree order, whose name is `name`. The name is the
+// iframe's name attribute when the frame was created, or whatever the child
+// later set window.name to.
+pub fn getNamedFrame(self: *Window, name: []const u8, frame: *Frame) ?Access {
+    const child = self.namedChildFrame(name) orelse return null;
+    return Access.init(frame.window, child);
+}
+
+fn namedChildFrame(self: *Window, name: []const u8) ?*Window {
+    if (name.len == 0) {
+        return null;
+    }
+    for (self.orderedChildFrames()) |child| {
+        if (std.mem.eql(u8, child.window._name, name)) {
+            return child.window;
+        }
+    }
+    return null;
+}
+
+fn orderedChildFrames(self: *Window) []*Frame {
+    const target = self._frame.get() orelse return &.{};
+    const frames = target.child_frames.items;
+    if (target.child_frames_sorted == false) {
         std.mem.sort(*Frame, frames, {}, struct {
             fn lessThan(_: void, a: *Frame, b: *Frame) bool {
                 const iframe_a = a.iframe orelse return false;
@@ -773,13 +931,14 @@ fn getFrame(self: *Window, idx: usize) !?*Window {
                 return (pos & 0x04) != 0; // FOLLOWING bit: b follows a
             }
         }.lessThan);
-        frame.child_frames_sorted = true;
+        target.child_frames_sorted = true;
     }
-    return frames[idx].window;
+    return frames;
 }
 
 fn getFramesLength(self: *const Window) u32 {
-    return @intCast(self._frame.child_frames.items.len);
+    const frame = self._frame.get() orelse return 0;
+    return @intCast(frame.child_frames.items.len);
 }
 
 pub fn getScrollX(self: *const Window) u32 {
@@ -790,13 +949,27 @@ pub fn getScrollY(self: *const Window) u32 {
     return self._scroll_pos.y;
 }
 
-fn getInnerWidth(self: *const Window, _: *Frame) u32 {
-    return self._frame.getViewport().width;
+pub fn getInnerWidth(self: *const Window, frame: *Frame) u32 {
+    return self.iframeViewport(.width) orelse frame.page.getViewport().width;
 }
 
-// The browsing context viewport, in CSS pixels.
-pub fn getInnerHeight(self: *const Window, _: *Frame) u32 {
-    return self._frame.getViewport().height;
+// Faux-layout viewport height, used to decide whether an element is already
+// within view (e.g. scrollIntoViewIfNeeded).
+pub fn getInnerHeight(self: *const Window, frame: *Frame) u32 {
+    return self.iframeViewport(.height) orelse frame.page.getViewport().height;
+}
+
+// The viewport of a window inside an iframe is the iframe's box.
+fn iframeViewport(self: *const Window, comptime axis: Element.Axis) ?u32 {
+    const frame = self._frame.get() orelse return 0;
+    const iframe = frame.iframe orelse return null;
+    const parent = frame.parent orelse return null;
+    const el = iframe.asElement();
+    if (!el.isVisible(parent)) {
+        return 0;
+    }
+    // lossyCast saturates: a `width=1e10` or `inf` attribute is out of u32 range
+    return std.math.lossyCast(u32, el.boxAxis(parent, axis));
 }
 
 fn getDevicePixelRatio(_: *const Window, frame: *Frame) f32 {
@@ -819,9 +992,10 @@ fn getScreenPosition(_: *const Window) i32 {
 
 pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Frame) !void {
     const o = opts.offsets(y);
-    const size = self._frame.document.scrollSize();
-    const max_x = scrollLimit(size.width, self.getInnerWidth(self._frame));
-    const max_y = scrollLimit(size.height, self.getInnerHeight(self._frame));
+    const target = self._frame.get() orelse return;
+    const size = target.document.scrollSize();
+    const max_x = scrollLimit(size.width, self.getInnerWidth(target));
+    const max_y = scrollLimit(size.height, self.getInnerHeight(target));
     const new_x: u32 = if (o.left) |left| @min(@as(u32, @intCast(@max(0, left))), max_x) else self._scroll_pos.x;
     const new_y: u32 = if (o.top) |top| @min(@as(u32, @intCast(@max(0, top))), max_y) else self._scroll_pos.y;
 
@@ -832,7 +1006,7 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
     self._scroll_pos.x = new_x;
     self._scroll_pos.y = new_y;
     self._scroll_pos.state = .scroll;
-    Frame.observers.scheduleIntersectionChecks(self._frame);
+    Frame.observers.intersectionScrolled(target);
 
     // We dispatch scroll event asynchronously after 10ms. So we can throttle
     // them.
@@ -848,9 +1022,9 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
                     return null;
                 }
 
+                pos.state = .end;
                 const event = try Event.initTrusted(comptime .wrap("scroll"), .{ .bubbles = true }, f.page);
                 try f._event_manager.dispatch(f.document.asEventTarget(), event);
-                pos.state = .end;
 
                 return null;
             }
@@ -874,9 +1048,9 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
                     .end => {},
                     .done => return null,
                 }
+                pos.state = .done;
                 const event = try Event.initTrusted(comptime .wrap("scrollend"), .{ .bubbles = true }, f.page);
                 try f._event_manager.dispatch(f.document.asEventTarget(), event);
-                pos.state = .done;
 
                 return null;
             }
@@ -927,7 +1101,7 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
     }, frame.page)).asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     try frame._event_manager.dispatchDirect(target, event, .{ .context = "window.unhandledrejection" });
     return event._prevent_default;
@@ -937,7 +1111,8 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
 // data properties on the underlying v8::object that represents the global (the
 // Window)
 fn replaceGlobalProperty(self: *Window, value: js.Value, comptime name: []const u8) void {
-    const global = self._frame.js.globalObject(value.local);
+    const frame = self._frame.get() orelse return;
+    const global = frame.js.globalObject(value.local);
     _ = global.defineOwnProperty(name, value, 0);
 }
 
@@ -951,22 +1126,29 @@ pub const Access = union(enum) {
             return .{ .window = accessing };
         }
 
-        if (callee._frame.js.origin == accessing._frame.js.origin) {
+        if (sameOrigin(callee, accessing)) {
             // two different windows, but same origin, return the full window
             return .{ .window = accessing };
         }
 
         return .{ .cross_origin = &accessing._cross_origin_wrapper };
     }
+
+    fn sameOrigin(a: *const Window, b: *const Window) bool {
+        // A window without a browsing context has no origin to match.
+        const frame_a = a._frame.get() orelse return false;
+        const frame_b = b._frame.get() orelse return false;
+        return frame_a.js.origin == frame_b.js.origin;
+    }
 };
 
 const PostMessageCallback = struct {
     frame: *Frame,
-    source: *Window,
+    source: ?*Window,
     arena: *lp.Arena,
     origin: []const u8,
-    message: js.Value.Global,
-    ports: []const *MessagePort,
+    target_origin: TargetOrigin,
+    message: MessagePort.Message,
 
     fn deinit(self: *PostMessageCallback) void {
         self.arena.release();
@@ -983,24 +1165,55 @@ const PostMessageCallback = struct {
     fn run(ctx: *anyopaque) !?u32 {
         const self: *PostMessageCallback = @ptrCast(@alignCast(ctx));
         defer self.deinit();
+        defer self.message.releasePorts();
 
         const frame = self.frame;
         const window = frame.window;
 
         const event_target = window.asEventTarget();
 
+        // Checked on delivery, as in the spec. A navigation away cancels this
+        // task (Frame.neuter resets the scheduler), so frame.origin is the
+        // origin the target had when the message was posted.
+        switch (self.target_origin) {
+            .any => {},
+            .origin => |expected| {
+                const actual = frame.origin;
+                if (expected == null or actual == null or !std.mem.eql(u8, expected.?, actual.?)) {
+                    if (self.message.data) |data| {
+                        data.release();
+                    }
+                    return null;
+                }
+            },
+        }
+
+        const data = self.message.data orelse {
+            if (frame._event_manager.hasDirectListeners(event_target, "messageerror")) {
+                const event = (try MessageEvent.initTrusted(comptime .wrap("messageerror"), .{
+                    .origin = self.origin,
+                    .source = if (self.source) |source| .{ .window = source } else null,
+                    .ports = self.message.ports,
+                    .bubbles = false,
+                    .cancelable = false,
+                }, frame.page)).asEvent();
+                try frame._event_manager.dispatchDirect(event_target, event, .{ .context = "window.postMessage" });
+            }
+            return null;
+        };
+
         // The MessageEvent takes ownership of the cloned temp and releases it on
         // teardown; if there are no listeners, release it here so it doesn't leak.
         if (!frame._event_manager.hasDirectListeners(event_target, "message")) {
-            self.message.release();
+            data.release();
             return null;
         }
 
         const event = (try MessageEvent.initTrusted(comptime .wrap("message"), .{
-            .data = .{ .value = self.message },
+            .data = .{ .value = data },
             .origin = self.origin,
-            .source = .{ .window = self.source },
-            .ports = self.ports,
+            .source = if (self.source) |source| .{ .window = source } else null,
+            .ports = self.message.ports,
             .bubbles = false,
             .cancelable = false,
         }, frame.page)).asEvent();
@@ -1104,6 +1317,8 @@ pub const JsApi = struct {
     pub const onloadstart = EventTarget.handlerAccessor(Window, "loadstart");
     pub const onlostpointercapture = EventTarget.handlerAccessor(Window, "lostpointercapture");
     pub const onmousedown = EventTarget.handlerAccessor(Window, "mousedown");
+    pub const onmouseenter = EventTarget.handlerAccessor(Window, "mouseenter");
+    pub const onmouseleave = EventTarget.handlerAccessor(Window, "mouseleave");
     pub const onmousemove = EventTarget.handlerAccessor(Window, "mousemove");
     pub const onmouseout = EventTarget.handlerAccessor(Window, "mouseout");
     pub const onmouseover = EventTarget.handlerAccessor(Window, "mouseover");
@@ -1180,7 +1395,12 @@ pub const JsApi = struct {
     pub const atob = bridge.function(Window.atob, .{});
     pub const reportError = bridge.function(Window.reportError, .{});
     pub const structuredClone = bridge.function(Window.structuredClone, .{});
-    pub const getComputedStyle = bridge.function(Window.getComputedStyle, .{});
+    pub const getComputedStyle = bridge.function(struct {
+        fn wrap(win: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !js.NoIdentity(CSSStyleProperties) {
+            // A new object per call, over the cached Zig instance.
+            return .wrap(try win.getComputedStyle(element, pseudo_element, frame));
+        }
+    }.wrap, .{});
     pub const getSelection = bridge.function(Window.getSelection, .{});
     pub const frameElement = bridge.accessor(Window.getFrameElement, null, .{});
 
@@ -1212,7 +1432,7 @@ pub const JsApi = struct {
     pub const screenTop = bridge.accessor(Window.getScreenPosition, Window.setScreenTop, .{});
 
     pub const opener = bridge.accessor(Window.getOpener, Window.setOpener, .{});
-    pub const closed = bridge.accessor(Window.getClosed, null, .{});
+    pub const closed = bridge.fastAccessor("_closed", null);
     pub const name = bridge.accessor(Window.getName, Window.setName, .{});
     pub const open = bridge.function(Window.open, .{});
     pub const close = bridge.function(Window.close, .{});
@@ -1222,25 +1442,39 @@ pub const JsApi = struct {
 
     pub const alert = bridge.function(struct {
         fn alert(_: *const Window, message: ?[]const u8, frame: *Frame) void {
+            // Return value is void; we still pop a pre-armed response so the
+            // CDP client's pre-arm doesn't leak across to the next dialog.
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
+                .frame_id = frame._frame_id,
                 .url = frame.url,
                 .message = message orelse "",
                 .dialog_type = "alert",
                 .response = &response,
             });
-            // Return value is void; we still pop a pre-armed response so the
-            // CDP client's pre-arm doesn't leak across to the next dialog.
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "alert",
+                .result = response.accept,
+                .user_input = null,
+            });
         }
     }.alert, .{});
     pub const confirm = bridge.function(struct {
         fn confirm(_: *const Window, message: ?[]const u8, frame: *Frame) bool {
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
+                .frame_id = frame._frame_id,
                 .url = frame.url,
                 .message = message orelse "",
                 .dialog_type = "confirm",
                 .response = &response,
+            });
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "confirm",
+                .result = response.accept,
+                .user_input = null,
             });
             return response.accept;
         }
@@ -1249,36 +1483,101 @@ pub const JsApi = struct {
         fn prompt(_: *const Window, message: ?[]const u8, default_text: ?[]const u8, frame: *Frame) ?[]const u8 {
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
+                .frame_id = frame._frame_id,
                 .url = frame.url,
                 .message = message orelse "",
                 .dialog_type = "prompt",
                 .response = &response,
             });
-            if (!response.accept) return null;
             // Pre-armed promptText wins when present. Otherwise fall back to
             // the dialog's defaultText (second arg to window.prompt) — Chrome's
             // accept-without-typing behavior. If both are absent, return ""
             // per CDP spec
             // (https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog).
-            return response.prompt_text orelse default_text orelse "";
+            const input: ?[]const u8 = if (response.accept) response.prompt_text orelse default_text orelse "" else null;
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "prompt",
+                .result = response.accept,
+                .user_input = input,
+            });
+            return input;
         }
     }.prompt, .{});
 
     pub const webdriver = bridge.accessor(Window.getWebDriver, null, .{ .wpt_only = true });
 };
 
+const CrossOriginError = error{ NotHandled, SecurityError };
+
+fn crossOriginNamed(name: []const u8) CrossOriginError {
+    if (std.mem.eql(u8, name, "then")) {
+        return error.NotHandled;
+    }
+    return error.SecurityError;
+}
+
 const CrossOriginWindow = struct {
     window: *Window,
+    // Its own field so that it has its own identity (the identity map is keyed
+    // by address).
+    location: CrossOriginLocation,
 
-    pub fn postMessage(self: *CrossOriginWindow, message: js.Value, target_origin: ?[]const u8, transfer: ?[]const *MessagePort, frame: *Frame) !void {
-        return self.window.postMessage(message, target_origin, transfer, frame);
+    pub fn init(window: *Window) CrossOriginWindow {
+        return .{ .window = window, .location = .{ .window = window } };
     }
 
-    pub fn getTop(self: *CrossOriginWindow, frame: *Frame) Access {
-        return self.window.getParent(frame);
+    // A child browsing context is reachable by its name; any other name throws.
+    fn getNamed(self: *CrossOriginWindow, name: []const u8, frame: *Frame) CrossOriginError!Access {
+        const child = self.window.namedChildFrame(name) orelse return crossOriginNamed(name);
+        return Access.init(frame.window, child);
     }
 
-    fn getParent(self: *CrossOriginWindow, frame: *Frame) Access {
+    fn setNamed(_: *CrossOriginWindow, name: []const u8, _: js.Value) CrossOriginError!void {
+        return crossOriginNamed(name);
+    }
+
+    fn queryNamed(self: *CrossOriginWindow, name: []const u8) CrossOriginError!bool {
+        if (self.window.namedChildFrame(name) != null) {
+            return true;
+        }
+        return crossOriginNamed(name);
+    }
+
+    // Child browsing contexts are reachable by index; any other index throws.
+    fn getIndexed(self: *CrossOriginWindow, idx: u32, frame: *Frame) !Access {
+        const child = self.window.childFrame(idx) orelse return error.SecurityError;
+        return Access.init(frame.window, child);
+    }
+
+    fn setIndexed(_: *CrossOriginWindow, _: u32, _: js.Value) !void {
+        return error.SecurityError;
+    }
+
+    fn queryIndexed(self: *CrossOriginWindow, idx: u32) !bool {
+        if (self.window.childFrame(idx) == null) {
+            return error.SecurityError;
+        }
+        return true;
+    }
+
+    fn getLocation(self: *CrossOriginWindow) *CrossOriginLocation {
+        return &self.location;
+    }
+
+    fn setLocation(self: *CrossOriginWindow, url: [:0]const u8, frame: *Frame) !void {
+        return self.window._location.assign(url, frame);
+    }
+
+    pub fn postMessage(self: *CrossOriginWindow, message: js.Value, target_origin_or_options: ?js.Value, transfer: ?js.Value, frame: *Frame) !void {
+        return self.window.postMessage(message, target_origin_or_options, transfer, frame);
+    }
+
+    pub fn getTop(self: *CrossOriginWindow, frame: *Frame) ?Access {
+        return self.window.getTop(frame);
+    }
+
+    fn getParent(self: *CrossOriginWindow, frame: *Frame) ?Access {
         return self.window.getParent(frame);
     }
 
@@ -1316,7 +1615,12 @@ const CrossOriginWindow = struct {
         pub const Meta = struct {
             pub const name = "CrossOriginWindow";
             pub var class_id: bridge.ClassId = undefined;
+            pub const cross_origin = true;
         };
+
+        pub const @"[int]" = bridge.indexedReadWrite(CrossOriginWindow.getIndexed, CrossOriginWindow.setIndexed, null, CrossOriginWindow.queryIndexed, null, .{});
+        pub const @"[str]" = bridge.namedIndexed(CrossOriginWindow.getNamed, CrossOriginWindow.setNamed, null, null, CrossOriginWindow.queryNamed, .{});
+        pub const location = bridge.accessor(CrossOriginWindow.getLocation, CrossOriginWindow.setLocation, .{});
 
         pub const postMessage = bridge.function(CrossOriginWindow.postMessage, .{});
         pub const close = bridge.function(CrossOriginWindow.close, .{});
@@ -1330,6 +1634,51 @@ const CrossOriginWindow = struct {
         pub const opener = bridge.accessor(CrossOriginWindow.getOpener, null, .{});
         pub const closed = bridge.accessor(CrossOriginWindow.getClosed, null, .{});
         pub const length = bridge.accessor(CrossOriginWindow.getFramesLength, null, .{});
+    };
+};
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginproperties-(-o-)
+// A cross-origin Location exposes only the href setter and replace().
+const CrossOriginLocation = struct {
+    window: *Window,
+
+    fn getNamed(_: *CrossOriginLocation, name: []const u8) CrossOriginError!void {
+        return crossOriginNamed(name);
+    }
+
+    fn setNamed(_: *CrossOriginLocation, name: []const u8, _: js.Value) CrossOriginError!void {
+        return crossOriginNamed(name);
+    }
+
+    fn queryNamed(_: *CrossOriginLocation, name: []const u8) CrossOriginError!bool {
+        return crossOriginNamed(name);
+    }
+
+    // href has no cross-origin getter.
+    fn getHref(_: *CrossOriginLocation) !void {
+        return error.SecurityError;
+    }
+
+    fn setHref(self: *CrossOriginLocation, url: [:0]const u8, frame: *Frame) !void {
+        return self.window._location.assign(url, frame);
+    }
+
+    fn replace(self: *CrossOriginLocation, url: [:0]const u8, frame: *Frame) !void {
+        return self.window._location.replace(url, frame);
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(CrossOriginLocation);
+
+        pub const Meta = struct {
+            pub const name = "CrossOriginLocation";
+            pub var class_id: bridge.ClassId = undefined;
+            pub const cross_origin = true;
+        };
+
+        pub const @"[str]" = bridge.namedIndexed(CrossOriginLocation.getNamed, CrossOriginLocation.setNamed, null, null, CrossOriginLocation.queryNamed, .{});
+        pub const href = bridge.accessor(CrossOriginLocation.getHref, CrossOriginLocation.setHref, .{});
+        pub const replace = bridge.function(CrossOriginLocation.replace, .{});
     };
 };
 

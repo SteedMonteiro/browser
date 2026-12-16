@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const common = @import("common.zig");
 
 const Execution = js.Execution;
@@ -57,7 +58,7 @@ pub const Format = enum {
         };
     }
 
-    pub fn isPlanar(self: Format) bool {
+    fn isPlanar(self: Format) bool {
         return switch (self) {
             .u8, .s16, .s32, .f32 => false,
             else => true,
@@ -88,8 +89,9 @@ fn init(init_: Init, exec: *const Execution) !*AudioData {
     if (sample_rate <= 0 or frames == 0 or channels == 0) {
         return error.TypeError;
     }
-    const total_size = @as(u64, frames) * channels * format.bytesPerSample();
-    if (init_.data.bytes.len < total_size) {
+    const total_size = byteSize(format, frames, channels) catch return error.TypeError;
+    const data = init_.data.bytes();
+    if (data.len < total_size) {
         return error.TypeError;
     }
 
@@ -102,11 +104,16 @@ fn init(init_: Init, exec: *const Execution) !*AudioData {
         .number_of_frames = frames,
         .number_of_channels = channels,
         .timestamp = timestamp,
-    }, init_.data.bytes[0..@intCast(total_size)], exec.page);
-    errdefer self.deinit(exec.page);
+    }, data[0..@intCast(total_size)], exec.page);
+    errdefer self.deinit(exec.page.group);
 
     try transfer.detach();
     return self;
+}
+
+fn byteSize(format: Format, frames: u32, channels: u32) !u64 {
+    // u32 * u32 is fine, but not u32 * u32 * bytesPerSample.
+    return std.math.mul(u64, @as(u64, frames) * channels, format.bytesPerSample());
 }
 
 const Attributes = struct {
@@ -139,7 +146,7 @@ fn create(attributes: Attributes, data: []const u8, page: *Page) !*AudioData {
     return self;
 }
 
-pub fn deinit(self: *AudioData, _: *Page) void {
+pub fn deinit(self: *AudioData, _: *PageGroup) void {
     if (self._data_arena) |data_arena| {
         data_arena.release();
     }
@@ -150,8 +157,8 @@ pub fn acquireRef(self: *AudioData) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *AudioData, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *AudioData, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn isClosed(self: *const AudioData) bool {
@@ -161,22 +168,6 @@ pub fn isClosed(self: *const AudioData) bool {
 fn getFormat(self: *const AudioData) ?[]const u8 {
     const format = self._format orelse return null;
     return @tagName(format);
-}
-
-fn getSampleRate(self: *const AudioData) f32 {
-    return self._sample_rate;
-}
-
-fn getNumberOfFrames(self: *const AudioData) u32 {
-    return self._number_of_frames;
-}
-
-fn getNumberOfChannels(self: *const AudioData) u32 {
-    return self._number_of_channels;
-}
-
-fn getTimestamp(self: *const AudioData) i64 {
-    return self._timestamp;
 }
 
 fn getDuration(self: *const AudioData) u64 {
@@ -262,14 +253,15 @@ fn allocationSize(self: *const AudioData, options: CopyToOptions) !u32 {
 fn copyTo(self: *const AudioData, destination: js.AllowSharedBufferSource, options: CopyToOptions) !void {
     const copy = try self.computeCopy(options);
     const byte_length = copy.byteLength();
-    if (byte_length > destination.bytes.len) {
+    const destination_bytes = destination.bytes();
+    if (byte_length > destination_bytes.len) {
         return error.RangeError;
     }
 
     const source_format = self._format.?;
     const channels = self._number_of_channels;
     const frames = self._number_of_frames;
-    const dest = destination.bytes[0..@intCast(byte_length)];
+    const dest = destination_bytes[0..@intCast(byte_length)];
 
     // Same format, and the copied range is contiguous in the source.
     if (source_format == copy.format) {
@@ -415,7 +407,7 @@ pub fn structuredSerialize(self: *const AudioData, writer: *js.StructuredWriter)
     writer.writeUint32(self._number_of_frames);
     writer.writeUint32(self._number_of_channels);
     writer.writeUint64(@bitCast(self._timestamp));
-    writer.writeBytes(self._data);
+    try writer.writeBytes(self._data);
 }
 
 pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*AudioData {
@@ -425,6 +417,10 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*AudioD
     const channels = try reader.readUint32();
     const timestamp: i64 = @bitCast(try reader.readUint64());
     const data = try reader.readBytes();
+    const total_size = byteSize(format, frames, channels) catch return error.DataClone;
+    if (data.len != total_size) {
+        return error.DataClone;
+    }
     return create(.{
         .format = format,
         .sample_rate = sample_rate,
@@ -444,11 +440,11 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(AudioData.init, .{});
     pub const format = bridge.accessor(AudioData.getFormat, null, .{});
-    pub const sampleRate = bridge.accessor(AudioData.getSampleRate, null, .{});
-    pub const numberOfFrames = bridge.accessor(AudioData.getNumberOfFrames, null, .{});
-    pub const numberOfChannels = bridge.accessor(AudioData.getNumberOfChannels, null, .{});
+    pub const sampleRate = bridge.fastAccessor("_sample_rate", null);
+    pub const numberOfFrames = bridge.fastAccessor("_number_of_frames", null);
+    pub const numberOfChannels = bridge.fastAccessor("_number_of_channels", null);
     pub const duration = bridge.accessor(AudioData.getDuration, null, .{});
-    pub const timestamp = bridge.accessor(AudioData.getTimestamp, null, .{});
+    pub const timestamp = bridge.fastAccessor("_timestamp", null);
     pub const allocationSize = bridge.function(AudioData.allocationSize, .{});
     pub const copyTo = bridge.function(AudioData.copyTo, .{});
     pub const clone = bridge.function(AudioData.clone, .{});

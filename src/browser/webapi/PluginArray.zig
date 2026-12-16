@@ -17,11 +17,9 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const js = @import("../js/js.zig");
-const Frame = @import("../Frame.zig");
-const GenericIterator = @import("collections/iterator.zig").Entry;
 
 pub fn registerTypes() []const type {
-    return &.{ PluginArray, Plugin, ValueIterator };
+    return &.{ PluginArray, Plugin };
 }
 
 const PluginArray = @This();
@@ -42,6 +40,8 @@ pub fn getByName(_: *const PluginArray, name: []const u8) ?*Plugin {
 // Cannot be constructed, and we currently never return any, so no reason to
 // implement anything on it (for now)
 const Plugin = struct {
+    _pad: bool = false,
+
     pub const JsApi = struct {
         pub const bridge = js.Bridge(Plugin);
         pub const Meta = struct {
@@ -50,18 +50,6 @@ const Plugin = struct {
             pub const empty_with_no_proto = true;
         };
     };
-};
-
-fn values(_: *const PluginArray, frame: *Frame) !*ValueIterator {
-    return .init(.{}, frame);
-}
-
-const ValueIterator = GenericIterator(Iterator, null);
-
-const Iterator = struct {
-    pub fn next(_: *Iterator, _: *Frame) ?*Plugin {
-        return null;
-    }
 };
 
 pub const JsApi = struct {
@@ -93,5 +81,5 @@ pub const JsApi = struct {
     }.wrap, .{});
 
     pub const namedItem = bridge.function(PluginArray.getByName, .{});
-    pub const symbol_iterator = bridge.iterator(PluginArray.values, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
 };

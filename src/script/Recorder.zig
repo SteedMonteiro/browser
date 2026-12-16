@@ -252,7 +252,7 @@ test "record emits multi-line extract as JavaScript" {
     var recorder: Recorder = .init(std.testing.allocator);
     defer recorder.deinit();
 
-    const cmd_str = "/extract '{\n  \"title\": \"span.title\",\n  \"desc\": \"p.description\"\n}'";
+    const cmd_str = "/extract schema='{\n  \"title\": \"span.title\",\n  \"desc\": \"p.description\"\n}'";
     try recorder.record(parseLine(aa, cmd_str));
 
     try std.testing.expectEqualStrings(
@@ -318,10 +318,27 @@ test "record keeps the load wait when goto is followed by extract" {
     defer recorder.deinit();
 
     try recorder.record(parseLine(aa, "/goto https://example.com"));
-    try recorder.record(parseLine(aa, "/extract '{\"title\": \"h1\"}'"));
+    try recorder.record(parseLine(aa, "/extract schema='{\"title\": \"h1\"}'"));
 
     try std.testing.expectEqualStrings(
         "const page = new Page();\nawait page.goto(\"https://example.com\");\npage.extract({ title: \"h1\" });\n",
+        recorder.bytes(),
+    );
+}
+
+test "record awaits evaluate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var recorder: Recorder = .init(std.testing.allocator);
+    defer recorder.deinit();
+
+    try recorder.record(parseLine(aa, "/goto https://example.com"));
+    try recorder.record(parseLine(aa, "/evaluate script='document.title'"));
+
+    try std.testing.expectEqualStrings(
+        "const page = new Page();\nawait page.goto(\"https://example.com\");\nawait page.evaluate(\"document.title\");\n",
         recorder.bytes(),
     );
 }

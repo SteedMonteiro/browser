@@ -19,7 +19,7 @@
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Geolocation = @import("Geolocation.zig");
 const GeolocationCoordinates = @import("GeolocationCoordinates.zig");
@@ -54,7 +54,7 @@ pub fn init(exec: *js.Execution, override: Geolocation.Override) !*GeolocationPo
     return position;
 }
 
-pub fn deinit(self: *GeolocationPosition, _: *Page) void {
+pub fn deinit(self: *GeolocationPosition, _: *PageGroup) void {
     self._arena.release();
 }
 
@@ -62,16 +62,12 @@ pub fn acquireRef(self: *GeolocationPosition) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *GeolocationPosition, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *GeolocationPosition, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn getCoords(self: *const GeolocationPosition) *GeolocationCoordinates {
     return self._coords;
-}
-
-fn getTimestamp(self: *const GeolocationPosition) f64 {
-    return self._timestamp;
 }
 
 pub fn toJSON(self: *const GeolocationPosition) struct {
@@ -93,6 +89,6 @@ pub const JsApi = struct {
     };
 
     pub const coords = bridge.accessor(GeolocationPosition.getCoords, null, .{});
-    pub const timestamp = bridge.accessor(GeolocationPosition.getTimestamp, null, .{});
+    pub const timestamp = bridge.fastAccessor("_timestamp", null);
     pub const toJSON = bridge.function(GeolocationPosition.toJSON, .{});
 };

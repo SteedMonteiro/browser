@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../../js/js.zig");
 const Frame = @import("../../../Frame.zig");
 const Factory = @import("../../../Factory.zig");
+const text_measure = @import("../../../text_measure.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
@@ -48,10 +49,15 @@ _value_before_edit: ?[]const u8 = null,
 _selection_start: u32 = 0,
 _selection_end: u32 = 0,
 _selection_direction: Selection.SelectionDirection = .none,
+// A queued selectionchange not yet fired; later changes fold into it.
+_selectionchange_pending: bool = false,
 
 _custom_validity: ?[]const u8 = null,
 _validity: ?*ValidityState = null,
 
+pub fn asHtml(self: *TextArea) *HtmlElement {
+    return Factory.protoOf(self);
+}
 pub fn asElement(self: *TextArea) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -65,13 +71,13 @@ pub fn asConstNode(self: *const TextArea) *const Node {
     return self.asConstElement().asConstNode();
 }
 
-pub fn getValue(self: *const TextArea) []const u8 {
-    return self._value orelse self.getDefaultValue();
+pub fn getValue(self: *const TextArea, arena: std.mem.Allocator) ![]const u8 {
+    return self._value orelse self.childText(arena);
 }
 
 pub fn setValue(self: *TextArea, raw_value: []const u8, frame: *Frame) !void {
     const value = try normalizeNewlines(raw_value, frame.call_arena);
-    const changed = std.mem.eql(u8, self.getValue(), value) == false;
+    const changed = std.mem.eql(u8, try self.getValue(frame.local_arena), value) == false;
     if (changed == false and self._value != null) {
         // _value itself isn't changing (not to be mixed up with setValue
         // being called with the same as the default value, which would need
@@ -124,28 +130,24 @@ pub fn setUserValue(self: *TextArea, value: []const u8, frame: *Frame) !void {
     self._user_edited = true;
 }
 
-fn getDefaultValue(self: *const TextArea) []const u8 {
+fn childText(self: *const TextArea, arena: std.mem.Allocator) ![]const u8 {
     const node = self.asConstNode();
-    if (node.firstChild()) |child| {
-        if (child.is(Node.CData.Text)) |txt| {
-            return txt.ownData();
-        }
+    const first = node.firstChild() orelse return "";
+    if (first.nextSibling() == null) {
+        const text = first.is(Node.CData.Text) orelse return "";
+        return text.ownData();
     }
-    return "";
+    var buf: std.Io.Writer.Allocating = .init(arena);
+    try node.getChildTextContent(&buf.writer);
+    return buf.written();
+}
+
+fn getDefaultValue(self: *const TextArea, frame: *Frame) ![]const u8 {
+    return self.childText(frame.local_arena);
 }
 
 fn setDefaultValue(self: *TextArea, value: []const u8, frame: *Frame) !void {
-    const node = self.asNode();
-    if (node.firstChild()) |child| {
-        if (child.is(Node.CData.Text)) |txt| {
-            txt.asCData()._data = try frame.dupeSSO(value);
-            return;
-        }
-    }
-
-    // No text child exists, create one
-    const text_node = try Frame.node_factory.createTextNode(node.getDocument(frame), value);
-    _ = try node.appendChild(text_node, frame);
+    try self.asNode().setTextContent(value, frame);
 }
 
 pub fn getMaxLength(self: *const TextArea) i32 {
@@ -165,6 +167,7 @@ pub const tracksSelection = entry.tracksSelection;
 pub const innerDelete = entry.innerDelete;
 pub const moveCaret = entry.moveCaret;
 pub const caretToEnd = entry.caretToEnd;
+pub const selectedText = entry.selectedText;
 pub const rememberValueBeforeEdit = entry.rememberValueBeforeEdit;
 pub const dispatchChangeIfEdited = entry.dispatchChangeIfEdited;
 pub const CaretMove = entry.CaretMove;
@@ -172,6 +175,7 @@ pub const getSelectionDirection = entry.getSelectionDirection;
 pub const setSelectionStart = entry.setSelectionStart;
 pub const setSelectionEnd = entry.setSelectionEnd;
 pub const setSelectionRange = entry.setSelectionRange;
+pub const setRangeText = entry.setRangeText;
 
 // <textarea> always supports selection; <input> only does for some types.
 pub fn selectionAvailable(_: *const TextArea) bool {
@@ -179,16 +183,16 @@ pub fn selectionAvailable(_: *const TextArea) bool {
 }
 
 // Non-null unlike input
-fn getSelectionStart(self: *const TextArea) u32 {
-    return entry.selectionOffsetToJs(self, self._selection_start);
+fn getSelectionStart(self: *const TextArea, frame: *Frame) !u32 {
+    return entry.selectionOffsetToJs(try self.getValue(frame.local_arena), self._selection_start);
 }
 
-fn getSelectionEnd(self: *const TextArea) u32 {
-    return entry.selectionOffsetToJs(self, self._selection_end);
+fn getSelectionEnd(self: *const TextArea, frame: *Frame) !u32 {
+    return entry.selectionOffsetToJs(try self.getValue(frame.local_arena), self._selection_end);
 }
 
-pub fn getForm(self: *TextArea, frame: *Frame) ?*Form {
-    return Form.ownerOf(self.asElement(), frame);
+pub fn getForm(self: *TextArea) ?*Form {
+    return Form.ownerOf(self.asElement());
 }
 
 fn getLabels(self: *TextArea, frame: *Frame) !js.Array {
@@ -199,7 +203,8 @@ fn getLabels(self: *TextArea, frame: *Frame) !js.Array {
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
 
 pub fn getWillValidate(self: *const TextArea) bool {
-    return !self.asConstElement().isDisabled();
+    const element = self.asConstElement();
+    return !element.isDisabled() and !element.hasAttributeInterned("readonly");
 }
 
 fn getValidity(self: *TextArea, frame: *Frame) !*ValidityState {
@@ -209,7 +214,7 @@ fn getValidity(self: *TextArea, frame: *Frame) !*ValidityState {
     return v;
 }
 
-fn getValidationMessage(self: *const TextArea) []const u8 {
+pub fn getValidationMessage(self: *const TextArea) []const u8 {
     if (!self.getWillValidate()) return "";
     if (self._custom_validity) |msg| return msg;
     if (self.suffersValueMissing()) return "Please fill out this field.";
@@ -241,7 +246,8 @@ pub fn hasCustomValidity(self: *const TextArea) bool {
 pub fn suffersValueMissing(self: *const TextArea) bool {
     if (!self.getWillValidate()) return false;
     if (!self.getRequired()) return false;
-    return self.getValue().len == 0;
+    if (self._value) |value| return value.len == 0;
+    return self.asConstNode().childTextContentLen() == 0;
 }
 
 pub fn suffersTooLong(self: *const TextArea) bool {
@@ -265,6 +271,47 @@ pub fn suffersTooShort(self: *const TextArea) bool {
 
 pub fn getRequired(self: *const TextArea) bool {
     return self.asConstElement().getAttributeInterned("required") != null;
+}
+
+// The value is laid out as anonymous text, not child boxes, so measure it
+// directly. Auto-sizing components set height: 0 and read scrollHeight to get
+// this intrinsic height.
+pub fn getScrollHeight(self: *TextArea, frame: *Frame) f64 {
+    const el = self.asElement();
+    const height = el.getElementAxis(frame, .height).value;
+    const owner = el.ownerFrame(frame) orelse return height;
+    const style_manager = &owner._style_manager;
+
+    const font_size = style_manager.computedFontSize(el);
+    const width = el.getElementAxis(frame, .width);
+    // Without a CSS width, the cols attribute sets the line width.
+    const line_width = if (width.explicit) width.value else self.naturalSize(.width, font_size);
+
+    const value = self.getValue(frame.local_arena) catch return height;
+    const lines = text_measure.layout(value, font_size, line_width, style_manager.whiteSpace(el));
+    // A trailing newline opens an empty last line.
+    const trailing: u32 = @intFromBool(std.mem.endsWith(u8, value, "\n"));
+    const count = @max(1, lines.count + trailing);
+    const text_height = @ceil(@as(f64, @floatFromInt(count)) * font_size * text_measure.LINE_HEIGHT);
+    return @max(height, text_height);
+}
+
+/// The content box without a CSS size. `cols` characters wide and `rows` lines tall
+pub fn naturalSize(self: *const TextArea, comptime axis: Element.Axis, font_size: f64) f64 {
+    return switch (axis) {
+        .width => text_measure.width("0", font_size) * @as(f64, @floatFromInt(self.dimension("cols", 20))),
+        .height => font_size * text_measure.LINE_HEIGHT * @as(f64, @floatFromInt(self.dimension("rows", 2))),
+    };
+}
+
+// As the cols and rows IDL attributes reflect them: positive, else the default.
+fn dimension(self: *const TextArea, comptime name: []const u8, default: u32) u32 {
+    const value = self.asConstElement().getAttributeSafe(comptime .wrap(name)) orelse return default;
+    const parsed = reflection.parseInteger(value) orelse return default;
+    if (parsed <= 0 or parsed > std.math.maxInt(u32)) {
+        return default;
+    }
+    return @intCast(parsed);
 }
 
 pub const JsApi = struct {
@@ -297,7 +344,7 @@ pub const JsApi = struct {
         if (self._value) |v| {
             return v;
         }
-        return normalizeNewlines(self.getDefaultValue(), frame.call_arena);
+        return normalizeNewlines(try self.getDefaultValue(frame), frame.call_arena);
     }
 
     pub const textLength = bridge.accessor(struct {
@@ -319,6 +366,7 @@ pub const JsApi = struct {
     pub const selectionEnd = bridge.accessor(TextArea.getSelectionEnd, TextArea.setSelectionEnd, .{});
     pub const selectionDirection = bridge.accessor(TextArea.getSelectionDirection, null, .{});
     pub const setSelectionRange = bridge.function(TextArea.setSelectionRange, .{});
+    pub const setRangeText = bridge.function(TextArea.setRangeText, .{});
 };
 
 pub const Build = struct {

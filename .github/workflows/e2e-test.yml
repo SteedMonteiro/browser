@@ -34,11 +34,14 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   zig-build-release:
     name: zig build release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
 
     # Don't run the CI with draft PR.
@@ -47,21 +50,43 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: ./.github/actions/install
-      - uses: ./.github/actions/v8-snapshot
-
-      - name: zig build release
-        run: zig build -Dsnapshot_path=../../snapshot.bin -Dprebuilt_v8_path=v8/libc_v8.a -Doptimize=fast -Dorderfile=orderfile/lightpanda.ld -Dcpu=x86_64
-
-      - name: upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      # Keep main builds longer: zig-build-base and the nightly workflows
+      # reuse them.
+      - uses: ./.github/actions/build-release
         with:
-          name: lightpanda-build-release
-          path: |
-            zig-out/bin/lightpanda
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'push' && 3 || 1 }}
+          dev-fast-snapshot: true
+
+  zig-build-base:
+    name: zig build base
+
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+
+    # Don't run the CI with draft PR.
+    if: github.event.pull_request.draft == false
+
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The base commit (HEAD^1) is a main commit. If its push run uploaded
+      # a release build, reuse it instead of building again.
+      - uses: ./.github/actions/build-release
+        with:
+          ref: HEAD^1
+          reuse-main: true
+          artifact-name: lightpanda-linux-x86-build-base
+          dev-fast-snapshot: true
 
   demo-runner:
     strategy:
@@ -75,12 +100,13 @@ jobs:
     needs:
       - zig-build-release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           repository: 'lightpanda-io/demo'
           fetch-depth: 0
 
@@ -89,7 +115,7 @@ jobs:
       - name: download lightpanda release
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 
@@ -133,12 +159,13 @@ jobs:
     needs:
       - zig-build-release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           repository: 'lightpanda-io/demo'
           fetch-depth: 0
 
@@ -147,7 +174,7 @@ jobs:
       - name: download lightpanda release
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 
@@ -191,11 +218,61 @@ jobs:
           kill `cat LPD.pid`
           while kill -0 `cat LPD.pid` 2>/dev/null; do sleep 1; done
 
+  # Hermes' own CDPSupervisor (its vault filler) joins a shared browser
+  # that another connection drives, as it does next to agent-browser.
+  hermes-shared-browser:
+    name: hermes-shared-browser
+    needs:
+      - zig-build-release
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # Third-party code runs here: it gets none of the workflow's secrets.
+    env:
+      AWS_ACCESS_KEY_ID: ''
+      AWS_SECRET_ACCESS_KEY: ''
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          repository: 'lightpanda-io/demo'
+          fetch-depth: 0
+
+      # Pinned: Hermes' internals move. Bump it on purpose.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          repository: 'NousResearch/hermes-agent'
+          ref: 1bcc04596f64c18071b0238b5c3d63114ed8beba
+          path: hermes-agent
+
+      - name: download lightpanda release
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: lightpanda-linux-x86-build-release
+
+      - run: chmod a+x ./lightpanda
+
+      - run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install websockets==17.4
+
+      - name: run Hermes' supervisor against a shared browser
+        run: |
+          ./lightpanda serve --port 9223 --experimental-features sharedbrowser --log-level warn &
+          echo $! > LPD.pid
+          for i in $(seq 1 50); do curl -sf http://127.0.0.1:9223/json/version >/dev/null && break; sleep 0.1; done
+          PYTHONPATH=hermes-agent /tmp/venv/bin/python3 hermes/supervisor_shared_browser.py ws://127.0.0.1:9223/
+          kill `cat LPD.pid`
+          while kill -0 `cat LPD.pid` 2>/dev/null; do sleep 1; done
+
   wba-test:
     name: wba-test
     needs: zig-build-release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
 
     # Don't execute on PR
@@ -204,13 +281,14 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           repository: 'lightpanda-io/demo'
           fetch-depth: 0
 
       - name: download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 
@@ -263,9 +341,10 @@ jobs:
     needs: zig-build-release
 
     env:
-      MAX_VmHWM: 26000 # 25MB (KB)
-      MAX_CG_PEAK: 8000 # 8MB (KB)
-      MAX_AVG_DURATION: 17
+      MAX_VmHWM: 27000 # 27MB (KB)
+      MAX_CG_PEAK: 6500 # 6.5MB (KB)
+      MAX_AVG_DURATION: 15
+      GOCACHE: /tmp/gocache
 
       # How to give cgroups access to the user actions-runner on the host:
       # $ sudo apt install cgroup-tools
@@ -278,12 +357,13 @@ jobs:
       CG: actions-runner/lpd_${{ github.run_id }}_${{ github.run_attempt }}
 
     # use a self host runner.
-    runs-on: lpd-bench-hetzner
+    runs-on: lpd-bench-aws
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           repository: 'lightpanda-io/demo'
           fetch-depth: 0
 
@@ -292,7 +372,7 @@ jobs:
       - name: download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 
@@ -385,15 +465,92 @@ jobs:
             commit.txt
           retention-days: 10
 
+  # Perf scenarios from the demo repo (perf/), this build against its base,
+  # runs interleaved on the same box.See perf/README.md in the demo repo.
+  #
+  # The runner needs perf with user-space counters:
+  # $ sudo apt install linux-tools-common linux-tools-$(uname -r)
+  # $ echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/99-perf.conf
+  # $ sudo sysctl --system
+  perf-scenarios:
+    name: perf-scenarios
+    needs:
+      - zig-build-release
+      - zig-build-base
+
+    # use a self host runner.
+    runs-on: lpd-bench-aws
+    timeout-minutes: 15
+    env:
+      GOCACHE: /tmp/go-cache
+      GOMODCACHE: /tmp/go-mod-cache
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          repository: 'lightpanda-io/demo'
+          fetch-depth: 0
+
+      - run: npm install
+
+      - name: download build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: lightpanda-linux-x86-build-release
+          path: bin-new
+
+      - name: download base build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: lightpanda-linux-x86-build-base
+          path: bin-base
+
+      - run: chmod a+x bin-new/lightpanda bin-base/lightpanda
+
+      # A regression (exit 1) only warns: instruction counts flag changes
+      # worth a look, not ones that must block. Any other failure (exit 2:
+      # harness error, crashed scenario) still fails the job. Built first
+      # because `go run` turns every non-zero exit into 1.
+      - name: run perf scenarios
+        working-directory: perf
+        run: |
+          go build -o perf-scenarios .
+          rc=0
+          ./perf-scenarios -bin base=../bin-base/lightpanda,new=../bin-new/lightpanda -rounds 3 -out ../perf.json || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning title=perf-scenarios::perf regression against the base build, see the job log"
+            exit 0
+          fi
+          exit $rc
+
+      - name: write commit
+        if: always()
+        run: echo "${{ github.sha }}" > commit.txt
+
+      - name: upload artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perf-scenarios
+          path: |
+            perf.json
+            commit.txt
+          retention-days: 10
 
   perf-fmt:
     name: perf-fmt
     needs: cdp-and-hyperfine-bench
+    # The perf-fmt image is private to the organisation, so pulling it
+    # with GITHUB_TOKEN needs packages read on this job.
+    permissions:
+      contents: read
+      packages: read
 
     # Don't execute on PR
     if: github.event_name != 'pull_request'
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
 
     container:
@@ -414,17 +571,48 @@ jobs:
       - name: format and send json result
         run: /perf-fmt hyperfine ${{ github.sha }} hyperfine.json
 
-  browser-fetch:
-    name: browser fetch
-    needs: zig-build-release
+  # Separate from perf-fmt, so a failing perf-scenarios job doesn't block the
+  # cdp/hyperfine history. A regression only warns, so it's recorded on main
+  # like any other run: a regression that landed belongs in the history too.
+  perf-scenarios-fmt:
+    name: perf-scenarios-fmt
+    needs: perf-scenarios
+    permissions:
+      contents: read
+      packages: read
 
-    runs-on: ubuntu-latest
+    # Don't execute on PR
+    if: github.event_name != 'pull_request' && !cancelled() && needs.perf-scenarios.result != 'skipped'
+
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+
+    container:
+      image: ghcr.io/lightpanda-io/perf-fmt:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: perf-scenarios
+
+      - name: format and send json result
+        run: /perf-fmt scenarios ${{ github.sha }} perf.json
+
+  browser-fetch:
+    name: browser fetch
+    needs: zig-build-release
+
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+
+    steps:
+      - name: download artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 
@@ -434,19 +622,20 @@ jobs:
     name: agent deterministic replay
     needs: zig-build-release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           repository: 'lightpanda-io/demo'
           fetch-depth: 0
 
       - name: download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
           path: bin
 
       - run: chmod a+x bin/lightpanda
@@ -464,14 +653,14 @@ jobs:
     name: mcp smoke
     needs: zig-build-release
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
 
     steps:
       - name: download artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: lightpanda-build-release
+          name: lightpanda-linux-x86-build-release
 
       - run: chmod a+x ./lightpanda
 

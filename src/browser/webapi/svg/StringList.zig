@@ -69,9 +69,9 @@ pub fn getOrCreate(element: *Element, kind: Kind, frame: *Frame) !*StringList {
         .kind = kind,
     };
     const page = frame.page;
-    const gop = try page._svg_string_lists.getOrPut(page.arena, key);
+    const gop = try page.group._svg_string_lists.getOrPut(page.arena, key);
     if (!gop.found_existing) {
-        errdefer _ = page._svg_string_lists.remove(key);
+        errdefer _ = page.group._svg_string_lists.remove(key);
         gop.value_ptr.* = try frame._factory.create(StringList{
             ._element = element,
             ._attribute_name = kind.attributeName(),
@@ -229,6 +229,14 @@ pub const JsApi = struct {
     pub const clear = bridge.function(StringList.clear, .{});
     pub const initialize = bridge.function(StringList.initialize, .{});
     pub const getItem = bridge.function(StringList.getItem, .{});
+    pub const @"[]" = bridge.indexed(_indexed, null, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
+    fn _indexed(self: *StringList, index: u32, frame: *Frame) ![]const u8 {
+        if (index >= try self.getLength(frame)) {
+            return error.NotHandled;
+        }
+        return self.getItem(index, frame);
+    }
     pub const insertItemBefore = bridge.function(StringList.insertItemBefore, .{});
     pub const replaceItem = bridge.function(StringList.replaceItem, .{});
     pub const removeItem = bridge.function(StringList.removeItem, .{});

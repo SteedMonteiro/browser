@@ -60,6 +60,7 @@ const ContentTypeEnum = enum {
     application_octet_stream,
     unknown,
     other,
+    other_text,
     other_xml,
 };
 
@@ -81,6 +82,9 @@ const ContentType = union(ContentTypeEnum) {
     // A valid but unrecognized type/subtype. Keeping it would require some
     // memory management of the input. Nothing needs it right now, so why bother.
     other: void,
+    // An unlisted text/* or */*+json. Chrome treats it as text, but
+    // navigating to one it lists as downloaded doesn't show it.
+    other_text: struct { download: bool },
     other_xml: void, // i.e. application/xml or */*+xml
 };
 
@@ -240,13 +244,159 @@ pub fn parseLenient(input: []const u8) !Mime {
     return parse(input[comma + 1 ..]) catch parse(input);
 }
 
-/// Prescan the first 1024 bytes of an HTML document for a charset declaration.
-/// Looks for `<meta charset="X">` and `<meta http-equiv="Content-Type" content="...;charset=X">`.
-/// Returns the charset value or null if none found.
-/// See: https://www.w3.org/International/questions/qa-html-encoding-declarations
-pub fn prescanCharset(html: []const u8) ?[]const u8 {
-    const limit = @min(html.len, 1024);
-    const data = html[0..limit];
+/// The header value up to its first comma outside a quoted string: Chrome's
+/// XHR takes its MIME type from the first of comma-joined values.
+pub fn firstValue(input: []const u8) []const u8 {
+    var in_quotes = false;
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        switch (input[i]) {
+            '"' => in_quotes = !in_quotes,
+            '\\' => if (in_quotes) {
+                i += 1;
+            },
+            ',' => if (in_quotes == false) {
+                return input[0..i];
+            },
+            else => {},
+        }
+    }
+    return input;
+}
+
+pub fn bomCharset(body: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, body, &.{ 0xEF, 0xBB, 0xBF })) {
+        return "UTF-8";
+    }
+    if (std.mem.startsWith(u8, body, &.{ 0xFE, 0xFF })) {
+        return "UTF-16BE";
+    }
+    if (std.mem.startsWith(u8, body, &.{ 0xFF, 0xFE })) {
+        return "UTF-16LE";
+    }
+    return null;
+}
+
+/// If a page declares no charset, what should we do? We'll scan it, and if
+/// the number of invalid multibyte sequences more than 10x the number of valid
+/// multibyte sequences, we'll report it as "legacy" and let the caller decide
+/// what to do with that information.
+pub fn isLegacyEncoded(body: []const u8) bool {
+    const chunk_len = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Chunk = @Vector(chunk_len, u8);
+
+    var valid: usize = 0;
+    var invalid: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) {
+        if (i + chunk_len <= body.len) {
+            const chunk: Chunk = body[i..][0..chunk_len].*;
+            if (@reduce(.Or, chunk) < 0x80) {
+                i += chunk_len;
+                continue;
+            }
+        }
+        if (body[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(body[i]) catch {
+            invalid += 1;
+            i += 1;
+            continue;
+        };
+        if (i + len > body.len) {
+            invalid += 1;
+            break;
+        }
+        _ = std.unicode.utf8Decode(body[i..][0..len]) catch {
+            invalid += 1;
+            i += 1;
+            continue;
+        };
+        valid += 1;
+        i += len;
+    }
+    return invalid > valid * 10;
+}
+
+/// The charset a <meta> declares, `<meta charset="X">` or
+/// `<meta http-equiv="Content-Type" content="...;charset=X">`, the way
+/// Chrome's HTMLMetaCharsetParser finds it. The first 1024 bytes are always
+/// checked. Past them, the scan stops at the first token after a tag that
+/// can't be in the head, so an optional <body> doesn't make it read the whole
+/// document. Comments and the contents of script, style, title (and the other
+/// raw text elements) aren't markup. Chrome's scan runs without scripting, so
+/// <noscript> content is: an <img> or <iframe> in it leaves the head.
+pub fn metaCharset(html: []const u8) ?[]const u8 {
+    const head_tags = [_][]const u8{ "script", "noscript", "style", "link", "meta", "object", "title", "base" };
+    const raw_tags = [_][]const u8{ "script", "style", "title", "textarea", "iframe", "xmp", "noembed", "noframes" };
+
+    var in_head = true;
+    var pos: usize = 0;
+    while (std.mem.findScalarPos(u8, html, pos, '<')) |lt| {
+        if (in_head == false and lt >= 1024) {
+            return null;
+        }
+        pos = lt + 1;
+        if (std.mem.startsWith(u8, html[pos..], "!--")) {
+            const close = std.mem.findPos(u8, html, pos + 3, "-->") orelse return null;
+            pos = close + 3;
+            continue;
+        }
+        if (pos < html.len and (html[pos] == '!' or html[pos] == '?')) {
+            pos = std.mem.findScalarPos(u8, html, pos, '>') orelse return null;
+            continue;
+        }
+
+        const is_end = pos < html.len and html[pos] == '/';
+        const name_start = if (is_end) pos + 1 else pos;
+        var name_end = name_start;
+        while (name_end < html.len and std.ascii.isAlphanumeric(html[name_end])) name_end += 1;
+        if (name_end == name_start) continue;
+        const name = html[name_start..name_end];
+        const tag_end = std.mem.findScalarPos(u8, html, name_end, '>') orelse return null;
+        pos = tag_end + 1;
+
+        const head_tag = for (head_tags) |t| {
+            if (std.ascii.eqlIgnoreCase(name, t)) break true;
+        } else is_end == false and (std.ascii.eqlIgnoreCase(name, "html") or std.ascii.eqlIgnoreCase(name, "head"));
+        if (head_tag == false) {
+            in_head = false;
+        }
+        if (is_end) continue;
+
+        if (std.ascii.eqlIgnoreCase(name, "meta")) {
+            if (scanMetaCharset(html[lt .. tag_end + 1])) |charset| return charset;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "plaintext")) {
+            // everything after it is text
+            return null;
+        }
+        for (raw_tags) |t| {
+            if (std.ascii.eqlIgnoreCase(name, t) == false) continue;
+            // skip to the matching end tag: </script> ends a script, </scripts> doesn't
+            var p = pos;
+            while (std.mem.findPos(u8, html, p, "</")) |close| {
+                p = close + 2;
+                if (html.len - p < t.len or std.ascii.eqlIgnoreCase(html[p..][0..t.len], t) == false) continue;
+                if (html.len - p == t.len) return null;
+                switch (html[p + t.len]) {
+                    '>', '/', ' ', '\t', '\n', '\r', '\x0c' => break,
+                    else => {},
+                }
+            } else return null;
+            pos = p - 2;
+            break;
+        }
+    }
+    return null;
+}
+
+/// Every `<meta>` in `data`, as text: inside a script or a comment too. The
+/// first one that declares a charset wins.
+pub fn scanMetaCharset(data: []const u8) ?[]const u8 {
 
     // Scan for <meta tags
     var pos: usize = 0;
@@ -500,10 +650,38 @@ pub fn isXML(self: *const Mime) bool {
 pub fn isText(mime: *const Mime) bool {
     return switch (mime.content_type) {
         .text_xml, .text_html, .text_javascript, .text_plain, .text_css, .text_markdown => true,
-        .application_json => true,
+        .application_json, .other_text => true,
         else => false,
     };
 }
+
+// The text/* subtypes Chrome downloads when navigated to, rather than showing
+// them (kUnsupportedTextTypes in Chrome's net/base/mime_util.cc).
+const downloaded_text_subtypes = std.StaticStringMap(void).initComptime(.{
+    .{"calendar"},
+    .{"x-calendar"},
+    .{"x-vcalendar"},
+    .{"vcalendar"},
+    .{"vcard"},
+    .{"x-vcard"},
+    .{"directory"},
+    .{"ldif"},
+    .{"qif"},
+    .{"x-qif"},
+    .{"x-csv"},
+    .{"x-vcf"},
+    .{"rtf"},
+    .{"comma-separated-values"},
+    .{"csv"},
+    .{"tab-separated-values"},
+    .{"tsv"},
+    .{"ofx"},
+    .{"vnd.sun.j2me.app-descriptor"},
+    .{"x-ms-iqy"},
+    .{"x-ms-odc"},
+    .{"x-ms-rqy"},
+    .{"x-ms-contact"},
+});
 
 // we expect value to be lowercase
 fn parseContentType(value: []const u8) !struct { ContentType, usize } {
@@ -565,6 +743,15 @@ fn parseContentType(value: []const u8) !struct { ContentType, usize } {
 
     if (std.mem.endsWith(u8, type_name, "+xml")) {
         return .{ .{ .other_xml = {} }, attribute_start };
+    }
+
+    if (std.mem.eql(u8, main_type, "text")) {
+        return .{ .{ .other_text = .{ .download = downloaded_text_subtypes.has(sub_type) } }, attribute_start };
+    }
+
+    if (std.mem.endsWith(u8, sub_type, "+json")) {
+        // Navigation shows only application/*+json.
+        return .{ .{ .other_text = .{ .download = !std.mem.eql(u8, main_type, "application") } }, attribute_start };
     }
 
     return .{ .{ .other = {} }, attribute_start };
@@ -943,6 +1130,13 @@ test "Mime: parseLenient takes the last comma-joined value" {
     try testing.expectError(error.Invalid, parseLenient("garbage"));
 }
 
+test "Mime: firstValue" {
+    try testing.expectString("application/json", firstValue("application/json, charset=utf-8"));
+    try testing.expectString("text/plain; charset=gbk", firstValue("text/plain; charset=gbk"));
+    try testing.expectString("text/html;x=\"a,\\\"b\"", firstValue("text/html;x=\"a,\\\"b\", text/xml"));
+    try testing.expectString("", firstValue(", text/xml"));
+}
+
 test "Mime: malformed parameters are ignored" {
 
     // These should all parse successfully as text/html with malformed params ignored
@@ -1004,14 +1198,33 @@ test "Mime: parse common" {
 
 test "Mime: parse uncommon" {
     const text_csv = Expectation{
-        .content_type = .{ .other = {} },
+        .content_type = .{ .other_text = .{ .download = true } },
     };
     try expect(text_csv, "text/csv");
     try expect(text_csv, "text/csv;");
     try expect(text_csv, "  text/csv\t  ");
     try expect(text_csv, "  text/csv\t  ;");
 
-    try expect(.{ .content_type = .{ .other = {} } }, "Text/CSV");
+    try expect(text_csv, "Text/CSV");
+
+    try expect(.{ .content_type = .{ .other = {} } }, "application/pdf");
+}
+
+test "Mime: parse other text" {
+    const cases = .{
+        .{ "text/yaml", false },
+        .{ "text/x-python", false },
+        .{ "application/vnd.api+json", false },
+        .{ "application/problem+json; charset=utf-8", false },
+        .{ "text/csv", true },
+        .{ "text/vcard", true },
+        .{ "image/x+json", true },
+    };
+    inline for (cases) |case| {
+        const mime = try Mime.parse(try testing.arena_allocator.dupe(u8, case[0]));
+        try testing.expectEqual(case[1], mime.content_type.other_text.download);
+        try testing.expectEqual(true, mime.isText());
+    }
 }
 
 test "Mime: parse charset" {
@@ -1274,34 +1487,88 @@ test "Mime: serialize" {
     try expectSerialize(arena, "x/", "");
 }
 
-test "Mime: prescanCharset" {
+test "Mime: bomCharset" {
+    try testing.expectEqual(null, Mime.bomCharset(""));
+    try testing.expectEqual(null, Mime.bomCharset("<html>"));
+    try testing.expectEqual(null, Mime.bomCharset("\xef\xbb"));
+    try testing.expectEqual("UTF-8", Mime.bomCharset("\xef\xbb\xbf<html>").?);
+    try testing.expectEqual("UTF-16BE", Mime.bomCharset("\xfe\xff\x00<").?);
+    try testing.expectEqual("UTF-16LE", Mime.bomCharset("\xff\xfe<\x00").?);
+}
+
+test "Mime: isLegacyEncoded" {
+    try testing.expectEqual(false, Mime.isLegacyEncoded(""));
+    try testing.expectEqual(false, Mime.isLegacyEncoded("<p>plain ascii</p>"));
+    try testing.expectEqual(false, Mime.isLegacyEncoded("<p>caf\xc3\xa9 na\xc3\xafve</p>"));
+    // Latin-1 / windows-1252 bytes
+    try testing.expectEqual(true, Mime.isLegacyEncoded("<title>Caf\xe9</title><p>na\xefve r\xe9sum\xe9</p>"));
+    // windows-1252 smart quotes
+    try testing.expectEqual(true, Mime.isLegacyEncoded("\x93quoted\x94"));
+    // a UTF-8 page with one stray byte stays UTF-8
+    try testing.expectEqual(false, Mime.isLegacyEncoded("caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9 stray \xe9"));
+    // truncated sequence at the end
+    try testing.expectEqual(true, Mime.isLegacyEncoded("abc\xe9"));
+    // Chinese UTF-8 with a few stray (GBK) bytes stays UTF-8
+    try testing.expectEqual(false, Mime.isLegacyEncoded("\xe4\xb8\xad\xe6\x96\x87 \xd6\xd0 \xe4\xb8\xad"));
+    // near-even split stays UTF-8
+    try testing.expectEqual(false, Mime.isLegacyEncoded("\xe4\xb8\xad\xe6\x96\x87 \xe9\xe9\xe9"));
+    // windows-1252 with an accidental valid pair ("É" + NBSP = C9 A0)
+    try testing.expectEqual(true, Mime.isLegacyEncoded("\xc9\xa0 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9 caf\xe9"));
+    // long ASCII runs on both sides of the non-ASCII bytes (vector path)
+    try testing.expectEqual(true, Mime.isLegacyEncoded("<html><head><title>a long enough ascii prefix to fill a vector chunk</title></head><p>caf\xe9</p>" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    try testing.expectEqual(false, Mime.isLegacyEncoded("<html><head><title>a long enough ascii prefix to fill a vector chunk</title></head><p>caf\xc3\xa9</p>" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+}
+
+test "Mime: metaCharset" {
     // <meta charset="X">
-    try testing.expectEqual("utf-8", Mime.prescanCharset("<html><head><meta charset=\"utf-8\">").?);
-    try testing.expectEqual("iso-8859-1", Mime.prescanCharset("<html><head><meta charset=\"iso-8859-1\">").?);
-    try testing.expectEqual("shift_jis", Mime.prescanCharset("<meta charset='shift_jis'>").?);
+    try testing.expectEqual("utf-8", Mime.metaCharset("<html><head><meta charset=\"utf-8\">").?);
+    try testing.expectEqual("iso-8859-1", Mime.metaCharset("<html><head><meta charset=\"iso-8859-1\">").?);
+    try testing.expectEqual("shift_jis", Mime.metaCharset("<meta charset='shift_jis'>").?);
 
     // Case-insensitive tag matching
-    try testing.expectEqual("utf-8", Mime.prescanCharset("<META charset=\"utf-8\">").?);
-    try testing.expectEqual("utf-8", Mime.prescanCharset("<Meta charset=\"utf-8\">").?);
+    try testing.expectEqual("utf-8", Mime.metaCharset("<META charset=\"utf-8\">").?);
+    try testing.expectEqual("utf-8", Mime.metaCharset("<Meta charset=\"utf-8\">").?);
 
     // <meta http-equiv="Content-Type" content="text/html; charset=X">
     try testing.expectEqual(
         "iso-8859-1",
-        Mime.prescanCharset("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\">").?,
+        Mime.metaCharset("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\">").?,
     );
 
     // No charset found
-    try testing.expectEqual(null, Mime.prescanCharset("<html><head><title>Test</title>"));
-    try testing.expectEqual(null, Mime.prescanCharset(""));
-    try testing.expectEqual(null, Mime.prescanCharset("no html here"));
+    try testing.expectEqual(null, Mime.metaCharset("<html><head><title>Test</title>"));
+    try testing.expectEqual(null, Mime.metaCharset(""));
+    try testing.expectEqual(null, Mime.metaCharset("no html here"));
 
     // Self-closing meta without charset must not loop forever
-    try testing.expectEqual(null, Mime.prescanCharset("<meta foo=\"bar\"/>"));
+    try testing.expectEqual(null, Mime.metaCharset("<meta foo=\"bar\"/>"));
 
-    // Charset after 1024 bytes should not be found
-    var long_html: [1100]u8 = undefined;
-    @memset(&long_html, ' ');
-    const suffix = "<meta charset=\"windows-1252\">";
-    @memcpy(long_html[1050 .. 1050 + suffix.len], suffix);
-    try testing.expectEqual(null, Mime.prescanCharset(&long_html));
+    // Past the first 1024 bytes, in the head
+    const x1015: [1015]u8 = @splat('x');
+    const x1024: [1024]u8 = @splat('x');
+    const pad = "<!--" ++ x1024 ++ "-->";
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<head><style>" ++ x1024 ++ "</style><meta charset=koi8-r></head><body>").?);
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<!DOCTYPE html><HTML lang=ru><Head><!-- <p> --><title>a<b></title><style>p{}</style><link rel=x>" ++ pad ++ "<meta http-equiv=Content-Type content='text/html; charset=koi8-r'>").?);
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<script>if (a<b) x = '</p>';</script><noscript><link rel=x></noscript>" ++ pad ++ "<meta charset=koi8-r>").?);
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<style>/* </styles> <p> */</style >" ++ pad ++ "<meta charset=koi8-r>").?);
+
+    // Outside the head, but in the first 1024 bytes
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<head></head><body><p>x<meta charset=koi8-r>").?);
+    try testing.expectEqual("koi8-r", Mime.metaCharset("<p>" ++ x1015 ++ "<meta charset=koi8-r>").?);
+    try testing.expectEqual(null, Mime.metaCharset("<p>" ++ x1024 ++ "<meta charset=koi8-r>"));
+
+    // Outside the head, past the first 1024 bytes
+    try testing.expectEqual(null, Mime.metaCharset("<head></head><body>" ++ pad ++ "<meta charset=koi8-r>"));
+    try testing.expectEqual(null, Mime.metaCharset("<head></head>" ++ pad ++ "<meta charset=koi8-r>"));
+    try testing.expectEqual(null, Mime.metaCharset("<head><title>t</title><p>" ++ pad ++ "<meta charset=koi8-r>"));
+    try testing.expectEqual(null, Mime.metaCharset("<html><div>" ++ pad ++ "<meta charset=koi8-r>"));
+    // Chrome's scan runs without scripting: <noscript> content is markup
+    try testing.expectEqual(null, Mime.metaCharset("<noscript><iframe src=x></iframe></noscript>" ++ pad ++ "<meta charset=koi8-r>"));
+
+    // Not markup
+    try testing.expectEqual(null, Mime.metaCharset("<head><script>x = '<meta charset=koi8-r>';</script>"));
+    try testing.expectEqual(null, Mime.metaCharset("<head><!-- <meta charset=koi8-r> -->"));
+    try testing.expectEqual(null, Mime.metaCharset("<head><script><meta charset=koi8-r>"));
+    try testing.expectEqual(null, Mime.metaCharset("<textarea><meta charset=koi8-r></textarea>"));
+    try testing.expectEqual(null, Mime.metaCharset("<plaintext><meta charset=koi8-r>"));
 }

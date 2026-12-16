@@ -1,0 +1,2230 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<body>
+<!-- Chrome's selectAll on the document collapses when the first text is editable -->
+<p id="first">first</p>
+<div id="host" contenteditable>abc</div>
+<div id="plain">plain</div>
+<input id="text" value="hello">
+<input id="ro" readonly value="ro">
+<textarea id="area">abc</textarea>
+</body>
+
+<script>
+  // Events from the last edit, as "type:target:inputType:data".
+  let events = [];
+  for (const type of ['beforeinput', 'textInput', 'input']) {
+    document.addEventListener(type, e => {
+      events.push(`${type}:${e.target.id}:${e.inputType ?? ''}:${e.data}`);
+    }, true);
+  }
+  function exec(value) {
+    events = [];
+    return document.execCommand('insertText', false, value);
+  }
+</script>
+
+<script id="unsupported">
+{
+  // Chrome doesn't support these either. Slack calls the first two (#4216).
+  for (const cmd of ['enableObjectResizing', 'autoUrlDetect', 'nope']) {
+    testing.expectEqual(false, document.execCommand(cmd, false, false));
+    testing.expectEqual(false, document.queryCommandSupported(cmd));
+    testing.expectEqual(false, document.queryCommandEnabled(cmd));
+    testing.expectEqual(false, document.queryCommandState(cmd));
+    testing.expectEqual(false, document.queryCommandIndeterm(cmd));
+    testing.expectEqual('', document.queryCommandValue(cmd));
+  }
+}
+</script>
+
+<script>
+  // Formats the content of #host, `html`, with `cmd`, after `pick` chose
+  // what's selected in it.
+  function formatIn(cmd, html, pick) {
+    const host = $('#host');
+    host.innerHTML = html;
+    host.focus();
+    pick(host);
+    events = [];
+    return document.execCommand(cmd);
+  }
+  const selectContents = host => getSelection().selectAllChildren(host);
+  function selectRange(start, startOffset, end, endOffset) {
+    const range = document.createRange();
+    range.setStart(start, startOffset);
+    range.setEnd(end, endOffset);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  }
+  function collapseAt(node, offset) {
+    selectRange(node, offset, node, offset);
+  }
+  // the selection, as "start:offset-end:offset", text nodes by their data
+  function selection() {
+    const range = getSelection().getRangeAt(0);
+    const name = n => n.nodeType === Node.TEXT_NODE ? n.data : n.nodeName;
+    return `${name(range.startContainer)}:${range.startOffset}-${name(range.endContainer)}:${range.endOffset}`;
+  }
+</script>
+
+<script id="format_disabled">
+{
+  for (const cmd of ['bold', 'italic', 'underline', 'strikeThrough', 'BOLD', 'strikethrough']) {
+    testing.expectEqual(true, document.queryCommandSupported(cmd));
+  }
+
+  // nothing editable selected
+  document.activeElement.blur();
+  getSelection().selectAllChildren($('#plain'));
+  events = [];
+  for (const cmd of ['bold', 'italic', 'underline', 'strikeThrough']) {
+    testing.expectEqual(false, document.queryCommandEnabled(cmd));
+    testing.expectEqual(false, document.execCommand(cmd));
+    testing.expectEqual(false, document.queryCommandState(cmd));
+    testing.expectEqual(false, document.queryCommandIndeterm(cmd));
+    // Chrome's value, where the spec has ""
+    testing.expectEqual('false', document.queryCommandValue(cmd));
+  }
+  testing.expectEqual('plain', $('#plain').innerHTML);
+  getSelection().removeAllRanges();
+  testing.expectEqual(false, document.queryCommandEnabled('bold'));
+  testing.expectEqual(false, document.execCommand('bold'));
+  testing.expectEqual('false', document.queryCommandValue('bold'));
+
+  // a text control can't hold formatting
+  const area = $('#area');
+  area.focus();
+  area.select();
+  testing.expectEqual(false, document.queryCommandEnabled('bold'));
+  testing.expectEqual(false, document.execCommand('bold'));
+  testing.expectEqual('abc', area.value);
+  area.blur();
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="format_text_node">
+{
+  const tags = {bold: 'b', italic: 'i', underline: 'u', strikeThrough: 'strike'};
+  for (const [cmd, tag] of Object.entries(tags)) {
+    testing.expectEqual(true, formatIn(cmd, 'hello', host => {
+      selectContents(host);
+      testing.expectEqual(true, document.queryCommandEnabled(cmd));
+      testing.expectEqual(false, document.queryCommandState(cmd));
+      testing.expectEqual('false', document.queryCommandValue(cmd));
+    }));
+    testing.expectEqual(`<${tag}>hello</${tag}>`, $('#host').innerHTML);
+    // no beforeinput, as for the other commands
+    testing.expectEqual([`input:host:format${cmd[0].toUpperCase()}${cmd.slice(1)}:null`], events);
+    testing.expectEqual(true, document.queryCommandState(cmd));
+    testing.expectEqual(false, document.queryCommandIndeterm(cmd));
+    testing.expectEqual('true', document.queryCommandValue(cmd));
+    testing.expectEqual('hello:0-hello:5', selection());
+
+    // part of a text node: it's split
+    formatIn(cmd, 'hello', host => selectRange(host.firstChild, 1, host.firstChild, 4));
+    testing.expectEqual(`h<${tag}>ell</${tag}>o`, $('#host').innerHTML);
+    testing.expectEqual('ell:0-ell:3', selection());
+    testing.expectEqual(true, document.queryCommandState(cmd));
+  }
+}
+</script>
+
+<script id="format_across_nodes">
+{
+  formatIn('bold', 'ab<i>cd</i>ef', host => selectRange(host.firstChild, 1, host.lastChild, 1));
+  testing.expectEqual('a<b>b<i>cd</i>e</b>f', $('#host').innerHTML);
+  testing.expectEqual('b:0-e:1', selection());
+
+  // inline elements go in whole
+  formatIn('bold', 'a<i>b</i>c<span>d</span>e', selectContents);
+  testing.expectEqual('<b>a<i>b</i>c<span>d</span>e</b>', $('#host').innerHTML);
+  formatIn('bold', 'ab<br>cd', selectContents);
+  testing.expectEqual('<b>ab<br>cd</b>', $('#host').innerHTML);
+
+  // a block doesn't: its content does, and whitespace between blocks is left be
+  formatIn('bold', '<p>ab</p>\n<p>cd</p>', selectContents);
+  testing.expectEqual('<p><b>ab</b></p>\n<p><b>cd</b></p>', $('#host').innerHTML);
+  testing.expectEqual(true, document.queryCommandState('bold'));
+
+  // what isn't editable isn't formatted
+  formatIn('bold', 'a<span contenteditable="false">b</span>c', selectContents);
+  testing.expectEqual('<b>a</b><span contenteditable="false">b</span><b>c</b>', $('#host').innerHTML);
+
+  // formats add up
+  formatIn('underline', '<strike>hello</strike>', selectContents);
+  testing.expectEqual('<u><strike>hello</strike></u>', $('#host').innerHTML);
+}
+</script>
+
+<script id="format_merge">
+{
+  // into a formatting sibling
+  formatIn('bold', '<b>a</b>bc', host => selectRange(host.lastChild, 0, host.lastChild, 1));
+  testing.expectEqual('<b>ab</b>c', $('#host').innerHTML);
+  formatIn('bold', '<b>a</b>b<b>c</b>', host => selectRange(host.childNodes[1], 0, host.childNodes[1], 1));
+  testing.expectEqual('<b>abc</b>', $('#host').innerHTML);
+  // only the one we'd make
+  formatIn('bold', '<strong>a</strong>bc', host => selectRange(host.lastChild, 0, host.lastChild, 1));
+  testing.expectEqual('<strong>a</strong><b>b</b>c', $('#host').innerHTML);
+
+  // Partly formatted: the state is false, it's applied to all, as in the
+  // spec and in Chrome on Linux and Windows. Chrome on macOS goes by the
+  // start of the selection instead: never indeterminate, and "<b>a</b>bc"
+  // all selected is unbolded.
+  const by_start = !testing.IS_TEST_RUNNER && navigator.platform.startsWith('Mac');
+  formatIn('bold', 'a<b>b</b>c', host => {
+    selectContents(host);
+    testing.expectEqual(false, document.queryCommandState('bold'));
+    testing.expectEqual(!by_start, document.queryCommandIndeterm('bold'));
+  });
+  testing.expectEqual('<b>abc</b>', $('#host').innerHTML);
+  testing.expectEqual(true, document.queryCommandState('bold'));
+  testing.expectEqual(false, document.queryCommandIndeterm('bold'));
+  formatIn('bold', 'ab<b>c</b>', selectContents);
+  testing.expectEqual('<b>abc</b>', $('#host').innerHTML);
+}
+</script>
+
+<script id="format_off">
+{
+  // all formatted: it's removed
+  for (const [cmd, html] of [['bold', '<b>hello</b>'], ['bold', '<strong>hello</strong>'],
+      ['bold', '<span style="font-weight: bold;">hello</span>'], ['bold', '<span style="font-weight: 700">hello</span>'],
+      ['italic', '<i>hello</i>'], ['italic', '<em>hello</em>'], ['underline', '<u>hello</u>'],
+      ['strikeThrough', '<strike>hello</strike>'], ['strikeThrough', '<s>hello</s>']]) {
+    testing.expectEqual(true, formatIn(cmd, html, host => {
+      selectContents(host);
+      testing.expectEqual(true, document.queryCommandState(cmd));
+    }));
+    testing.expectEqual('hello', $('#host').innerHTML);
+    testing.expectEqual(false, document.queryCommandState(cmd));
+    testing.expectEqual(1, events.length);
+  }
+
+  // the rest keeps it
+  formatIn('bold', '<b>hello</b>', host => selectRange(host.firstChild.firstChild, 1, host.firstChild.firstChild, 4));
+  testing.expectEqual('<b>h</b>ell<b>o</b>', $('#host').innerHTML);
+  testing.expectEqual('ell:0-ell:3', selection());
+  testing.diverges('Chrome leaves an empty style attribute', () => {
+    formatIn('bold', '<b>a<i>b</i>c</b>', host => {
+      const b = host.firstChild.childNodes[1].firstChild;
+      selectRange(b, 0, b, 1);
+    });
+    testing.expectEqual('<b>a</b><i>b</i><b>c</b>', $('#host').innerHTML);
+  });
+
+  // other attributes stay
+  formatIn('bold', '<b class="x">hello</b>', selectContents);
+  testing.expectEqual('<span class="x">hello</span>', $('#host').innerHTML);
+  formatIn('bold', '<b style="color: red">hello</b>', selectContents);
+  testing.expectEqual('<span style="color: red">hello</span>', $('#host').innerHTML);
+  formatIn('bold', '<span style="font-weight: bold; color: red">hello</span>', selectContents);
+  testing.expectEqual('<span style="color: red;">hello</span>', $('#host').innerHTML);
+
+  // bold that can't be removed is overridden
+  formatIn('bold', '<h1>title</h1>', host => {
+    selectContents(host);
+    testing.expectEqual(true, document.queryCommandState('bold'));
+  });
+  testing.expectEqual('<h1><span style="font-weight: normal;">title</span></h1>', $('#host').innerHTML);
+  testing.expectEqual(false, document.queryCommandState('bold'));
+}
+</script>
+
+<script id="format_css">
+{
+  document.execCommand('styleWithCSS', false, 'true');
+  const styles = {bold: 'font-weight: bold;', italic: 'font-style: italic;',
+    underline: 'text-decoration-line: underline;', strikeThrough: 'text-decoration-line: line-through;'};
+  for (const [cmd, style] of Object.entries(styles)) {
+    formatIn(cmd, 'hello', selectContents);
+    testing.expectEqual(`<span style="${style}">hello</span>`, $('#host').innerHTML);
+    testing.expectEqual(true, document.queryCommandState(cmd));
+    formatIn(cmd, 'hello', host => selectRange(host.firstChild, 1, host.firstChild, 4));
+    testing.expectEqual(`h<span style="${style}">ell</span>o`, $('#host').innerHTML);
+    // and off again
+    formatIn(cmd, `<span style="${style}">hello</span>`, selectContents);
+    testing.expectEqual('hello', $('#host').innerHTML);
+  }
+  formatIn('bold', 'a<i>b</i>c', selectContents);
+  testing.expectEqual('<span style="font-weight: bold;">a<i>b</i>c</span>', $('#host').innerHTML);
+  formatIn('bold', '<b>hello</b>', selectContents);
+  testing.expectEqual('hello', $('#host').innerHTML);
+  // Chrome doesn't merge into a <b> then
+  formatIn('bold', '<b>a</b>bc', host => selectRange(host.lastChild, 0, host.lastChild, 1));
+  testing.expectEqual('<b>a</b><span style="font-weight: bold;">b</span>c', $('#host').innerHTML);
+  document.execCommand('styleWithCSS', false, 'false');
+}
+</script>
+
+<script id="format_collapsed">
+{
+  // for the text typed next, with no event
+  testing.expectEqual(true, formatIn('bold', 'hello', host => collapseAt(host.firstChild, 2)));
+  testing.expectEqual([], events);
+  testing.expectEqual('hello', $('#host').innerHTML);
+  testing.expectEqual(true, document.queryCommandState('bold'));
+  testing.expectEqual('true', document.queryCommandValue('bold'));
+  testing.expectEqual(false, document.queryCommandIndeterm('bold'));
+  exec('X');
+  testing.expectEqual('he<b>X</b>llo', $('#host').innerHTML);
+  testing.expectEqual(['input:host:insertText:X'], events);
+  exec('Y');
+  testing.expectEqual('he<b>XY</b>llo', $('#host').innerHTML);
+  testing.expectEqual('XY:2-XY:2', selection());
+
+  // twice is nothing
+  formatIn('bold', 'hello', host => collapseAt(host.firstChild, 2));
+  document.execCommand('bold');
+  testing.expectEqual(false, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('heXllo', $('#host').innerHTML);
+
+  formatIn('bold', 'hello', host => collapseAt(host.firstChild, 2));
+  document.execCommand('italic');
+  exec('X');
+  testing.expectEqual('he<b><i>X</i></b>llo', $('#host').innerHTML);
+
+  // off, in bold text
+  formatIn('bold', '<b>hello</b>', host => {
+    collapseAt(host.firstChild.firstChild, 2);
+    testing.expectEqual(true, document.queryCommandState('bold'));
+  });
+  testing.expectEqual(false, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('<b>he</b>X<b>llo</b>', $('#host').innerHTML);
+  testing.expectEqual('X:1-X:1', selection());
+
+  // gone once the caret moves
+  formatIn('bold', 'hello', host => collapseAt(host.firstChild, 2));
+  collapseAt($('#host').firstChild, 3);
+  testing.expectEqual(false, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('helXlo', $('#host').innerHTML);
+
+  document.execCommand('styleWithCSS', false, 'true');
+  formatIn('bold', 'hello', host => collapseAt(host.firstChild, 2));
+  exec('X');
+  testing.expectEqual('he<span style="font-weight: bold;">X</span>llo', $('#host').innerHTML);
+  document.execCommand('styleWithCSS', false, 'false');
+}
+</script>
+
+<script id="format_range_boundaries">
+{
+  const host = $('#host');
+  formatIn('bold', 'abc<i>de</i>f', h => selectRange(h.firstChild, 1, h, 2));
+  testing.expectEqual('a<b>bc<i>de</i></b>f', host.innerHTML);
+  testing.expectEqual('bcde', getSelection().toString());
+
+  formatIn('bold', 'abc', h => getSelection().setBaseAndExtent(h.firstChild, 3, h.firstChild, 1));
+  testing.expectEqual('a<b>bc</b>', host.innerHTML);
+  testing.expectEqual([2, 0], [getSelection().anchorOffset, getSelection().focusOffset]);
+
+  // A selected image contributes to toggle state just like visible text.
+  formatIn('bold', '<img alt="x">', selectContents);
+  testing.expectEqual(true, document.queryCommandState('bold'));
+  document.execCommand('bold');
+  testing.expectEqual('<img alt="x">', host.innerHTML);
+}
+</script>
+
+<script id="format_editing_boundaries">
+{
+  const host = $('#host');
+  host.contentEditable = 'plaintext-only';
+  try {
+    for (const cmd of ['bold', 'italic', 'underline', 'strikeThrough']) {
+      testing.expectEqual(false, formatIn(cmd, '<span>abc</span>', h => {
+        selectContents(h.firstChild);
+        testing.expectEqual(false, document.queryCommandEnabled(cmd));
+      }));
+      testing.expectEqual('<span>abc</span>', host.innerHTML);
+      testing.expectEqual([], events);
+    }
+  } finally {
+    host.contentEditable = 'true';
+  }
+
+  formatIn('bold', '<span>a<span contenteditable="false">protected</span>b</span>', selectContents);
+  testing.expectEqual('<span><b>a</b><span contenteditable="false">protected</span><b>b</b></span>', host.innerHTML);
+
+  // Editing the surrounding text must preserve the raw CSS when the editor saves its HTML.
+  formatIn('bold', 'abc<style>.x{color:red}</style>def', selectContents);
+  testing.expectEqual('<b>abc<style>.x{color:red}</style>def</b>', host.innerHTML);
+  formatIn('bold', 'a<span hidden>hidden</span>b', selectContents);
+  testing.expectEqual('hidden', host.querySelector('[hidden]').innerHTML);
+  testing.expectEqual('B', host.querySelector('[hidden]').parentNode.tagName);
+
+  // A selection that can't be edited has no state, whatever its formatting.
+  host.innerHTML = '<span contenteditable="false"><b>x</b></span>';
+  selectContents(host.querySelector('b'));
+  testing.expectEqual(false, document.queryCommandEnabled('bold'));
+  testing.expectEqual(false, document.queryCommandState('bold'));
+  testing.expectEqual('false', document.queryCommandValue('bold'));
+}
+</script>
+
+<script id="format_independent_styles">
+{
+  const host = $('#host');
+  for (const css of [false, true]) {
+    document.execCommand('styleWithCSS', false, String(css));
+    for (const [toggle, remaining, tag, decoration] of [
+      ['underline', 'strikeThrough', 'strike', 'line-through'],
+      ['strikeThrough', 'underline', 'u', 'underline'],
+    ]) {
+      formatIn(toggle, '<span style="text-decoration: underline line-through">abc</span>', selectContents);
+      testing.expectEqual(false, document.queryCommandState(toggle));
+      testing.expectEqual(true, document.queryCommandState(remaining));
+      testing.expectEqual(css ? `<span style="text-decoration-line: ${decoration};">abc</span>` : `<${tag}>abc</${tag}>`, host.innerHTML);
+    }
+  }
+  document.execCommand('styleWithCSS', false, 'false');
+
+  formatIn('underline', '<p style="text-decoration: underline">hello</p>', h => {
+    const text = h.firstChild.firstChild;
+    selectRange(text, 1, text, 4);
+  });
+  testing.expectEqual('ell', getSelection().toString());
+  testing.expectEqual(false, document.queryCommandState('underline'));
+  const p = host.firstChild;
+  selectContents(p.firstChild);
+  testing.expectEqual(true, document.queryCommandState('underline'));
+  selectContents(p.lastChild);
+  testing.expectEqual(true, document.queryCommandState('underline'));
+
+  for (const [weight, relative, expected] of [[100, 'bolder', false], [400, 'bolder', true], [900, 'lighter', true]]) {
+    host.innerHTML = '<span style="font-weight:' + weight + '"><span style="font-weight:' + relative + '">abc</span></span>';
+    selectContents(host);
+    testing.expectEqual(expected, document.queryCommandState('bold'));
+  }
+}
+</script>
+
+<script id="format_typing_navigation">
+{
+  const host = $('#host');
+  formatIn('bold', 'abc', h => getSelection().collapse(h.firstChild, 1));
+  getSelection().collapse(host.firstChild, 2);
+  getSelection().collapse(host.firstChild, 1);
+  testing.expectEqual(false, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('aXbc', host.innerHTML);
+
+  // A page can move the caret by editing the selection's live Range.
+  formatIn('bold', 'abc', h => getSelection().collapse(h.firstChild, 1));
+  const live = getSelection().getRangeAt(0);
+  live.setStart(host.firstChild, 2);
+  live.collapse(true);
+  live.setStart(host.firstChild, 1);
+  live.collapse(true);
+  exec('X');
+  testing.expectEqual('aXbc', host.innerHTML);
+
+  // DOM maintenance can move the same caret without the user navigating.
+  formatIn('bold', 'abc', h => getSelection().collapse(h.firstChild, 1));
+  host.firstChild.insertData(0, 'Z');
+  testing.expectEqual(true, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('Za<b>X</b>bc', host.innerHTML);
+
+  formatIn('bold', '<b>ab</b>cd', h => {
+    getSelection().collapse(h, 1);
+    testing.expectEqual(true, document.queryCommandState('bold'));
+  });
+  exec('X');
+  testing.expectEqual('<b>ab</b>Xcd', host.innerHTML);
+
+  for (const [command, html] of [['insertLineBreak', 'he<b><br>X</b>llo'], ['insertParagraph', 'he<div><b>X</b>llo</div>']]) {
+    formatIn('bold', 'hello', h => getSelection().collapse(h.firstChild, 2));
+    document.execCommand(command);
+    testing.expectEqual(true, document.queryCommandState('bold'));
+    exec('X');
+    testing.expectEqual(html, host.innerHTML);
+  }
+
+  formatIn('bold', 'abc', h => getSelection().collapse(h.firstChild, 3));
+  document.execCommand('insertLineBreak');
+  testing.expectEqual('abc<br><b><br></b>', host.innerHTML);
+  exec('X');
+  testing.expectEqual('abc<br><b>X</b>', host.innerHTML);
+}
+</script>
+
+<script id="format_nesting">
+{
+  const host = $('#host');
+  const middle = h => selectRange(h.firstChild, 1, h.firstChild, 2);
+
+  // a later format goes inside the earlier one
+  formatIn('bold', 'abc', middle);
+  document.execCommand('italic');
+  testing.expectEqual('a<b><i>b</i></b>c', host.innerHTML);
+  document.execCommand('underline');
+  document.execCommand('strikeThrough');
+  testing.expectEqual('a<b><i><u><strike>b</strike></u></i></b>c', host.innerHTML);
+
+  // and inside an element that's there for something else
+  formatIn('bold', '<span style="color:red">a<span style="font-weight:bold">b</span>c</span>', selectContents);
+  testing.expectEqual('<span style="color:red"><b>abc</b></span>', host.innerHTML);
+  formatIn('bold', '<a href="#">link</a>', selectContents);
+  testing.expectEqual('<a href="#"><b>link</b></a>', host.innerHTML);
+  formatIn('bold', '<span class="k">a<i>b</i></span>', selectContents);
+  testing.expectEqual('<span class="k"><b>a<i>b</i></b></span>', host.innerHTML);
+
+  // siblings share a wrapper
+  formatIn('bold', '<i>a</i><u>b</u>', selectContents);
+  testing.expectEqual('<b><i>a</i><u>b</u></b>', host.innerHTML);
+  formatIn('bold', 'a<!--x-->b', selectContents);
+  testing.expectEqual('<b>a<!--x-->b</b>', host.innerHTML);
+
+  // what's formatted already is left as it is
+  formatIn('bold', '<p>a</p><p><strong id="x">b</strong></p>', selectContents);
+  testing.expectEqual('<p><b>a</b></p><p><strong id="x">b</strong></p>', host.innerHTML);
+  formatIn('bold', 'x<strong>abc</strong>y', h => selectRange(h.firstChild, 0, h.childNodes[1].firstChild, 2));
+  testing.expectEqual('<b>x</b><strong>abc</strong>y', host.innerHTML);
+
+  // an underline takes the strikethrough inside it
+  formatIn('underline', '<strike>hello</strike>', selectContents);
+  testing.expectEqual('<u><strike>hello</strike></u>', host.innerHTML);
+  formatIn('underline', '<s class="k">abc</s>', selectContents);
+  testing.expectEqual('<span class="k"><u><strike>abc</strike></u></span>', host.innerHTML);
+  formatIn('strikeThrough', '<b><u>abc</u></b>', selectContents);
+  testing.expectEqual('<b><u><strike>abc</strike></u></b>', host.innerHTML);
+  testing.diverges('Chrome goes by the start of the run: it strikes, or loses the strikethrough on, the rest', () => {
+    formatIn('underline', '<strike>a</strike>b', selectContents);
+    testing.expectEqual('<u><strike>a</strike>b</u>', host.innerHTML);
+  });
+}
+</script>
+
+<script id="format_off_keeps_element">
+{
+  const host = $('#host');
+  const middle = h => selectRange(h.firstChild.firstChild, 1, h.firstChild.firstChild, 2);
+
+  // removed from part of an element: the rest keeps the element
+  formatIn('italic', '<em>abc</em>', middle);
+  testing.expectEqual('<em>a</em>b<em>c</em>', host.innerHTML);
+  testing.expectEqual('b:0-b:1', selection());
+  formatIn('strikeThrough', '<s>abc</s>', middle);
+  testing.expectEqual('<s>a</s>b<s>c</s>', host.innerHTML);
+  formatIn('bold', '<span style="font-weight:bold">abc</span>', middle);
+  testing.expectEqual('<span style="font-weight:bold">a</span>b<span style="font-weight:bold">c</span>', host.innerHTML);
+  formatIn('italic', '<em>abc</em>', h => selectRange(h.firstChild.firstChild, 1, h.firstChild.firstChild, 3));
+  testing.expectEqual('<em>a</em>bc', host.innerHTML);
+
+  // with its attributes, but for the id
+  formatIn('italic', '<em id="x" class="k">abc</em>', middle);
+  testing.expectEqual('<em id="x" class="k">a</em><span class="k">b</span><em class="k">c</em>', host.innerHTML);
+  formatIn('bold', '<b class="k">abc</b>', middle);
+  testing.expectEqual('<b class="k">a</b><span class="k">b</span><b class="k">c</b>', host.innerHTML);
+
+  // only the element the text is right in
+  formatIn('italic', '<em>a<br>bc</em>', h => selectRange(h.firstChild.lastChild, 0, h.firstChild.lastChild, 2));
+  testing.expectEqual('<i>a</i><br>bc', host.innerHTML);
+
+  // turned on in a span that turns it off
+  formatIn('bold', '<h1>a<span style="font-weight: normal;">bcd</span>e</h1>', h => {
+    const text = h.querySelector('span').firstChild;
+    selectRange(text, 1, text, 2);
+  });
+  testing.expectEqual('<h1>a<span style="font-weight: normal;">b</span>c<span style="font-weight: normal;">d</span>e</h1>', host.innerHTML);
+}
+</script>
+
+<script id="format_css_declarations">
+{
+  const host = $('#host');
+  document.execCommand('styleWithCSS', false, 'true');
+  try {
+    // one span takes them all
+    formatIn('bold', 'abc', h => selectRange(h.firstChild, 1, h.firstChild, 2));
+    document.execCommand('italic');
+    document.execCommand('underline');
+    document.execCommand('strikeThrough');
+    testing.expectEqual('a<span style="font-weight: bold; font-style: italic; text-decoration-line: underline line-through;">b</span>c', host.innerHTML);
+
+    // as does the element that holds all the text
+    formatIn('bold', '<i>abc</i>', selectContents);
+    testing.expectEqual('<i style="font-weight: bold;">abc</i>', host.innerHTML);
+    formatIn('bold', '<span class="k">abc</span>', selectContents);
+    document.execCommand('italic');
+    testing.expectEqual('<span class="k" style="font-weight: bold; font-style: italic;">abc</span>', host.innerHTML);
+
+    formatIn('bold', '<span style="font-weight: bold;">ab</span>cd', h => selectRange(h.lastChild, 0, h.lastChild, 1));
+    testing.expectEqual('<span style="font-weight: bold;">abc</span>d', host.innerHTML);
+    formatIn('bold', '<b>ab</b>cd', h => selectRange(h.lastChild, 0, h.lastChild, 1));
+    testing.expectEqual('<b>ab</b><span style="font-weight: bold;">c</span>d', host.innerHTML);
+
+    // typed text too
+    formatIn('bold', 'ab', h => collapseAt(h.firstChild, 1));
+    document.execCommand('italic');
+    document.execCommand('underline');
+    exec('X');
+    testing.expectEqual('a<span style="font-weight: bold; font-style: italic; text-decoration-line: underline;">X</span>b', host.innerHTML);
+  } finally {
+    document.execCommand('styleWithCSS', false, 'false');
+  }
+
+  // in the same order, whatever order they were chosen in
+  formatIn('strikeThrough', 'ab', h => collapseAt(h.firstChild, 1));
+  document.execCommand('underline');
+  document.execCommand('italic');
+  document.execCommand('bold');
+  exec('X');
+  testing.expectEqual('a<b><i><u><strike>X</strike></u></i></b>b', host.innerHTML);
+
+  // text that shifts the caret along keeps the typing style
+  formatIn('bold', 'ab', h => collapseAt(h.firstChild, 1));
+  host.firstChild.insertData(0, 'z');
+  testing.expectEqual(true, document.queryCommandState('bold'));
+  exec('X');
+  testing.expectEqual('za<b>X</b>b', host.innerHTML);
+}
+</script>
+
+<script id="settings">
+{
+  // always enabled, even with nothing selected; no events
+  getSelection().removeAllRanges();
+  document.activeElement.blur();
+  events = [];
+  for (const cmd of ['styleWithCSS', 'useCSS', 'defaultParagraphSeparator']) {
+    testing.expectEqual(true, document.queryCommandSupported(cmd));
+    testing.expectEqual(true, document.queryCommandEnabled(cmd));
+    testing.expectEqual(false, document.queryCommandIndeterm(cmd));
+  }
+
+  testing.expectEqual(false, document.queryCommandState('styleWithCSS'));
+  testing.expectEqual('', document.queryCommandValue('styleWithCSS'));
+  // anything but "false" turns it on
+  for (const [value, css] of [['true', true], ['FALSE', false], ['', true], ['False', false], ['0', true], [null, true]]) {
+    document.execCommand('styleWithCSS', false, 'false');
+    testing.expectEqual(true, document.execCommand('styleWithCSS', false, value));
+    testing.expectEqual(css, document.queryCommandState('styleWithCSS'));
+  }
+  testing.expectEqual(true, document.execCommand('styleWithCSS'));
+  testing.expectEqual(true, document.queryCommandState('STYLEWITHCSS'));
+  testing.expectEqual(false, document.queryCommandIndeterm('styleWithCSS'));
+
+  // the opposite: "false" turns CSS on; it has no state of its own
+  testing.expectEqual(true, document.execCommand('useCSS', false, 'true'));
+  testing.expectEqual(false, document.queryCommandState('styleWithCSS'));
+  testing.expectEqual(true, document.execCommand('useCSS', false, 'false'));
+  testing.expectEqual(true, document.queryCommandState('styleWithCSS'));
+  testing.expectEqual(false, document.queryCommandState('useCSS'));
+  testing.expectEqual(true, document.execCommand('useCSS'));
+  testing.expectEqual(false, document.queryCommandState('styleWithCSS'));
+
+  testing.expectEqual('div', document.queryCommandValue('defaultParagraphSeparator'));
+  testing.expectEqual(false, document.queryCommandState('defaultParagraphSeparator'));
+  testing.expectEqual(true, document.execCommand('defaultParagraphSeparator', false, 'P'));
+  testing.expectEqual('p', document.queryCommandValue('defaultparagraphseparator'));
+  // Chrome ignores anything but div and p, yet returns true
+  for (const value of ['h1', ' div', 'br', '', null]) {
+    testing.expectEqual(true, document.execCommand('defaultParagraphSeparator', false, value));
+    testing.expectEqual('p', document.queryCommandValue('defaultParagraphSeparator'));
+  }
+  testing.expectEqual(true, document.execCommand('defaultParagraphSeparator', false, 'div'));
+  testing.expectEqual('div', document.queryCommandValue('defaultParagraphSeparator'));
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="settings_per_document">
+{
+  document.execCommand('styleWithCSS', false, 'true');
+  document.execCommand('defaultParagraphSeparator', false, 'p');
+
+  const iframe = document.createElement('iframe');
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument;
+  testing.expectEqual(false, doc.queryCommandState('styleWithCSS'));
+  testing.expectEqual('div', doc.queryCommandValue('defaultParagraphSeparator'));
+  iframe.remove();
+
+  // without a frame, nothing is supported
+  const frameless = document.implementation.createHTMLDocument('');
+  testing.expectEqual(false, frameless.queryCommandSupported('styleWithCSS'));
+  testing.expectEqual(false, frameless.execCommand('styleWithCSS', false, 'true'));
+  testing.expectEqual(false, frameless.queryCommandState('styleWithCSS'));
+  testing.expectEqual(false, frameless.execCommand('defaultParagraphSeparator', false, 'p'));
+  testing.expectEqual('', frameless.queryCommandValue('defaultParagraphSeparator'));
+
+  document.execCommand('styleWithCSS', false, 'false');
+  document.execCommand('defaultParagraphSeparator', false, 'div');
+}
+</script>
+
+<script id="insert_text_nothing_editable">
+{
+  document.activeElement.blur();
+  getSelection().selectAllChildren($('#plain'));
+  testing.expectEqual(true, document.queryCommandSupported('insertText'));
+  testing.expectEqual(false, document.queryCommandEnabled('insertText'));
+  testing.expectEqual(false, exec('X'));
+  testing.expectEqual('plain', $('#plain').innerHTML);
+  testing.expectEqual([], events);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="insert_text_input">
+{
+  const input = $('#text');
+  input.focus();
+  input.setSelectionRange(1, 3);
+  testing.expectEqual(true, document.queryCommandEnabled('insertText'));
+  testing.expectEqual(false, document.queryCommandState('insertText'));
+  testing.expectEqual('', document.queryCommandValue('insertText'));
+
+  // no beforeinput or textInput, unlike typing
+  testing.expectEqual(true, exec('XY'));
+  testing.expectEqual('hXYlo', input.value);
+  testing.expectEqual(3, input.selectionStart);
+  testing.expectEqual(3, input.selectionEnd);
+  testing.expectEqual(['input:text:insertText:XY'], events);
+
+  // case-insensitive
+  events = [];
+  testing.expectEqual(true, document.execCommand('INSERTtext', false, 'Z'));
+  testing.expectEqual('hXYZlo', input.value);
+
+  // nothing to insert at a caret: nothing happens, but it succeeds
+  testing.expectEqual(true, exec(undefined));
+  testing.expectEqual('hXYZlo', input.value);
+  testing.expectEqual([], events);
+
+  // empty text over a selection deletes it
+  input.setSelectionRange(0, 2);
+  testing.expectEqual(true, exec(''));
+  testing.expectEqual('YZlo', input.value);
+  testing.expectEqual(['input:text:insertText:'], events);
+
+  input.setSelectionRange(0, 0);
+  testing.expectEqual(true, exec('a\nb'));
+  testing.expectEqual('a bYZlo', input.value);
+}
+</script>
+
+<script id="insert_text_not_cancelable">
+{
+  const input = $('#text');
+  input.value = '';
+  input.focus();
+  let cancelable = null;
+  input.addEventListener('input', e => {
+    cancelable = e.cancelable;
+    e.preventDefault();
+  }, {once: true});
+  testing.expectEqual(true, exec('P'));
+  testing.expectEqual('P', input.value);
+  testing.expectEqual(false, cancelable);
+}
+</script>
+
+<script id="insert_text_nested">
+{
+  const input = $('#text');
+  input.value = '';
+  input.focus();
+  let nested = null;
+  input.addEventListener('input', () => {
+    nested = document.execCommand('insertText', false, 'N');
+  }, {once: true});
+  testing.expectEqual(true, exec('Q'));
+  testing.expectEqual(false, nested);
+  testing.expectEqual('Q', input.value);
+}
+</script>
+
+<script id="insert_text_change_on_blur">
+{
+  const input = $('#text');
+  input.value = '';
+  input.focus();
+  let changes = 0;
+  input.addEventListener('change', () => changes += 1);
+  exec('C');
+  testing.expectEqual(0, changes);
+  input.blur();
+  testing.expectEqual(1, changes);
+}
+</script>
+
+<script id="insert_text_readonly">
+{
+  const ro = $('#ro');
+  ro.focus();
+  testing.expectEqual(false, document.queryCommandEnabled('insertText'));
+  testing.expectEqual(false, exec('X'));
+  testing.expectEqual('ro', ro.value);
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="insert_text_textarea">
+{
+  const area = $('#area');
+  area.focus();
+  area.setSelectionRange(3, 3);
+  // one input event per line and per line break
+  testing.expectEqual(true, exec('\nline'));
+  testing.expectEqual('abc\nline', area.value);
+  testing.expectEqual(['input:area:insertText:null', 'input:area:insertText:line'], events);
+}
+</script>
+
+<script id="insert_text_contenteditable">
+{
+  const host = $('#host');
+  host.innerHTML = 'abc';
+  host.focus();
+  getSelection().setBaseAndExtent(host.firstChild, 1, host.firstChild, 2);
+  testing.expectEqual(true, document.queryCommandEnabled('insertText'));
+  testing.expectEqual(true, exec('XY'));
+  testing.expectEqual('aXYc', host.innerHTML);
+  testing.expectEqual(3, getSelection().anchorOffset);
+  testing.expectEqual(['input:host:insertText:XY'], events);
+
+  // text, not markup
+  testing.expectEqual(true, exec('<b>'));
+  testing.expectEqual('aXY&lt;b&gt;c', host.innerHTML);
+
+  // Chrome splits the block: aXY&lt;b&gt;a<div>bc</div>
+  testing.diverges('no block splitting', () => {
+    testing.expectEqual(false, exec('a\nb'));
+    testing.expectEqual('aXY&lt;b&gt;c', host.innerHTML);
+  });
+}
+</script>
+
+<script id="insert_text_not_in_select">
+{
+  // the Selection API can reach into a <select>; editing there is refused
+  const host = $('#host');
+  host.innerHTML = '<p>abc</p><select><option>def</option></select>';
+  host.focus();
+  getSelection().selectAllChildren(host.querySelector('option'));
+  exec('X');
+  testing.expectEqual('<p>abc</p><select><option>def</option></select>', host.innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="insert_text_follows_selection">
+{
+  // Chrome focuses the host when the selection moves into it; the command
+  // follows the selection either way.
+  const host = $('#host');
+  host.innerHTML = 'abc';
+  document.activeElement.blur();
+  getSelection().setBaseAndExtent(host.firstChild, 0, host.firstChild, 0);
+  testing.expectEqual(true, document.queryCommandEnabled('insertText'));
+  testing.expectEqual(true, exec('S'));
+  testing.expectEqual('Sabc', host.innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="insert_text_other_document">
+{
+  const doc = document.implementation.createHTMLDocument();
+  doc.body.innerHTML = '<div contenteditable>x</div>';
+  doc.getSelection?.()?.selectAllChildren(doc.body.firstChild);
+  testing.expectEqual(false, doc.queryCommandSupported('insertText'));
+  testing.expectEqual(false, doc.queryCommandEnabled('insertText'));
+  testing.expectEqual(false, doc.execCommand('insertText', false, 'y'));
+  testing.expectEqual('x', doc.body.firstChild.innerHTML);
+}
+</script>
+
+<script>
+  function del(forward) {
+    events = [];
+    return document.execCommand(forward ? 'forwardDelete' : 'delete');
+  }
+  // the caret as "node@offset", node being "#text" data or a tag name
+  function caret() {
+    const s = getSelection();
+    const n = s.anchorNode;
+    return (n.nodeType == 3 ? '#' + n.data : n.nodeName) + '@' + s.anchorOffset;
+  }
+</script>
+
+<script id="delete_nothing_editable">
+{
+  document.activeElement.blur();
+  getSelection().selectAllChildren($('#plain'));
+  for (const cmd of ['delete', 'forwardDelete']) {
+    testing.expectEqual(true, document.queryCommandSupported(cmd));
+    testing.expectEqual(false, document.queryCommandEnabled(cmd));
+  }
+  testing.expectEqual(false, del(false));
+  testing.expectEqual('plain', $('#plain').innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="delete_input">
+{
+  const input = $('#text');
+  input.focus();
+  input.value = 'hello';
+  input.setSelectionRange(2, 2);
+  testing.expectEqual(true, document.queryCommandEnabled('delete'));
+  testing.expectEqual(true, del(false));
+  testing.expectEqual('hllo', input.value);
+  testing.expectEqual(1, input.selectionStart);
+  testing.expectEqual(['input:text:deleteContentBackward:null'], events);
+
+  testing.expectEqual(true, del(true));
+  testing.expectEqual('hlo', input.value);
+  testing.expectEqual(1, input.selectionStart);
+  testing.expectEqual(['input:text:deleteContentForward:null'], events);
+
+  input.setSelectionRange(0, 2);
+  testing.expectEqual(true, document.execCommand('FORWARDDELETE'));
+  testing.expectEqual('o', input.value);
+
+  // nothing to delete: succeeds, no event
+  input.setSelectionRange(0, 0);
+  testing.expectEqual(true, del(false));
+  input.setSelectionRange(1, 1);
+  testing.expectEqual(true, del(true));
+  testing.expectEqual('o', input.value);
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="delete_readonly">
+{
+  $('#ro').focus();
+  $('#ro').setSelectionRange(1, 1);
+  testing.expectEqual(false, document.queryCommandEnabled('delete'));
+  testing.expectEqual(false, del(false));
+  testing.expectEqual('ro', $('#ro').value);
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="delete_textarea">
+{
+  const area = $('#area');
+  area.value = 'ab\ncd';
+  area.focus();
+  area.setSelectionRange(3, 3);
+  testing.expectEqual(true, del(false));
+  testing.expectEqual('abcd', area.value);
+  testing.expectEqual(['input:area:deleteContentBackward:null'], events);
+}
+</script>
+
+<script id="delete_contenteditable">
+{
+  const host = $('#host');
+  function run(html, setup, forward) {
+    host.innerHTML = html;
+    host.focus();
+    setup(host);
+    const result = del(forward);
+    return [result, host.innerHTML, caret()];
+  }
+  const at = (node, offset) => getSelection().collapse(node, offset);
+
+  testing.expectEqual([true, 'on two', '#on two@2'], run('one two', h => at(h.firstChild, 3), false));
+  testing.expectEqual([true, 'onetwo', '#onetwo@3'], run('one two', h => at(h.firstChild, 3), true));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+
+  // into the previous text, through an inline element
+  testing.expectEqual([true, 'a<b>cd</b>ef', '#a@1'], run('ab<b>cd</b>ef', h => at(h.childNodes[1].firstChild, 0), false));
+  testing.expectEqual([true, 'a<b>cd</b>ef', '#a@1'], run('ab<b>cd</b>ef', h => at(h, 1), false));
+  testing.expectEqual([true, 'ab<b>d</b>ef', '#ab@2'], run('ab<b>cd</b>ef', h => at(h.firstChild, 2), true));
+
+  // an emptied inline element goes
+  testing.expectEqual([true, 'abef', '#ab@2'], run('ab<b>c</b>ef', h => at(h.childNodes[1].firstChild, 1), false));
+  testing.expectEqual([true, 'abef', '#ab@2'], run('ab<b>c</b>ef', h => at(h.childNodes[1].firstChild, 0), true));
+
+  // an emptied block keeps a line: <br>
+  testing.expectEqual([true, '<br>', 'DIV@0'], run('x', h => at(h.firstChild, 1), false));
+  testing.expectEqual([true, '<p><br></p><p>y</p>', 'P@0'], run('<p>x</p><p>y</p>', h => at(h.firstChild.firstChild, 0), true));
+
+  // a whole code point, surrogate pairs included
+  testing.expectEqual([true, 'ab', '#ab@1'], run('a😀b', h => at(h.firstChild, 3), false));
+  testing.expectEqual([true, 'ab', '#ab@1'], run('a😀b', h => at(h.firstChild, 1), true));
+
+  // nothing to delete at the edges of the host: succeeds, no event
+  testing.expectEqual([true, 'ab', '#ab@0'], run('ab', h => at(h.firstChild, 0), false));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, 'ab', '#ab@2'], run('ab', h => at(h.firstChild, 2), true));
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="delete_contenteditable_selection">
+{
+  const host = $('#host');
+  function run(html, setup) {
+    host.innerHTML = html;
+    host.focus();
+    setup(host);
+    const result = del(false);
+    return [result, host.innerHTML, caret()];
+  }
+  const sel = (a, ao, f, fo) => getSelection().setBaseAndExtent(a, ao, f, fo);
+
+  testing.expectEqual([true, 'a<b>d</b>ef', '#a@1'], run('ab<b>cd</b>ef', h => sel(h.firstChild, 1, h.childNodes[1].firstChild, 1)));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, 'abef', '#ab@2'], run('ab<b>cd</b>ef', h => sel(h.firstChild, 2, h.lastChild, 0)));
+  testing.expectEqual([true, '<br>', 'DIV@0'], run('ab<b>cd</b>ef', h => sel(h.firstChild, 0, h.lastChild, 2)));
+  testing.expectEqual([true, '<p><br></p><p>cd</p>', 'P@0'], run('<p>ab</p><p>cd</p>', h => sel(h.firstChild.firstChild, 0, h.firstChild.firstChild, 2)));
+}
+</script>
+
+<script id="delete_selection_dropped">
+{
+  // a listener that drops the selection mid-command
+  const host = $('#host');
+  host.innerHTML = 'abc';
+  getSelection().removeAllRanges();
+  document.activeElement.blur();
+  host.focus();
+  document.addEventListener('selectionchange', () => getSelection().removeAllRanges(), {once: true});
+  del(true);
+  testing.expectEqual(true, host.isConnected);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="delete_inline_host">
+{
+  // no <br> in an inline host
+  const span = document.createElement('span');
+  span.contentEditable = 'true';
+  span.textContent = 'x';
+  document.body.appendChild(span);
+  span.focus();
+  getSelection().collapse(span.firstChild, 1);
+  testing.expectEqual(true, del(false));
+  testing.expectEqual('', span.innerHTML);
+  span.remove();
+}
+</script>
+
+<script>
+  // Deletes in #host set to `html`, the caret at a path of child indexes
+  // ending in an offset (or the selection from `at` to `to`).
+  function delIn(html, forward, at, to) {
+    const host = $('#host');
+    host.innerHTML = html;
+    host.focus();
+    const nodeAt = path => path.slice(0, -1).reduce((n, i) => n.childNodes[i], host);
+    if (to) {
+      getSelection().setBaseAndExtent(nodeAt(at), at.at(-1), nodeAt(to), to.at(-1));
+    } else {
+      getSelection().collapse(nodeAt(at), at.at(-1));
+    }
+    const result = del(forward);
+    return [result, host.innerHTML, caret()];
+  }
+  const back = (html, ...at) => delIn(html, false, at);
+  const fwd = (html, ...at) => delIn(html, true, at);
+</script>
+
+<script id="delete_merge">
+{
+  // the later line joins the end of the earlier block
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><p>cd</p>', 1, 0, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], fwd('<p>ab</p><p>cd</p>', 0, 0, 2));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+  testing.expectEqual([true, '<p>abcd</p><p>ef</p>', '#abcd@2'], back('<p>ab</p><p>cd</p><p>ef</p>', 1, 0, 0));
+
+  // the earlier block stays, whatever the later one
+  testing.expectEqual([true, '<h1>abcd</h1>', '#abcd@2'], back('<h1>ab</h1><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><h1>cd</h1>', 1, 0, 0));
+  testing.expectEqual([true, '<p class="x">abcd</p>', '#abcd@2'], back('<p class=x>ab</p><p class=y>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<pre>abcd</pre>', '#abcd@2'], back('<pre>ab</pre><p>cd</p>', 1, 0, 0));
+
+  // inline elements move along, a plain <span> doesn't
+  testing.expectEqual([true, '<p><b>ab</b><i>cd</i></p>', '#ab@2'], back('<p><b>ab</b></p><p><i>cd</i></p>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<p>ab<b>cd</b>ef</p>', '#ab@2'], fwd('<p>ab</p><p><b>cd</b>ef</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>abcd</p><p>ef</p>', '#abcd@2'], back('<p>ab</p><p><span>cd</span><br>ef</p>', 1, 0, 0, 0));
+
+  // only the first line moves
+  testing.expectEqual([true, '<p>abcd</p><p>ef</p>', '#abcd@2'], back('<p>ab</p><p>cd<br>ef</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>ab<br>cdef</p>', '#cdef@2'], fwd('<p>ab<br>cd</p><p>ef</p>', 0, 2, 2));
+  testing.expectEqual([true, '<p>abcd</p><div><p>ef</p></div>', '#abcd@2'], back('<p>ab</p><div>cd<p>ef</p></div>', 1, 0, 0));
+
+  // text right in the host
+  testing.expectEqual([true, 'abcd', '#abcd@2'], back('ab<p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, 'abcd', '#abcd@2'], fwd('ab<p>cd</p>', 0, 2));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p>cd', 1, 0));
+  testing.expectEqual([true, '<p>abcd</p>ef', '#abcd@2'], back('<p>ab</p>cd<br>ef', 1, 0));
+
+  // emptied containers go
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><div><p>cd</p></div>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p><div><p>ef</p></div>', '#abcd@2'], back('<p>ab</p><div><p>cd</p><p>ef</p></div>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<div><p>abcd</p></div>', '#abcd@2'], back('<div><p>ab</p></div><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<blockquote><p>abcd</p></blockquote>', '#abcd@2'], back('<blockquote><p>ab</p></blockquote><p>cd</p>', 1, 0, 0));
+
+  // what can't be seen between the two goes, and spaces at the join
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p>\n<p>cd</p>', 2, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], fwd('<p>ab</p>\n<p>cd</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><p></p><p>cd</p>', 2, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><p style="display:none">x</p><p>cd</p>', 2, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab </p><p> cd</p>', 1, 0, 0));
+
+  // a <br> ending the earlier block goes
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab<br></p><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], fwd('<p>ab<br></p><p>cd</p>', 0, 0, 2));
+}
+</script>
+
+<script id="delete_merge_empty">
+{
+  testing.expectEqual([true, '<p>cd</p>', '#cd@0'], back('<p><br></p><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>cd</p>', '#cd@0'], fwd('<p><br></p><p>cd</p>', 0, 0));
+  testing.expectEqual([true, '<p>ab</p>', '#ab@2'], back('<p>ab</p><p><br></p>', 1, 0));
+  testing.expectEqual([true, '<p>ab</p>', '#ab@2'], fwd('<p>ab</p><p><br></p>', 0, 0, 2));
+  testing.expectEqual([true, '<p><br></p>', 'P@0'], back('<p><br></p><p><br></p>', 1, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+}
+</script>
+
+<script id="delete_merge_lists">
+{
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], back('<ul><li>ab</li><li>cd</li></ul>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], fwd('<ul><li>ab</li><li>cd</li></ul>', 0, 0, 0, 2));
+  testing.expectEqual([true, '<ul><li>ab</li></ul>', '#ab@2'], back('<ul><li>ab</li><li><br></li></ul>', 0, 1, 0));
+  testing.expectEqual([true, '<p>abcd</p><ul><li>ef</li></ul>', '#abcd@2'], back('<p>ab</p><ul><li>cd</li><li>ef</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><ul><li>cd</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], back('<ul><li>ab</li></ul><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([true, '<ol><li>abcd</li></ol>', '#abcd@2'], back('<ol><li>ab</li></ol><ul><li>cd</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li><p>abcd</p></li></ul>', '#abcd@2'], back('<ul><li><p>ab</p></li><li><p>cd</p></li></ul>', 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li><li><ul><li>ef</li></ul></li></ul>', '#abcd@2'],
+    back('<ul><li>ab</li><li>cd<ul><li>ef</li></ul></li></ul>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<dl><dt>abcd</dt></dl>', '#abcd@2'], back('<dl><dt>ab</dt><dd>cd</dd></dl>', 0, 1, 0, 0));
+}
+</script>
+
+<script id="delete_merge_nested">
+{
+  // one block in the other
+  testing.expectEqual([true, '<blockquote>abcd</blockquote>', '#abcd@2'], back('<blockquote>ab<p>cd</p></blockquote>', 0, 1, 0, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<blockquote>abcd</blockquote>', '#abcd@2'], fwd('<blockquote>ab<p>cd</p></blockquote>', 0, 0, 2));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+  testing.expectEqual([true, '<blockquote><p>abcd</p></blockquote>', '#abcd@2'], back('<blockquote><p>ab</p>cd</blockquote>', 0, 1, 0));
+  testing.expectEqual([true, '<blockquote><p>abcd</p></blockquote>', '#abcd@2'], fwd('<blockquote><p>ab</p>cd</blockquote>', 0, 0, 0, 2));
+  testing.expectEqual([true, '<blockquote>abcd<p>ef</p></blockquote>', '#abcd@2'], back('<blockquote>ab<p>cd</p><p>ef</p></blockquote>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<blockquote><p>abcd</p><p>ef</p></blockquote>', '#abcd@2'], back('<blockquote><p>ab</p>cd<p>ef</p></blockquote>', 0, 1, 0));
+  testing.expectEqual([true, '<blockquote><p>ab<b>cd</b>ef</p>gh</blockquote>', '#ab@2'], back('<blockquote><p>ab</p><b>cd</b>ef<br>gh</blockquote>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<div>abcd<p>ef</p></div>', '#abcd@2'], back('<div>ab<p>cd<br>ef</p></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<div><p>abcd</p>ef</div>', '#abcd@2'], back('<div><p>ab</p>cd<br>ef</div>', 0, 1, 0));
+
+  // what followed the inner block stays on its own line
+  testing.expectEqual([true, '<blockquote>abcd<br>ef</blockquote>', '#abcd@2'], back('<blockquote>ab<p>cd</p>ef</blockquote>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<blockquote>abcd<br>ef</blockquote>', '#abcd@2'], fwd('<blockquote>ab<p>cd</p>ef</blockquote>', 0, 0, 2));
+  testing.expectEqual([true, '<blockquote>abcd<br>ef</blockquote>', '#abcd@2'], back('<blockquote>ab<div><p>cd</p></div>ef</blockquote>', 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<blockquote>abcd<br><br>ef</blockquote>', '#abcd@2'], back('<blockquote>ab<p>cd</p><br>ef</blockquote>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<blockquote>abcd<br><img>ef</blockquote>', '#abcd@2'], back('<blockquote>ab<p>cd</p><img>ef</blockquote>', 0, 1, 0, 0));
+  testing.expectEqual([true, 'abcd<br>ef', '#abcd@2'], back('ab<p>cd</p>ef', 1, 0, 0));
+  testing.expectEqual([true, 'abcd<br><b>ef</b>', '#abcd@2'], back('ab<p>cd</p><b>ef</b>', 1, 0, 0));
+
+  // nested lists
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], back('<ul><li>ab<ul><li>cd</li></ul></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], fwd('<ul><li>ab<ul><li>cd</li></ul></li></ul>', 0, 0, 0, 2));
+  testing.expectEqual([true, '<ul><li>abcd<ul><li>ef</li></ul></li></ul>', '#abcd@2'], back('<ul><li>ab<ul><li>cd</li><li>ef</li></ul></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li><li>gh</li></ul>', '#abcd@2'], back('<ul><li>ab<ul><li>cd</li></ul></li><li>gh</li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], back('<ul><li>ab<ol><li>cd</li></ol></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd<ul><li><ul><li>ef</li></ul></li></ul></li></ul>', '#abcd@2'],
+    back('<ul><li>ab<ul><li>cd<ul><li>ef</li></ul></li></ul></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab<ul><li>cdxy</li></ul></li></ul>', '#cdxy@2'], back('<ul><li>ab<ul><li>cd</li></ul>xy</li></ul>', 0, 0, 2, 0));
+  testing.expectEqual([true, '<ul><li><p>abcd</p></li></ul>', '#abcd@2'], back('<ul><li><p>ab</p><ul><li>cd</li></ul></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ol><li>ab</li></ol>', '#ab@2'], back('<ol><li>ab<ol><li><br></li></ol></li></ol>', 0, 0, 1, 0, 0));
+
+  // a selection
+  const sel = (html, at, to) => delIn(html, false, at, to);
+  testing.expectEqual([true, '<blockquote>ad</blockquote>', '#ad@1'], sel('<blockquote>ab<p>cd</p></blockquote>', [0, 0, 1], [0, 1, 0, 1]));
+  testing.expectEqual([true, '<ul><li>ad</li></ul>', '#ad@1'], sel('<ul><li>ab<ul><li>cd</li></ul></li></ul>', [0, 0, 0, 1], [0, 0, 1, 0, 0, 1]));
+}
+</script>
+
+<script id="delete_merge_redundant_div">
+{
+  // Like Blink, moving a whole paragraph unwraps the <div>s around it with no
+  // attributes that are the only child of their parent
+  testing.expectEqual([true, 'abcd', '#abcd@2'], back('<div>ab<p>cd</p></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, 'abcd', '#abcd@2'], fwd('<div>ab<p>cd</p></div>', 0, 0, 2));
+  testing.expectEqual([true, 'abcd', '#abcd@2'], back('<div>ab<h1>cd</h1></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, 'abcd', '#abcd@2'], back('<div>ab<div><p>cd</p></div></div>', 0, 1, 0, 0, 0));
+  testing.expectEqual([true, 'abcd', '#abcd@2'], back('<div><div>ab<p>cd</p></div></div>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<div><p>ab</p>cd</div>', 0, 1, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<div><p>ab</p><p>cd</p></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<p>x</p><p>abcd</p>', '#abcd@2'], back('<div><p>x</p><p>ab</p><p>cd</p></div>', 0, 2, 0, 0));
+  testing.expectEqual([true, '<div>abcd</div>', '#abcd@2'], back('<div><div>ab</div><div>cd</div></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>abcd</li></ul>', '#abcd@2'], back('<div><ul><li>ab</li><li>cd</li></ul></div>', 0, 0, 1, 0, 0));
+  const sel = (html, at, to) => delIn(html, false, at, to);
+  testing.expectEqual([true, 'ad', '#ad@1'], sel('<div>ab<p>cd</p></div>', [0, 0, 1], [0, 1, 0, 1]));
+  testing.expectEqual([true, '<p>ad</p>', '#ad@1'], sel('<div><p>ab</p><p>cd</p></div>', [0, 0, 0, 1], [0, 1, 0, 1]));
+
+  // not one with attributes, a sibling, or after a line ended by a <br>
+  testing.expectEqual([true, '<div class="x">abcd</div>', '#abcd@2'], back('<div class=x>ab<p>cd</p></div>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<div class="x"><p>abcd</p></div>', '#abcd@2'], back('<div class=x><p>ab</p>cd</div>', 0, 1, 0));
+  testing.expectEqual([true, '<p>z</p><div>abcd</div>', '#abcd@2'], back('<p>z</p><div>ab<p>cd</p></div>', 1, 1, 0, 0));
+  testing.expectEqual([true, '<div>abcd</div><p>z</p>', '#abcd@2'], back('<div>ab<p>cd</p></div><p>z</p>', 0, 1, 0, 0));
+  testing.expectEqual([true, 'z<div>abcd</div>', '#abcd@2'], back('z<div>ab<p>cd</p></div>', 1, 1, 0, 0));
+  testing.expectEqual([true, '<p>z</p><div>abcd</div>', '#abcd@2'], back('<p>z</p><div><div>ab<p>cd</p></div></div>', 1, 0, 1, 0, 0));
+  testing.expectEqual([true, '<div>abcd</div>', '#abcd@2'], back('<div>ab</div><div>cd</div>', 1, 0, 0));
+  testing.expectEqual([true, '<div><p>abcd</p></div>', '#abcd@2'], back('<div><p>ab</p>cd<br></div>', 0, 1, 0));
+  testing.expectEqual([true, '<div><p>abcd</p><p>ef</p></div>', '#abcd@2'], back('<div><p>ab</p><p>cd<br>ef</p></div>', 0, 1, 0, 0));
+}
+</script>
+
+<script id="delete_merge_list_join">
+{
+  // Two lists of the same type, side by side, become one: the second, with
+  // the items of the first. The lines stay apart.
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd</li></ul>', '#ab@2'], back('<ul><li>ab</li></ul><ul><li>cd</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd</li></ul>', '#ab@2'], fwd('<ul><li>ab</li></ul><ul><li>cd</li></ul>', 0, 0, 0, 2));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+  testing.expectEqual([true, '<ul><li>ab</li><li>xy</li><li>cd</li><li>ef</li></ul>', '#xy@2'],
+    back('<ul><li>ab</li><li>xy</li></ul><ul><li>cd</li><li>ef</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ol><li>ab</li><li>cd</li></ol>', '#ab@2'], back('<ol start=3><li>ab</li></ol><ol><li>cd</li></ol>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul class="b"><li>ab</li><li>cd</li></ul>', '#ab@2'], back('<ul class=a><li>ab</li></ul><ul class=b><li>cd</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd</li></ul>', '#ab@2'], back('<ul><li>ab</li></ul>\n<ul><li>cd</li></ul>', 2, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd</li></ul>', '#ab@2'], back('<ul><li>ab</li></ul><p></p><ul><li>cd</li></ul>', 2, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab</li><li><p>cd</p></li></ul>', '#ab@2'], back('<ul><li>ab</li></ul><ul><li><p>cd</p></li></ul>', 1, 0, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd<ul><li>ef</li></ul></li></ul>', '#ab@2'],
+    back('<ul><li>ab</li></ul><ul><li>cd<ul><li>ef</li></ul></li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li>ab</li><li><br></li></ul>', '#ab@2'], back('<ul><li>ab</li></ul><ul><li><br></li></ul>', 1, 0, 0));
+
+  // lists apart, or of different types: the lines merge
+  testing.expectEqual([true, '<ul><li>ab<ul><li>xycd</li></ul></li></ul>', '#xycd@2'],
+    back('<ul><li>ab<ul><li>xy</li></ul></li></ul><ul><li>cd</li></ul>', 1, 0, 0, 0));
+  testing.expectEqual([true, '<div><ul><li>abcd</li></ul></div>', '#abcd@2'], back('<div><ul><li>ab</li></ul></div><ul><li>cd</li></ul>', 1, 0, 0, 0));
+
+  // a selection: deleted, then the lists join
+  const sel = (html, at, to) => delIn(html, false, at, to);
+  testing.expectEqual([true, '<ul><li>a</li><li>d</li></ul>', '#a@1'], sel('<ul><li>ab</li></ul><ul><li>cd</li></ul>', [0, 0, 0, 1], [1, 0, 0, 1]));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<ul><li>a</li><li>d</li><li>ef</li></ul>', '#a@1'], sel('<ul><li>ab</li></ul><ul><li>cd</li><li>ef</li></ul>', [0, 0, 0, 1], [1, 0, 0, 1]));
+}
+</script>
+
+<script id="delete_merge_nothing">
+{
+  // at the start of the first block, the end of the last: succeeds, no event
+  testing.expectEqual([true, '<p>ab</p><p>cd</p>', '#ab@0'], back('<p>ab</p><p>cd</p>', 0, 0, 0));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, '<p>ab</p><p>cd</p>', '#cd@2'], fwd('<p>ab</p><p>cd</p>', 1, 0, 2));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, '<blockquote><p>cd</p></blockquote>', '#cd@0'], back('<blockquote><p>cd</p></blockquote>', 0, 0, 0, 0));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, '<ul><li>ab</li><li>cd</li></ul>', '#ab@0'], back('<ul><li>ab</li><li>cd</li></ul>', 0, 0, 0, 0));
+  testing.expectEqual([], events);
+
+  // next to a non-editable block
+  testing.expectEqual([true, '<p contenteditable="false">ab</p><p>cd</p>', '#cd@0'], back('<p contenteditable=false>ab</p><p>cd</p>', 1, 0, 0));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, '<p>ab</p><p contenteditable="false">cd</p>', '#ab@2'], fwd('<p>ab</p><p contenteditable=false>cd</p>', 0, 0, 2));
+  testing.expectEqual([], events);
+
+  // at the edge of a table cell
+  const cells = '<table><tbody><tr><td>ab</td><td>cd</td></tr></tbody></table>';
+  testing.expectEqual([true, cells, '#cd@0'], back(cells, 0, 0, 0, 1, 0, 0));
+  testing.expectEqual([], events);
+  testing.expectEqual([true, cells, '#ab@2'], fwd(cells, 0, 0, 0, 0, 0, 2));
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="delete_whole_elements">
+{
+  // a <br>, an image, a non-editable inline or an inline-block goes whole
+  testing.expectEqual([true, 'ab', '#a@1'], back('a<br>b', 2, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, 'ab', '#a@1'], fwd('a<br>b', 0, 1));
+  testing.expectEqual([true, '<p>abcd</p>', '#ab@2'], back('<p>ab<br>cd</p>', 0, 2, 0));
+  testing.expectEqual([true, 'ab', '#a@1'], back('a<img>b', 2, 0));
+  testing.expectEqual([true, 'ab', '#a@1'], fwd('a<img>b', 0, 1));
+  testing.expectEqual([true, '<p>abcd</p>', '#ab@2'], back('<p>ab<span contenteditable=false>x</span>cd</p>', 0, 2, 0));
+  testing.expectEqual([true, '<p>abcd</p>', '#ab@2'], back('<p>ab<span style="display:inline-block">x</span>cd</p>', 0, 2, 0));
+
+  // an <hr> between two blocks goes, they stay apart
+  testing.expectEqual([true, '<p>ab</p><p>cd</p>', '#cd@0'], back('<p>ab</p><hr><p>cd</p>', 2, 0, 0));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<p>ab</p><p>cd</p>', '#ab@2'], fwd('<p>ab</p><hr><p>cd</p>', 0, 0, 2));
+}
+</script>
+
+<script id="delete_merge_selection">
+{
+  const sel = (html, at, to) => delIn(html, false, at, to);
+  testing.expectEqual([true, '<p>ad</p>', '#ad@1'], sel('<p>ab</p><p>cd</p>', [0, 0, 1], [1, 0, 1]));
+  testing.expectEqual(['input:host:deleteContentBackward:null'], events);
+  testing.expectEqual([true, '<p>ad</p>', '#ad@1'], delIn('<p>ab</p><p>cd</p>', true, [0, 0, 1], [1, 0, 1]));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+  testing.expectEqual([true, '<p>af</p>', '#af@1'], sel('<p>ab</p><p>cd</p><p>ef</p>', [0, 0, 1], [2, 0, 1]));
+  testing.expectEqual([true, '<h1>ad</h1>', '#ad@1'], sel('<h1>ab</h1><p>cd</p>', [0, 0, 1], [1, 0, 1]));
+  testing.expectEqual([true, '<p><b>a</b><i>d</i></p>', '#a@1'], sel('<p><b>ab</b></p><p><i>cd</i></p>', [0, 0, 0, 1], [1, 0, 0, 1]));
+  testing.expectEqual([true, '<p>ad</p>', '#ad@1'], sel('<p>ab</p><div><p>cd</p></div>', [0, 0, 1], [1, 0, 0, 1]));
+  testing.expectEqual([true, '<div><p>ad</p></div>', '#ad@1'], sel('<div><p>ab</p></div><p>cd</p>', [0, 0, 0, 1], [1, 0, 1]));
+  testing.expectEqual([true, '<p>ad</p><ul><li>ef</li></ul>', '#ad@1'], sel('<p>ab</p><ul><li>cd</li><li>ef</li></ul>', [0, 0, 1], [1, 0, 0, 1]));
+  testing.expectEqual([true, '<ul><li>ad</li></ul>', '#ad@1'], sel('<ul><li>ab</li><li>cd</li></ul>', [0, 0, 0, 1], [0, 1, 0, 1]));
+  testing.expectEqual([true, 'ad', '#ad@1'], sel('ab<p>cd</p>', [0, 1], [1, 0, 1]));
+  testing.expectEqual([true, '<p>ad</p>', '#ad@1'], sel('<p>ab</p>cd', [0, 0, 1], [1, 1]));
+  testing.expectEqual([true, '<p>ad</p><p>ef</p>', '#ad@1'], sel('<p>ab</p><p>cd<br>ef</p>', [0, 0, 1], [1, 0, 1]));
+  testing.expectEqual([true, '<p>af</p>', '#af@1'], sel('<p>ab</p><p>cd<br>ef</p>', [0, 0, 1], [1, 2, 1]));
+
+  // a whole block
+  testing.expectEqual([true, '<p>a</p>', '#a@1'], sel('<p>ab</p><p>cd</p>', [0, 0, 1], [1, 0, 2]));
+  testing.expectEqual([true, '<p>d</p>', '#d@0'], sel('<p>ab</p><p>cd</p>', [0, 0, 0], [1, 0, 1]));
+  testing.expectEqual([true, '<p><br></p>', 'P@0'], sel('<p>ab</p><p>cd</p>', [0, 0, 0], [1, 0, 2]));
+}
+</script>
+
+<script id="insert_text_spaces">
+{
+  // Types `value` in #host set to `html`, the caret at a path of child
+  // indexes ending in an offset (or the selection from `at` to `to`).
+  function typeIn(html, value, at, to) {
+    const host = $('#host');
+    host.innerHTML = html;
+    host.focus();
+    const nodeAt = path => path.slice(0, -1).reduce((n, i) => n.childNodes[i], host);
+    if (to) {
+      getSelection().setBaseAndExtent(nodeAt(at), at.at(-1), nodeAt(to), to.at(-1));
+    } else {
+      getSelection().collapse(nodeAt(at), at.at(-1));
+    }
+    const result = exec(value);
+    return [result, host.innerHTML, caret()];
+  }
+  const type = (html, value, ...at) => typeIn(html, value, at);
+
+  // a space that would collapse is a no-break one: at the end or start of
+  // a line, or next to another space
+  testing.expectEqual([true, '<p>ab&nbsp;</p>', '#ab\u00a0@3'], type('<p>ab</p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p>&nbsp;ab</p>', '#\u00a0ab@1'], type('<p>ab</p>', ' ', 0, 0, 0));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], type('<p>ab</p>', ' ', 0, 0, 1));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@3'], type('<p>a b</p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@2'], type('<p>a b</p>', ' ', 0, 0, 1));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@3'], type('<p>a&nbsp;b</p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p>ab&nbsp;&nbsp;</p>', '#ab\u00a0\u00a0@4'], type('<p>ab&nbsp;</p>', ' ', 0, 0, 3));
+  testing.expectEqual([true, '<p>a b&nbsp;</p>', '#a b\u00a0@4'], type('<p>a b</p>', ' ', 0, 0, 3));
+  testing.expectEqual(['input:host:insertText: '], events);
+
+  // runs take turns, starting with a no-break space
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@3'], type('<p>ab</p>', '  ', 0, 0, 1));
+  testing.expectEqual([true, '<p>a&nbsp; &nbsp;b</p>', '#a\u00a0 \u00a0b@4'], type('<p>ab</p>', '   ', 0, 0, 1));
+  testing.expectEqual([true, '<p>ab&nbsp;&nbsp;</p>', '#ab\u00a0\u00a0@4'], type('<p>ab</p>', '  ', 0, 0, 2));
+  testing.expectEqual([true, '<p>ab&nbsp; &nbsp;</p>', '#ab\u00a0 \u00a0@5'], type('<p>ab</p>', '   ', 0, 0, 2));
+  testing.expectEqual([true, '<p>&nbsp; ab</p>', '#\u00a0 ab@2'], type('<p>ab</p>', '  ', 0, 0, 0));
+
+  // a no-break space with text next to it again becomes a plain one
+  testing.expectEqual([true, '<p>ab c</p>', '#ab c@4'], type('<p>ab&nbsp;</p>', 'c', 0, 0, 3));
+  testing.expectEqual([true, '<p>c ab</p>', '#c ab@1'], type('<p>&nbsp;ab</p>', 'c', 0, 0, 0));
+  testing.expectEqual([true, '<p>ab&nbsp; c</p>', '#ab\u00a0 c@5'], type('<p>ab&nbsp;&nbsp;</p>', 'c', 0, 0, 4));
+  testing.expectEqual([true, '<p>a c b</p>', '#a c b@3'], type('<p>a&nbsp;&nbsp;b</p>', 'c', 0, 0, 2));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], type('<p>ab</p>', '\u00a0', 0, 0, 1));
+  // only the spaces at the edit
+  testing.expectEqual([true, '<p>x&nbsp;y c</p>', '#x\u00a0y c@5'], type('<p>x&nbsp;y&nbsp;</p>', 'c', 0, 0, 4));
+  testing.expectEqual([true, '<p>abc&nbsp;</p>', '#abc\u00a0@4'], type('<p>ab</p>', 'c ', 0, 0, 2));
+  testing.expectEqual([true, '<p>abc  d</p>', '#abc  d@6'], type('<p>ab</p>', 'c  d', 0, 0, 2));
+
+  // spaces that don't show go
+  testing.expectEqual([true, '<p>a cb</p>', '#a cb@3'], type('<p>a  b</p>', 'c', 0, 0, 3));
+  testing.expectEqual([true, '<p>ab&nbsp;</p>', '#ab\u00a0@3'], type('<p>ab </p>', ' ', 0, 0, 3));
+  testing.expectEqual([true, '<p>ab c</p>', '#ab c@4'], type('<p>ab&nbsp; </p>', 'c', 0, 0, 4));
+
+  // a space at the edge of its text node, which what's next could swallow
+  testing.expectEqual([true, '<p><b>ab&nbsp;</b>cd</p>', '#ab\u00a0@3'], type('<p><b>ab</b>cd</p>', ' ', 0, 0, 0, 2));
+  testing.expectEqual([true, '<p>ab&nbsp;<b>cd</b></p>', '#ab\u00a0@3'], type('<p>ab<b>cd</b></p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p>ab<br>&nbsp;cd</p>', '#\u00a0cd@1'], type('<p>ab<br>cd</p>', ' ', 0, 2, 0));
+  testing.expectEqual([true, '<p>ab<img>&nbsp;</p>', '#\u00a0@1'], type('<p>ab<img></p>', ' ', 0, 2));
+
+  // where spaces collapse, newlines kept or not
+  testing.expectEqual([true, '<p style="white-space:pre-line">ab&nbsp;</p>', '#ab\u00a0@3'], type('<p style="white-space:pre-line">ab</p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p style="white-space:nowrap">ab&nbsp;</p>', '#ab\u00a0@3'], type('<p style="white-space:nowrap">ab</p>', ' ', 0, 0, 2));
+  // where they don't, as typed
+  testing.expectEqual([true, '<p style="white-space:pre-wrap">a  b</p>', '#a  b@3'], type('<p style="white-space:pre-wrap">a b</p>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<pre>ab </pre>', '#ab @3'], type('<pre>ab</pre>', ' ', 0, 0, 2));
+  testing.expectEqual([true, '<p style="white-space:pre-wrap">ab&nbsp;c</p>', '#ab\u00a0c@4'], type('<p style="white-space:pre-wrap">ab&nbsp;</p>', 'c', 0, 0, 3));
+
+  // a replaced selection
+  testing.expectEqual([true, '<p>a x d</p>', '#a x d@3'], typeIn('<p>a bc d</p>', 'x', [0, 0, 2], [0, 0, 4]));
+  testing.expectEqual([true, '<p>a d</p>', '#a d@2'], typeIn('<p>abcd</p>', ' ', [0, 0, 1], [0, 0, 3]));
+  testing.expectEqual([true, '<p>a x</p>', '#a x@3'], typeIn('<p>a bc</p>', 'x', [0, 0, 2], [0, 0, 4]));
+
+  // Chrome: <p>ab<span style="white-space:pre">\t</span></p>
+  testing.diverges('a tab is text', () => {
+    testing.expectEqual([true, '<p>ab\t</p>', '#ab\t@3'], type('<p>ab</p>', '\t', 0, 0, 2));
+  });
+
+  // typing on an empty line drops the <br> holding it open
+  testing.expectEqual([true, '<p>&nbsp;</p>', '#\u00a0@1'], type('<p><br></p>', ' ', 0, 0));
+  testing.expectEqual([true, '<p>x</p>', '#x@1'], type('<p><br></p>', 'x', 0, 0));
+  testing.expectEqual([true, '<p>ab<br>x</p>', '#x@1'], type('<p>ab<br><br></p>', 'x', 0, 2));
+  testing.expectEqual([true, '<p>xab<br><br></p>', '#xab@1'], type('<p>ab<br><br></p>', 'x', 0, 0, 0));
+  testing.expectEqual([true, '<p>x<br>ab</p>', '#x@1'], type('<p><br>ab</p>', 'x', 0, 0));
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="delete_spaces">
+{
+  // the spaces on either side of what goes keep showing
+  testing.expectEqual([true, '<p>a&nbsp;</p>', '#a\u00a0@2'], back('<p>a b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>a&nbsp;</p>', '#a\u00a0@2'], fwd('<p>a b</p>', 0, 0, 2));
+  testing.expectEqual(['input:host:deleteContentForward:null'], events);
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@2'], back('<p>a x b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@2'], fwd('<p>a x b</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>&nbsp;b</p>', '#\u00a0b@0'], fwd('<p>x b</p>', 0, 0, 0));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@2'], back('<p>a x&nbsp;b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>a&nbsp;&nbsp;</p>', '#a\u00a0\u00a0@3'], back('<p>a &nbsp;b</p>', 0, 0, 4));
+  testing.expectEqual([true, '<p>a&nbsp;</p>', '#a\u00a0@2'], back('<p>a <b>x</b></p>', 0, 1, 0, 1));
+  testing.expectEqual([true, '<p>a<b>&nbsp;</b></p>', '#\u00a0@1'], back('<p>a<b> x</b></p>', 0, 1, 0, 2));
+  // only the ones that showed
+  testing.expectEqual([true, '<p>a&nbsp;</p>', '#a\u00a0@2'], back('<p>a  b</p>', 0, 0, 4));
+  testing.expectEqual([true, '<p>abc&nbsp;<br></p>', '#abc\u00a0@4'], back('<p>abc d<br></p>', 0, 0, 5));
+
+  // a no-break space with text next to it again becomes a plain one
+  testing.expectEqual([true, '<p>a y</p>', '#a y@2'], back('<p>a&nbsp;xy</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], back('<p>a&nbsp; b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], back('<p>a &nbsp;b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>ab</p>', '#ab@2'], back('<p>ab&nbsp;</p>', 0, 0, 3));
+
+  // a selection
+  testing.expectEqual([true, '<p>a&nbsp; d</p>', '#a\u00a0 d@2'], delIn('<p>a bc d</p>', false, [0, 0, 2], [0, 0, 4]));
+  testing.expectEqual([true, '<p>&nbsp;cd</p>', '#\u00a0cd@0'], delIn('<p>ab cd</p>', false, [0, 0, 0], [0, 0, 2]));
+  testing.expectEqual([true, '<p>ab&nbsp;</p>', '#ab\u00a0@3'], delIn('<p>ab cd</p>', false, [0, 0, 3], [0, 0, 5]));
+
+  // blocks joining
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], back('<p>a&nbsp;</p><p>b</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@2'], fwd('<p>a&nbsp;</p><p>b</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>a b</p>', '#a b@1'], back('<p>a</p><p>&nbsp;b</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>a&nbsp; b</p>', '#a\u00a0 b@2'], back('<p>a&nbsp;</p><p>&nbsp;b</p>', 1, 0, 0));
+  testing.expectEqual([true, '<p>a&nbsp;</p>', '#a\u00a0@2'], back('<p>a&nbsp;</p><p><br></p>', 1, 0));
+  testing.expectEqual([true, '<p>a&nbsp; d</p>', '#a\u00a0 d@2'], delIn('<p>a b</p><p>c d</p>', false, [0, 0, 2], [1, 0, 1]));
+  testing.expectEqual([true, '<p>a d</p>', '#a d@1'], delIn('<p>ab</p><p>c d</p>', false, [0, 0, 1], [1, 0, 1]));
+  testing.expectEqual([true, '<p>a d</p>', '#a d@2'], delIn('<p>a b</p><p>cd</p>', false, [0, 0, 2], [1, 0, 1]));
+
+  // where spaces don't collapse, as they are
+  testing.expectEqual([true, '<p style="white-space:pre-wrap">a </p>', '#a @2'], back('<p style="white-space:pre-wrap">a b</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p style="white-space:pre-line">a b</p>', '#a b@2'], back('<p style="white-space:pre-line">a&nbsp; b</p>', 0, 0, 3));
+
+  // in two text nodes, only the later one's change
+  testing.expectEqual([true, '<p>a &nbsp;c</p>', '#a @2'], back('<p>a <b>x</b> c</p>', 0, 1, 0, 1));
+  testing.expectEqual([true, '<p>a c</p>', '#a @2'], back('<p>a <b>x</b>c</p>', 0, 1, 0, 1));
+  testing.expectEqual([true, '<p>a&nbsp;&nbsp;&nbsp;b</p>', '#a\u00a0\u00a0\u00a0@4'], back('<p>a&nbsp;&nbsp;&nbsp;<img>b</p>', 0, 2));
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="delete_contenteditable_not_yet_supported">
+{
+  // Chrome keeps the look of the moved line: <p>ab<span style="color: blue;">cd</span></p>
+  testing.diverges('no style kept for a moved line', () => {
+    testing.expectEqual([true, '<p>abcd</p>', '#abcd@2'], back('<p>ab</p><p style="color:blue">cd</p>', 1, 0, 0));
+  });
+  // When it unwraps a <div> holding more than the moved line, Chrome adds a
+  // <br> at the end of what was in it: <p>abcd</p><p>ef<br></p>, abcdef<br>
+  testing.diverges('no stray <br> after unwrapping a <div>', () => {
+    testing.expectEqual([true, '<p>abcd</p><p>ef</p>', '#abcd@2'], back('<div><p>ab</p><p>cd</p><p>ef</p></div>', 0, 1, 0, 0));
+    testing.expectEqual([true, 'abcd<br>ef', '#abcd@2'], back('<div>ab<p>cd</p>ef</div>', 0, 1, 0, 0));
+  });
+  testing.diverges('no merging next to a table', () => {
+    testing.expectEqual([false, '<table><tbody><tr><td>ab</td></tr></tbody></table><p>cd</p>', '#cd@0'],
+      back('<table><tbody><tr><td>ab</td></tr></tbody></table><p>cd</p>', 1, 0, 0));
+  });
+  // Chrome: <p>abcd</p><pre>ef</pre>
+  testing.diverges('no splitting a line out of preformatted text', () => {
+    testing.expectEqual([false, '<p>ab</p><pre>cd\nef</pre>', '#cd\nef@0'], back('<p>ab</p><pre>cd\nef</pre>', 1, 0, 0));
+  });
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script>
+  // selectstart targets from the last selectAll
+  let selectstarts = [];
+  document.addEventListener('selectstart', e => {
+    selectstarts.push(`${e.target.id || e.target.nodeName}:${e.bubbles}:${e.cancelable}:${e.isTrusted}`);
+  }, true);
+  function selectAll() {
+    selectstarts = [];
+    return document.execCommand('selectAll');
+  }
+  function reset() {
+    getSelection().removeAllRanges();
+    document.activeElement.blur();
+  }
+  // the whole body is selected. Chrome trims the range to the first and last
+  // text, so the edge elements are only partly in it.
+  function bodySelected() {
+    const s = getSelection();
+    return s.rangeCount === 1 && s.isCollapsed === false && s.containsNode($('#first'), true) && s.containsNode($('#plain'), true);
+  }
+</script>
+
+<script id="select_all_queries">
+{
+  reset();
+  testing.expectEqual(true, document.queryCommandSupported('selectAll'));
+  testing.expectEqual(true, document.queryCommandSupported('SELECTALL'));
+  // enabled with nothing focused or selected
+  testing.expectEqual(true, document.queryCommandEnabled('selectAll'));
+  testing.expectEqual(false, document.queryCommandState('selectAll'));
+  testing.expectEqual(false, document.queryCommandIndeterm('selectAll'));
+  testing.expectEqual('', document.queryCommandValue('selectAll'));
+
+  const doc = document.implementation.createHTMLDocument('');
+  testing.expectEqual(false, doc.queryCommandSupported('selectAll'));
+  testing.expectEqual(false, doc.queryCommandEnabled('selectAll'));
+  testing.expectEqual(false, doc.execCommand('selectAll'));
+}
+</script>
+
+<script id="select_all_document">
+{
+  reset();
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, bodySelected());
+
+  // a caret in plain text
+  getSelection().collapse($('#plain').firstChild, 2);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(true, bodySelected());
+
+  // a focused control without a text selection
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  document.body.appendChild(cb);
+  reset();
+  cb.focus();
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, bodySelected());
+  cb.remove();
+  reset();
+}
+</script>
+
+<script id="select_all_controls">
+{
+  reset();
+  const input = $('#text');
+  input.value = 'hello';
+  input.focus();
+  input.setSelectionRange(1, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual([0, 5], [input.selectionStart, input.selectionEnd]);
+  testing.expectEqual(['text:true:true:true'], selectstarts);
+
+  // readonly still selects
+  const ro = $('#ro');
+  ro.focus();
+  ro.setSelectionRange(1, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual([0, 2], [ro.selectionStart, ro.selectionEnd]);
+
+  const area = $('#area');
+  area.value = 'abc\ndef';
+  area.focus();
+  area.setSelectionRange(2, 2);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual([0, 7], [area.selectionStart, area.selectionEnd]);
+  testing.expectEqual(['area:true:true:true'], selectstarts);
+
+  // the focused control wins over a selection elsewhere
+  const host = $('#host');
+  host.innerHTML = 'abc';
+  getSelection().collapse(host.firstChild, 1);
+  input.focus();
+  input.setSelectionRange(1, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual([0, 5], [input.selectionStart, input.selectionEnd]);
+  testing.expectEqual(['text:true:true:true'], selectstarts);
+  reset();
+}
+</script>
+
+<script id="select_all_contenteditable">
+{
+  reset();
+  const host = $('#host');
+  host.innerHTML = 'ab<b>cd</b><div id="inner">ef</div>';
+  getSelection().collapse(host.querySelector('b').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  testing.expectEqual('abcdef', getSelection().toString().replace(/\s/g, ''));
+  testing.expectEqual(false, getSelection().containsNode($('#plain'), true));
+
+  // the outermost host
+  getSelection().collapse($('#inner').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  testing.expectEqual('abcdef', getSelection().toString().replace(/\s/g, ''));
+
+  // a non-editable island isn't in the host
+  host.innerHTML = 'ab<span contenteditable=false>xy</span>';
+  getSelection().collapse(host.querySelector('span').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, bodySelected());
+
+  // with no selection, the focused host
+  reset();
+  host.innerHTML = 'abc';
+  host.focus();
+  getSelection().removeAllRanges();
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  testing.expectEqual('abc', getSelection().toString());
+
+  // a selection outside it wins over focus
+  host.focus();
+  getSelection().collapse($('#plain').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, bodySelected());
+
+  // a selection crossing the host: the anchor's host, else the start's
+  reset();
+  getSelection().setBaseAndExtent(host.firstChild, 1, $('#plain').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  testing.expectEqual('abc', getSelection().toString());
+  getSelection().setBaseAndExtent(host.firstChild, 1, $('#first').firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  getSelection().setBaseAndExtent($('#plain').firstChild, 1, host.firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['host:true:true:true'], selectstarts);
+  getSelection().setBaseAndExtent($('#first').firstChild, 1, host.firstChild, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, bodySelected());
+  reset();
+}
+</script>
+
+<script id="select_all_canceled">
+{
+  reset();
+  const cancel = e => e.preventDefault();
+  document.addEventListener('selectstart', cancel);
+
+  getSelection().collapse($('#plain').firstChild, 2);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(['BODY:true:true:true'], selectstarts);
+  testing.expectEqual(true, getSelection().isCollapsed);
+  testing.expectEqual(2, getSelection().anchorOffset);
+
+  const input = $('#text');
+  input.focus();
+  input.setSelectionRange(1, 1);
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual([1, 1], [input.selectionStart, input.selectionEnd]);
+
+  document.removeEventListener('selectstart', cancel);
+  reset();
+}
+</script>
+
+<script id="select_all_nested">
+{
+  reset();
+  let nested = null;
+  document.addEventListener('selectstart', () => { nested = document.execCommand('selectAll'); }, {once: true});
+  testing.expectEqual(true, selectAll());
+  testing.expectEqual(false, nested);
+  testing.expectEqual(true, bodySelected());
+  reset();
+}
+</script>
+
+<script id="select_all_select_event" type=module>
+{
+  // Chrome fires select before execCommand returns; we queue it, as select() does
+  const state = await testing.async();
+  const input = document.createElement('input');
+  input.value = 'hey';
+  document.body.appendChild(input);
+  input.focus();
+  input.addEventListener('select', e => state.resolve([e.target === input, input.selectionStart, input.selectionEnd]), {once: true});
+  document.execCommand('selectAll');
+  await state.done(res => {
+    testing.expectEqual([true, 0, 3], res);
+    input.remove();
+  });
+}
+</script>
+
+<script>
+  function lineBreak() {
+    events = [];
+    return document.execCommand('insertLineBreak');
+  }
+</script>
+
+<script id="line_break_nothing_editable">
+{
+  document.activeElement.blur();
+  getSelection().removeAllRanges();
+  testing.expectEqual(true, document.queryCommandSupported('insertLineBreak'));
+  testing.expectEqual(false, document.queryCommandEnabled('insertLineBreak'));
+  testing.expectEqual(false, lineBreak());
+  getSelection().selectAllChildren($('#plain'));
+  testing.expectEqual(false, lineBreak());
+  testing.expectEqual('plain', $('#plain').innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="line_break_textarea">
+{
+  const area = $('#area');
+  area.value = 'abc';
+  area.focus();
+  area.setSelectionRange(2, 2);
+  testing.expectEqual(true, lineBreak());
+  testing.expectEqual('ab\nc', area.value);
+  testing.expectEqual([3, 3], [area.selectionStart, area.selectionEnd]);
+  testing.expectEqual(['input:area:insertLineBreak:null'], events);
+
+  area.setSelectionRange(0, 2);
+  testing.expectEqual(true, lineBreak());
+  testing.expectEqual('\n\nc', area.value);
+  testing.expectEqual(1, area.selectionStart);
+
+  area.readOnly = true;
+  testing.expectEqual(false, lineBreak());
+  testing.expectEqual('\n\nc', area.value);
+  testing.expectEqual([], events);
+  area.readOnly = false;
+}
+</script>
+
+<script id="line_break_input">
+{
+  // nowhere to put it in one line: succeeds, no edit, no event
+  const input = $('#text');
+  input.value = 'hello';
+  input.focus();
+  input.setSelectionRange(1, 3);
+  testing.expectEqual(true, lineBreak());
+  testing.expectEqual('hello', input.value);
+  testing.expectEqual([1, 3], [input.selectionStart, input.selectionEnd]);
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="line_break_contenteditable">
+{
+  const host = $('#host');
+  function run(html, setup, style) {
+    host.innerHTML = html;
+    host.style.whiteSpace = style ?? '';
+    host.focus();
+    setup(host);
+    const result = lineBreak();
+    return [result, host.innerHTML, caret()];
+  }
+  const at = (node, offset) => getSelection().collapse(node, offset);
+  const sel = (a, ao, f, fo) => getSelection().setBaseAndExtent(a, ao, f, fo);
+
+  testing.expectEqual([true, 'ab<br>c', '#c@0'], run('abc', h => at(h.firstChild, 2)));
+  testing.expectEqual(['input:host:insertLineBreak:null'], events);
+  testing.expectEqual([true, '<br>abc', '#abc@0'], run('abc', h => at(h.firstChild, 0)));
+  testing.expectEqual([true, '<p>ab<br>c</p>', '#c@0'], run('<p>abc</p>', h => at(h.firstChild.firstChild, 2)));
+  testing.expectEqual([true, 'a<b>b<br>c</b>d', '#c@0'], run('a<b>bc</b>d', h => at(h.childNodes[1].firstChild, 1)));
+  testing.expectEqual([true, 'a<img><br>b', '#b@0'], run('a<img>b', h => at(h, 2)));
+
+  // at the end of a paragraph, a second <br> gives the new line its height
+  testing.expectEqual([true, 'abc<br><br>', 'DIV@2'], run('abc', h => at(h.firstChild, 3)));
+  testing.expectEqual([true, '<p>abc<br><br></p>', 'P@2'], run('<p>abc</p>', h => at(h.firstChild.firstChild, 3)));
+  testing.expectEqual([true, '<ul><li>abc<br><br></li></ul>', 'LI@2'], run('<ul><li>abc</li></ul>', h => at(h.firstChild.firstChild.firstChild, 3)));
+  // not when text or a <br> follows
+  testing.expectEqual([true, '<p>a<b>bc<br></b>d</p>', '#d@0'], run('<p>a<b>bc</b>d</p>', h => at(h.firstChild.childNodes[1].firstChild, 2)));
+  testing.expectEqual([true, 'abc<br><br>def', 'DIV@2'], run('abc<br>def', h => at(h.firstChild, 3)));
+
+  // replaces the selection
+  testing.expectEqual([true, 'a<br>c', '#c@0'], run('abc', h => sel(h.firstChild, 1, h.firstChild, 2)));
+  testing.expectEqual([true, '<br><br>', 'DIV@1'], run('abc', h => sel(h.firstChild, 0, h.firstChild, 3)));
+
+  // "\n" where white-space keeps it, but never in a <pre>
+  testing.expectEqual([true, 'ab\nc', '#c@0'], run('abc', h => at(h.firstChild, 2), 'pre-wrap'));
+  testing.expectEqual([true, 'ab\nc', '#c@0'], run('abc', h => at(h.firstChild, 2), 'pre-line'));
+  testing.expectEqual([true, '<pre>ab<br>c</pre>', '#c@0'], run('<pre>abc</pre>', h => at(h.firstChild.firstChild, 2)));
+
+  // a caret in a non-editable island
+  testing.expectEqual([false, 'a<span contenteditable="false">xy</span>b', '#xy@1'],
+    run('a<span contenteditable=false>xy</span>b', h => at(h.childNodes[1].firstChild, 1)));
+  testing.expectEqual([], events);
+
+  host.style.whiteSpace = '';
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="line_break_spaces">
+{
+  // a space starting the new line would collapse: a no-break one, as in
+  // Chrome; the one ending the line before stays
+  const host = $('#host');
+  function run(html, offset) {
+    host.innerHTML = html;
+    host.focus();
+    getSelection().collapse(host.firstChild.firstChild, offset);
+    const result = lineBreak();
+    return [result, host.innerHTML, caret()];
+  }
+  testing.expectEqual([true, '<p>a<br>&nbsp;b</p>', '#\u00a0b@0'], run('<p>a b</p>', 1));
+  testing.expectEqual([true, '<p>a<br>&nbsp;b</p>', '#\u00a0b@0'], run('<p>a  b</p>', 1));
+  testing.expectEqual([true, '<p>a <br>b</p>', '#b@0'], run('<p>a b</p>', 2));
+  testing.expectEqual([true, '<p>a&nbsp;<br>b</p>', '#b@0'], run('<p>a&nbsp;b</p>', 2));
+  testing.expectEqual([true, '<p>a&nbsp;b<br>c&nbsp;d</p>', '#c\u00a0d@0'], run('<p>a&nbsp;bc&nbsp;d</p>', 3));
+  // Chrome: <br>&nbsp;a and a <br>&nbsp;b, a space that didn't show does
+  testing.diverges('a hidden space stays hidden', () => {
+    testing.expectEqual([true, '<p><br> a</p>', '# a@0'], run('<p> a</p>', 0));
+    testing.expectEqual([true, '<p>a <br> b</p>', '# b@0'], run('<p>a  b</p>', 2));
+  });
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="line_break_unfocused_host">
+{
+  // the selection is enough
+  const host = $('#host');
+  host.innerHTML = '<p>abc</p>';
+  document.activeElement.blur();
+  getSelection().collapse(host.firstChild.firstChild, 1);
+  testing.expectEqual(true, lineBreak());
+  testing.expectEqual('<p>a<br>bc</p>', host.innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="line_break_nested">
+{
+  const area = $('#area');
+  area.value = 'ab';
+  area.focus();
+  area.setSelectionRange(1, 1);
+  let nested = null;
+  area.addEventListener('input', () => { nested = document.execCommand('insertLineBreak'); }, {once: true});
+  testing.expectEqual(true, lineBreak());
+  testing.expectEqual(false, nested);
+  testing.expectEqual('a\nb', area.value);
+}
+</script>
+
+<script id="line_break_not_yet_supported">
+{
+  const host = $('#host');
+  host.innerHTML = '<p>abc</p><p>def</p>';
+  host.focus();
+  getSelection().setBaseAndExtent(host.firstChild.firstChild, 1, host.lastChild.firstChild, 2);
+  // Chrome: <p>a<br>f</p>
+  testing.diverges('no block merging', () => {
+    testing.expectEqual(false, lineBreak());
+    testing.expectEqual('<p>abc</p><p>def</p>', host.innerHTML);
+  });
+
+  // Chrome: true, value unchanged, no event
+  const area = $('#area');
+  area.value = 'abc';
+  area.maxLength = 3;
+  area.focus();
+  area.setSelectionRange(1, 1);
+  testing.diverges('maxlength not enforced', () => {
+    lineBreak();
+    testing.expectEqual('a\nbc', area.value);
+  });
+  area.removeAttribute('maxlength');
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script>
+  function paragraph() {
+    events = [];
+    return document.execCommand('insertParagraph');
+  }
+  // [result, host's html, caret] for insertParagraph with the caret at
+  // `at` (child indexes from the host, then the offset) or the selection to `to`
+  function splitIn(html, at, to, opts) {
+    const host = opts?.host ?? $('#host');
+    host.innerHTML = html;
+    host.style.whiteSpace = opts?.style ?? '';
+    host.focus();
+    const nodeAt = path => path.slice(0, -1).reduce((n, i) => n.childNodes[i], host);
+    if (to) {
+      getSelection().setBaseAndExtent(nodeAt(at), at.at(-1), nodeAt(to), to.at(-1));
+    } else {
+      getSelection().collapse(nodeAt(at), at.at(-1));
+    }
+    const result = paragraph();
+    return [result, host.innerHTML, caret()];
+  }
+  const split = (html, ...at) => splitIn(html, at);
+</script>
+
+<script id="paragraph_nothing_editable">
+{
+  document.activeElement.blur();
+  getSelection().removeAllRanges();
+  testing.expectEqual(true, document.queryCommandSupported('insertParagraph'));
+  testing.expectEqual(false, document.queryCommandEnabled('insertParagraph'));
+  testing.expectEqual(false, document.queryCommandState('insertParagraph'));
+  testing.expectEqual('', document.queryCommandValue('insertParagraph'));
+  testing.expectEqual(false, paragraph());
+  // a focused host with no selection
+  $('#host').innerHTML = '<p>abc</p>';
+  $('#host').focus();
+  getSelection().removeAllRanges();
+  testing.expectEqual(false, paragraph());
+  testing.expectEqual('<p>abc</p>', $('#host').innerHTML);
+  testing.expectEqual(false, document.implementation.createHTMLDocument('').queryCommandSupported('insertParagraph'));
+}
+</script>
+
+<script id="paragraph_controls">
+{
+  const area = $('#area');
+  area.value = 'abc';
+  area.focus();
+  area.setSelectionRange(1, 1);
+  testing.expectEqual(true, paragraph());
+  testing.expectEqual('a\nbc', area.value);
+  testing.expectEqual([2, 2], [area.selectionStart, area.selectionEnd]);
+  testing.expectEqual(['input:area:insertParagraph:null'], events);
+  area.setSelectionRange(2, 3);
+  testing.expectEqual(true, paragraph());
+  testing.expectEqual('a\n\nc', area.value);
+
+  area.readOnly = true;
+  testing.expectEqual(false, paragraph());
+  testing.expectEqual([], events);
+  area.readOnly = false;
+
+  // nowhere to put it in one line: succeeds, no edit, no event
+  const input = $('#text');
+  input.value = 'hello';
+  input.focus();
+  input.setSelectionRange(1, 3);
+  testing.expectEqual(true, document.queryCommandEnabled('insertParagraph'));
+  testing.expectEqual(true, paragraph());
+  testing.expectEqual('hello', input.value);
+  testing.expectEqual([1, 3], [input.selectionStart, input.selectionEnd]);
+  testing.expectEqual([], events);
+}
+</script>
+
+<script id="paragraph_split">
+{
+  testing.expectEqual([true, '<p>a</p><p>bc</p>', '#bc@0'], split('<p>abc</p>', 0, 0, 1));
+  testing.expectEqual(['input:host:insertParagraph:null'], events);
+  testing.expectEqual(true, document.queryCommandEnabled('insertParagraph'));
+
+  // the block is cloned, attributes and all
+  testing.expectEqual([true, '<p id="x" class="y">a</p><p id="x" class="y">bc</p>', '#bc@0'], split('<p id=x class=y>abc</p>', 0, 0, 1));
+  testing.expectEqual([true, '<div>a</div><div>bc</div>', '#bc@0'], split('<div>abc</div>', 0, 0, 1));
+  testing.expectEqual([true, '<h1>a</h1><h1>bc</h1>', '#bc@0'], split('<h1>abc</h1>', 0, 0, 1));
+  testing.expectEqual([true, '<ul><li>a</li><li>bc</li></ul>', '#bc@0'], split('<ul><li>abc</li></ul>', 0, 0, 0, 1));
+  testing.expectEqual([true, '<blockquote>a</blockquote><blockquote>bc</blockquote>', '#bc@0'], split('<blockquote>abc</blockquote>', 0, 0, 1));
+  testing.expectEqual([true, '<blockquote><p>a</p><p>bc</p></blockquote>', '#bc@0'], split('<blockquote><p>abc</p></blockquote>', 0, 0, 0, 1));
+  testing.expectEqual([true, '<span style="display:block">a</span><span style="display:block">bc</span>', '#bc@0'],
+    split('<span style="display:block">abc</span>', 0, 0, 1));
+  testing.expectEqual([true, '<table><tbody><tr><td><p>a</p><p>bc</p></td></tr></tbody></table>', '#bc@0'],
+    split('<table><tbody><tr><td><p>abc</p></td></tr></tbody></table>', 0, 0, 0, 0, 0, 0, 1));
+
+  // everything after the caret goes, blocks and line breaks included
+  testing.expectEqual([true, '<div>a</div><div>b<p>cd</p></div>', '#b@0'], split('<div>ab<p>cd</p></div>', 0, 0, 1));
+  testing.expectEqual([true, '<p>ab<br>c</p><p>d</p>', '#d@0'], split('<p>ab<br>cd</p>', 0, 2, 1));
+  testing.expectEqual([true, '<p>ab</p><p><br>cd</p>', 'P@0'], split('<p>ab<br>cd</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>a<img></p><p>b</p>', '#b@0'], split('<p>a<img>b</p>', 0, 2));
+
+  // a line that would be left with nothing gets a <br>
+  testing.expectEqual([true, '<p>ab<br><br></p><p>cd</p>', '#cd@0'], split('<p>ab<br>cd</p>', 0, 2, 0));
+  testing.expectEqual([true, '<div>ab</div><div><br><p>cd</p></div>', 'DIV@0'], split('<div>ab<p>cd</p></div>', 0, 0, 2));
+  testing.expectEqual([true, '<ul><li>abc</li><li><br><ul><li>x</li></ul></li></ul>', 'LI@0'],
+    split('<ul><li>abc<ul><li>x</li></ul></li></ul>', 0, 0, 0, 3));
+
+  // whitespace around the block stays
+  testing.expectEqual([true, '\n<p>a</p><p>bc</p>\n', '#bc@0'], split('\n<p>abc</p>\n', 1, 0, 1));
+}
+</script>
+
+<script id="paragraph_inline">
+{
+  // the inline elements around the caret are split too, empty halves dropped
+  testing.expectEqual([true, '<p>a<b>b</b></p><p><b>c</b>d</p>', '#c@0'], split('<p>a<b>bc</b>d</p>', 0, 1, 0, 1));
+  testing.expectEqual([true, '<p>a<b>b<i>c</i></b></p><p><b><i>d</i>e</b>f</p>', '#d@0'], split('<p>a<b>b<i>cd</i>e</b>f</p>', 0, 1, 1, 0, 1));
+  testing.expectEqual([true, '<p>a<b>bc</b></p><p>d</p>', '#d@0'], split('<p>a<b>bc</b>d</p>', 0, 1, 0, 2));
+  testing.expectEqual([true, '<p>a</p><p><b>bc</b>d</p>', '#bc@0'], split('<p>a<b>bc</b>d</p>', 0, 1));
+
+  // the new empty line keeps the formatting
+  testing.expectEqual([true, '<p>a<b>bc</b></p><p><b><br></b></p>', 'B@0'], split('<p>a<b>bc</b></p>', 0, 1, 0, 2));
+  testing.expectEqual([true, '<p>a<b>bc</b></p><p><b><br></b></p>', 'B@0'], split('<p>a<b>bc</b></p>', 0, 2));
+  testing.expectEqual([true, '<p><b><br></b></p><p><b>bc</b>d</p>', '#bc@0'], split('<p><b>bc</b>d</p>', 0, 0, 0, 0));
+  testing.expectEqual([true, '<p><b><br></b></p><p><b>bc</b>d</p>', '#bc@0'], split('<p><b>bc</b>d</p>', 0, 0));
+  testing.expectEqual([true, '<h1><b>abc</b></h1><div><b><br></b></div>', 'B@0'], split('<h1><b>abc</b></h1>', 0, 0, 0, 3));
+  testing.expectEqual([true, '<ul><li><b>abc</b></li><li><b><br></b></li></ul>', 'B@0'], split('<ul><li><b>abc</b></li></ul>', 0, 0, 0, 0, 3));
+}
+</script>
+
+<script id="paragraph_edges">
+{
+  // at the end: a new empty block, the caret in it
+  testing.expectEqual([true, '<p>abc</p><p><br></p>', 'P@0'], split('<p>abc</p>', 0, 0, 3));
+  testing.expectEqual([true, '<div>abc</div><div><br></div>', 'DIV@0'], split('<div>abc</div>', 0, 0, 3));
+  testing.expectEqual([true, '<ul><li>abc</li><li><br></li></ul>', 'LI@0'], split('<ul><li>abc</li></ul>', 0, 0, 0, 3));
+  testing.expectEqual([true, '<blockquote>abc</blockquote><blockquote><br></blockquote>', 'BLOCKQUOTE@0'], split('<blockquote>abc</blockquote>', 0, 0, 3));
+  testing.expectEqual([true, '<p><br></p><p><br></p>', 'P@0'], split('<p><br></p>', 0, 0));
+  // a caret in a <br> is before it
+  testing.expectEqual([true, '<div><br></div><div><br></div>', 'DIV@0'], split('<div><br></div>', 0, 0, 0));
+  testing.expectEqual([true, '<h1><br></h1><div><br></div>', 'DIV@0'], split('<h1><br></h1>', 0, 0, 0));
+  testing.expectEqual([true, '<p>ab<br></p><p><br></p>', 'P@0'], split('<p>ab<br></p>', 0, 1, 0));
+  testing.expectEqual([true, '\n<p>abc</p><p><br></p>\n', 'P@0'], split('\n<p>abc</p>\n', 1, 0, 3));
+  // a <br> ending the block only holds its line open
+  testing.expectEqual([true, '<p>ab<br></p><p><br></p>', 'P@0'], split('<p>ab<br></p>', 0, 0, 2));
+  // a heading continues with the separator element
+  testing.expectEqual([true, '<h1>abc</h1><div><br></div>', 'DIV@0'], split('<h1>abc</h1>', 0, 0, 3));
+
+  // at the start: a new empty block before, the caret stays
+  testing.expectEqual([true, '<p><br></p><p>abc</p>', '#abc@0'], split('<p>abc</p>', 0, 0, 0));
+  testing.expectEqual([true, '<h1><br></h1><h1>abc</h1>', '#abc@0'], split('<h1>abc</h1>', 0, 0, 0));
+  testing.expectEqual([true, '<ul><li><br></li><li>abc</li></ul>', '#abc@0'], split('<ul><li>abc</li></ul>', 0, 0, 0, 0));
+
+  // a caret between blocks goes into one
+  testing.expectEqual([true, '<p><br></p><p>a</p><p>b</p>', '#a@0'], split('<p>a</p><p>b</p>', 0));
+  testing.expectEqual([true, '<p>a</p><p><br></p><p>b</p>', '#b@0'], split('<p>a</p><p>b</p>', 1));
+  testing.expectEqual([true, '<p>a</p><p>b</p><p><br></p>', 'P@0'], split('<p>a</p><p>b</p>', 2));
+}
+</script>
+
+<script id="paragraph_host_text">
+{
+  // text right in the host: the rest of it goes in the separator element
+  testing.expectEqual([true, 'a<div>bc</div>', '#bc@0'], split('abc', 0, 1));
+  testing.expectEqual([true, 'a<div>b<br>cd</div>', '#b@0'], split('ab<br>cd', 0, 1));
+  testing.expectEqual([true, 'ab<br>c<div>d</div>', '#d@0'], split('ab<br>cd', 2, 1));
+  testing.expectEqual([true, 'ab<div><br>cd</div>', 'DIV@0'], split('ab<br>cd', 0, 2));
+  testing.expectEqual([true, 'ab<br><br><div>cd</div>', '#cd@0'], split('ab<br>cd', 2, 0));
+  testing.expectEqual([true, 'a<div>bc<p>def</p></div>', '#bc@0'], split('abc<p>def</p>', 0, 1));
+  testing.expectEqual([true, 'abc<div><br><p>def</p></div>', 'DIV@0'], split('abc<p>def</p>', 0, 3));
+  testing.expectEqual([true, 'abc<div><br><p>def</p></div>', 'DIV@0'], split('abc<p>def</p>', 1));
+  testing.expectEqual([true, '<p>abc</p>d<div>ef</div>', '#ef@0'], split('<p>abc</p>def', 1, 1));
+  testing.expectEqual([true, 'a<b>b</b><div><b>c</b>d</div>', '#c@0'], split('a<b>bc</b>d', 1, 0, 1));
+  testing.expectEqual([true, '<b>bc</b><div>d</div>', '#d@0'], split('<b>bc</b>d', 0, 0, 2));
+  testing.expectEqual([true, '<span>a</span><div><span>bc</span></div>', '#bc@0'], split('<span>abc</span>', 0, 0, 1));
+  testing.expectEqual([true, 'a<div>bc</div>', '#bc@0'], splitIn('abc', [0, 1], null, {style: 'pre-wrap'}));
+
+  // at the end and the start
+  testing.expectEqual([true, 'abc<div><br></div>', 'DIV@0'], split('abc', 0, 3));
+  testing.expectEqual([true, 'abc\n<div><br></div>', 'DIV@0'], split('abc\n', 0, 3));
+  testing.expectEqual([true, 'ab<br><div><br></div>', 'DIV@0'], split('ab<br>', 0, 2));
+  testing.expectEqual([true, '<br><div><br></div>', 'DIV@0'], split('<br>', 0));
+  testing.expectEqual([true, 'a<b>bc</b><div><b><br></b></div>', 'B@0'], split('a<b>bc</b>', 1, 0, 2));
+  testing.expectEqual([true, '<div><br></div>abc', '#abc@0'], split('abc', 0, 0));
+  testing.expectEqual([true, '<p>abc</p><div><br></div>def', '#def@0'], split('<p>abc</p>def', 1, 0));
+  testing.expectEqual([true, '<div><b><br></b></div><b>bc</b>d', '#bc@0'], split('<b>bc</b>d', 0, 0, 0));
+  // an empty host gets two lines
+  testing.expectEqual([true, '<div><br></div><div><br></div>', 'DIV@0'], split('', 0));
+}
+</script>
+
+<script id="paragraph_separator">
+{
+  document.execCommand('defaultParagraphSeparator', false, 'p');
+  testing.expectEqual([true, 'a<p>bc</p>', '#bc@0'], split('abc', 0, 1));
+  testing.expectEqual([true, '<h2>abc</h2><p><br></p>', 'P@0'], split('<h2>abc</h2>', 0, 0, 3));
+  // a clone otherwise
+  testing.expectEqual([true, '<div>abc</div><div><br></div>', 'DIV@0'], split('<div>abc</div>', 0, 0, 3));
+  testing.expectEqual([true, '<ul><li>a</li></ul><p><br></p>', 'P@0'], split('<ul><li>a</li><li><br></li></ul>', 0, 1, 0));
+  document.execCommand('defaultParagraphSeparator', false, 'div');
+}
+</script>
+
+<script id="paragraph_spaces">
+{
+  // a space at the split would collapse away
+  testing.expectEqual([true, '<p>ab&nbsp;</p><p>cd</p>', '#cd@0'], split('<p>ab cd</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>ab</p><p>&nbsp;cd</p>', '# cd@0'], split('<p>ab cd</p>', 0, 0, 2));
+  testing.expectEqual([true, '<p>ab&nbsp;</p><p>&nbsp;cd</p>', '# cd@0'], split('<p>ab  cd</p>', 0, 0, 3));
+  testing.expectEqual([true, '<p>ab&nbsp;</p><p><b>cd</b></p>', '#cd@0'], split('<p>ab <b>cd</b></p>', 0, 1, 0, 0));
+  // not where white-space keeps it
+  testing.expectEqual([true, '<p style="white-space:pre-wrap">ab </p><p style="white-space:pre-wrap">cd</p>', '#cd@0'],
+    split('<p style="white-space:pre-wrap">ab cd</p>', 0, 0, 3));
+}
+</script>
+
+<script id="paragraph_list">
+{
+  // an empty item leaves the list
+  testing.expectEqual([true, '<ul><li>a</li></ul><div><br></div>', 'DIV@0'], split('<ul><li>a</li><li><br></li></ul>', 0, 1, 0));
+  testing.expectEqual([true, '<ul><li>a</li></ul><div><br></div>', 'DIV@0'], split('<ul><li>a</li><li></li></ul>', 0, 1, 0));
+  testing.expectEqual([true, '<ol><li>a</li></ol><div><br></div>', 'DIV@0'], split('<ol><li>a</li><li><br></li></ol>', 0, 1, 0));
+  testing.expectEqual([true, '<ul><li>a</li></ul><div><br></div><ul><li>b</li></ul>', 'DIV@0'],
+    split('<ul><li>a</li><li><br></li><li>b</li></ul>', 0, 1, 0));
+  testing.expectEqual([true, '<div><br></div><ul><li>b</li></ul>', 'DIV@0'], split('<ul><li><br></li><li>b</li></ul>', 0, 0, 0));
+  testing.expectEqual([true, '<div><br></div>', 'DIV@0'], split('<ul><li><br></li></ul>', 0, 0, 0));
+}
+</script>
+
+<script id="paragraph_list_item_blocks">
+{
+  // a block in a list item goes on in a new item, the rest of the item stays
+  testing.expectEqual([true, '<ul><li><p>a</p></li><li><p>bc</p></li></ul>', '#bc@0'], split('<ul><li><p>abc</p></li></ul>', 0, 0, 0, 0, 1));
+  testing.expectEqual([true, '<ul><li><p>a</p>x</li><li><p>bc</p></li></ul>', '#bc@0'], split('<ul><li><p>abc</p>x</li></ul>', 0, 0, 0, 0, 1));
+  testing.expectEqual([true, '<ul><li><p>a</p><p>def</p></li><li><p>bc</p></li></ul>', '#bc@0'],
+    split('<ul><li><p>abc</p><p>def</p></li></ul>', 0, 0, 0, 0, 1));
+  testing.expectEqual([true, '<ul><li>x<p>a</p></li><li><p>bc</p></li></ul>', '#bc@0'], split('<ul><li>x<p>abc</p></li></ul>', 0, 0, 1, 0, 1));
+  testing.expectEqual([true, '<ul><li><div><p>a</p></div></li><li><p>bc</p></li></ul>', '#bc@0'],
+    split('<ul><li><div><p>abc</p></div></li></ul>', 0, 0, 0, 0, 0, 1));
+  testing.expectEqual([true, '<ul><li><p>abc</p></li><li><p><br></p></li></ul>', 'P@0'], split('<ul><li><p>abc</p></li></ul>', 0, 0, 0, 0, 3));
+  testing.expectEqual([true, '<ul><li><p><br></p></li><li><p>abc</p></li></ul>', '#abc@0'], split('<ul><li><p>abc</p></li></ul>', 0, 0, 0, 0, 0));
+  // an item with only an empty block leaves the list
+  testing.expectEqual([true, '<ul><li>a</li></ul><div><br></div>', 'DIV@0'], split('<ul><li>a</li><li><p><br></p></li></ul>', 0, 1, 0, 0));
+  // not in a blockquote
+  testing.expectEqual([true, '<blockquote><p>a</p><p>bc</p><p>d</p></blockquote>', '#bc@0'], split('<blockquote><p>abc</p><p>d</p></blockquote>', 0, 0, 0, 1));
+}
+</script>
+
+<script id="paragraph_line_break">
+{
+  // a <pre>, a table cell, an inline host: a line break, as insertLineBreak
+  testing.expectEqual([true, '<pre>a<br>bc</pre>', '#bc@0'], split('<pre>abc</pre>', 0, 0, 1));
+  testing.expectEqual(['input:host:insertParagraph:null'], events);
+  testing.expectEqual([true, '<pre>abc<br><br></pre>', 'PRE@2'], split('<pre>abc</pre>', 0, 0, 3));
+  testing.expectEqual([true, '<table><tbody><tr><td>a<br>bc</td></tr></tbody></table>', '#bc@0'],
+    split('<table><tbody><tr><td>abc</td></tr></tbody></table>', 0, 0, 0, 0, 0, 1));
+  testing.expectEqual([true, '<table><tbody><tr><td>abc<br><br></td></tr></tbody></table>', 'TD@2'],
+    split('<table><tbody><tr><td>abc</td></tr></tbody></table>', 0, 0, 0, 0, 0, 3));
+  testing.expectEqual([true, '<table><tbody><tr><td>ab<br><br></td><td>cd</td></tr></tbody></table>', 'TD@2'],
+    split('<table><tbody><tr><td>ab</td><td>cd</td></tr></tbody></table>', 0, 0, 0, 0, 0, 2));
+  testing.expectEqual([true, '<table><tbody><tr><td>ab<b>c<br><br></b></td></tr></tbody></table>', 'B@2'],
+    split('<table><tbody><tr><td>ab<b>c</b></td></tr></tbody></table>', 0, 0, 0, 0, 1, 0, 1));
+
+  const span = document.createElement('span');
+  span.id = 'shost';
+  span.contentEditable = true;
+  document.body.appendChild(span);
+  testing.expectEqual([true, 'a<br>bc', '#bc@0'], splitIn('abc', [0, 1], null, {host: span}));
+  testing.expectEqual(['input:shost:insertParagraph:null'], events);
+  testing.expectEqual([true, 'abc<br><br>', 'SPAN@2'], splitIn('abc', [0, 3], null, {host: span}));
+  span.remove();
+}
+</script>
+
+<script id="paragraph_selection">
+{
+  // replaced, on one line
+  testing.expectEqual([true, '<p>a</p><p>d</p>', '#d@0'], splitIn('<p>abcd</p>', [0, 0, 1], [0, 0, 3]));
+  testing.expectEqual([true, '<p><br></p><p><br></p>', 'P@0'], splitIn('<p>abcd</p>', [0, 0, 0], [0, 0, 4]));
+  testing.expectEqual([true, '<p><b><br></b></p><p><b>c</b>d</p>', '#c@0'], splitIn('<p>a<b>bc</b>d</p>', [0, 0, 0], [0, 1, 0, 1]));
+  testing.expectEqual([true, '<p>a<b>b</b></p><p><b><br></b></p>', 'B@0'], splitIn('<p>a<b>bc</b>d</p>', [0, 1, 0, 1], [0, 2, 1]));
+
+  // across blocks: the blocks merge, then split
+  testing.expectEqual([true, '<p>a</p><p>f</p>', '#f@0'], splitIn('<p>abc</p><p>def</p>', [0, 0, 1], [1, 0, 2]));
+  testing.expectEqual([true, '<p>a</p><p>f</p>', '#f@0'], splitIn('<p>abc</p><p>x</p><p>def</p>', [0, 0, 1], [2, 0, 2]));
+  testing.expectEqual([true, '<h1>a</h1><h1>f</h1>', '#f@0'], splitIn('<h1>abc</h1><p>def</p>', [0, 0, 1], [1, 0, 2]));
+  testing.expectEqual([true, '<p>a<b>b</b></p><p><i>e</i>f</p>', '#e@0'], splitIn('<p>a<b>bc</b></p><p><i>de</i>f</p>', [0, 1, 0, 1], [1, 0, 0, 1]));
+  testing.expectEqual([true, '<ul><li>a</li><li>f</li></ul>', '#f@0'], splitIn('<ul><li>abc</li><li>def</li></ul>', [0, 0, 0, 1], [0, 1, 0, 2]));
+  testing.expectEqual([true, 'a<div>f</div>', '#f@0'], splitIn('abc<p>def</p>', [0, 1], [1, 0, 2]));
+  testing.expectEqual([true, '<p><br></p><p>f</p>', '#f@0'], splitIn('<p>abc</p><p>def</p>', [0, 0, 0], [1, 0, 2]));
+  testing.expectEqual([true, '<p><br></p><p><br></p>', 'P@0'], splitIn('<p>abc</p><p>def</p>', [0, 0, 0], [1, 0, 3]));
+  testing.expectEqual([true, '<p>a</p><p><br></p>', 'P@0'], splitIn('<p>abc</p><p>def</p>', [0, 0, 1], [1, 0, 3]));
+}
+</script>
+
+<script id="paragraph_refused">
+{
+  // a caret in a non-editable island
+  testing.expectEqual([false, 'a<span contenteditable="false">xy</span>b', '#xy@1'],
+    split('a<span contenteditable=false>xy</span>b', 1, 0, 1));
+  testing.expectEqual([], events);
+  testing.expectEqual(false, document.queryCommandEnabled('insertParagraph'));
+}
+</script>
+
+<script id="paragraph_unfocused_host">
+{
+  // the selection is enough
+  const host = $('#host');
+  host.innerHTML = '<p>abc</p>';
+  document.activeElement.blur();
+  getSelection().collapse(host.firstChild.firstChild, 1);
+  testing.expectEqual(true, paragraph());
+  testing.expectEqual('<p>a</p><p>bc</p>', host.innerHTML);
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="paragraph_nested">
+{
+  const host = $('#host');
+  host.innerHTML = '<p>abc</p>';
+  host.focus();
+  getSelection().collapse(host.firstChild.firstChild, 1);
+  let nested = null;
+  host.addEventListener('input', () => { nested = document.execCommand('insertParagraph'); }, {once: true});
+  testing.expectEqual(true, paragraph());
+  testing.expectEqual(false, nested);
+  testing.expectEqual('<p>a</p><p>bc</p>', host.innerHTML);
+}
+</script>
+
+<script id="paragraph_list_outdent">
+{
+  // an empty item of a list ending its outer item joins the outer list
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li></ul>', 'LI@0'], split('<ul><li>a<ul><li><br></li></ul></li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual(['input:host:insertParagraph:null'], events);
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li></ul>', 'LI@0'], split('<ul><li>a<ul><li></li></ul></li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li></ul>', 'LI@0'], split('<ul><li>a<ol><li><br></li></ol></li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li></ul>', 'LI@0'], split('<ul><li>a<ul><li><p><br></p></li></ul></li></ul>', 0, 0, 1, 0, 0, 0));
+  testing.expectEqual([true, '<ul><li class="k">a</li><li><br></li></ul>', 'LI@0'], split('<ul><li class=k>a<ul><li><br></li></ul></li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li><li>c</li></ul>', 'LI@0'], split('<ul><li>a<ul><li><br></li></ul></li><li>c</li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a\n</li><li><br></li>\n</ul>', 'LI@0'], split('<ul><li>a\n<ul>\n<li><br></li>\n</ul>\n</li></ul>', 0, 0, 1, 1, 0));
+  testing.expectEqual([true, '<ul><li>a<ul><li>b</li><li><br></li></ul></li></ul>', 'LI@0'],
+    split('<ul><li>a<ul><li>b<ul><li><br></li></ul></li></ul></li></ul>', 0, 0, 1, 0, 1, 0, 0));
+
+  // the nested list split around it
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li><ul><li>b</li></ul></ul>', 'LI@0'],
+    split('<ul><li>a<ul><li><br></li><li>b</li></ul></li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a</li><ul><li>x</li></ul><li><br></li></ul>', 'LI@0'],
+    split('<ul><li>a<ul><li>x</li><li><br></li></ul></li></ul>', 0, 0, 1, 1, 0));
+  testing.expectEqual([true, '<ul><li>a</li><ul><li>x</li></ul><li><br></li><ul><li>y</li></ul></ul>', 'LI@0'],
+    split('<ul><li>a<ul><li>x</li><li><br></li><li>y</li></ul></li></ul>', 0, 0, 1, 1, 0));
+
+  // a list right in a list
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li></ul>', 'LI@0'], split('<ul><li>a</li><ul><li><br></li></ul></ul>', 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li>a</li><li><br></li><ul><li>b</li></ul><li>c</li></ul>', 'LI@0'],
+    split('<ul><li>a</li><ul><li><br></li><li>b</li></ul><li>c</li></ul>', 0, 1, 0, 0));
+
+  // with more of the outer item after it: a line in the outer item
+  testing.expectEqual([true, '<ul><li>a<div><br></div>z</li></ul>', 'DIV@0'], split('<ul><li>a<ul><li><br></li></ul>z</li></ul>', 0, 0, 1, 0, 0));
+  testing.expectEqual([true, '<ul><li><div><br></div>z</li></ul>', 'DIV@0'], split('<ul><li><ul><li><br></li></ul>z</li></ul>', 0, 0, 0, 0, 0));
+  getSelection().removeAllRanges();
+}
+</script>
+
+<script id="command_required">
+{
+  testing.expectError('TypeError', () => document.execCommand());
+  testing.expectError('TypeError', () => document.queryCommandSupported());
+}
+</script>

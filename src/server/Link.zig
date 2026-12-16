@@ -21,13 +21,15 @@ const lp = @import("lightpanda");
 
 const App = @import("../App.zig");
 const Inbox = @import("../Inbox.zig");
-const ArenaPool = @import("../ArenaPool.zig");
 const sys_net = @import("../sys/net.zig");
+const ArenaPool = @import("../ArenaPool.zig");
+const repeat = @import("../string.zig").repeat;
 
 const WS = @import("WS.zig");
 const CDP = @import("cdp/CDP.zig");
+const BiDi = @import("bidi/BiDi.zig");
 const Driver = @import("Driver.zig");
-const repeat = @import("../string.zig").repeat;
+const json_input = @import("json_input.zig");
 
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
@@ -62,6 +64,9 @@ send_depth: u32,
 send_timeout_ms: i32,
 max_inbox_backlog: usize,
 peer_closed: bool,
+// A connection that joined another connection's browser (sharedbrowser).
+// It doesn't own that browser: its close doesn't take it down.
+guest: bool = false,
 
 pub fn init(
     self: *Link,
@@ -158,6 +163,13 @@ pub fn send(self: *Link, data: []const u8) !void {
                 // or we hit our send timeout
                 var fds = [_]posix.pollfd{.{ .fd = socket, .events = posix.POLL.OUT, .revents = 0 }};
                 if ((try posix.poll(&fds, self.send_timeout_ms)) == 0) {
+                    if (self.guest) {
+                        // Is the guest stuck? Should we block everything for it?
+                        // For now, we close it, as the safest option to keep
+                        // the primary connection responding.
+                        self.peer_closed = true;
+                        sys_net.shutdown(self.socket, .recv) catch {};
+                    }
                     return error.Timeout;
                 }
                 continue;
@@ -297,11 +309,15 @@ fn handleMessage(self: *Link, msg: WS.Message, pushed: *bool) !bool {
         .ping => {
             const arena = try self.arena_pool.acquire(.tiny, "ws ping");
             errdefer arena.release();
-            self.inbox.push(arena, .{ .ping = try arena.dupe(u8, msg.data) });
+            self.inbox.push(arena, .{ .ping = .{ .link = self, .body = try arena.dupe(u8, msg.data) } });
             pushed.* = true;
             return true;
         },
         .close => {
+            if (self.guest) {
+                // answered once the loop drops it (CDP.removeGuest)
+                return true;
+            }
             const arena = try self.arena_pool.acquire(.tiny, "ws close");
             self.inbox.push(arena, .close);
             pushed.* = true;
@@ -319,13 +335,14 @@ fn pushCdp(self: *Link, bytes: []const u8, pushed: *bool) !bool {
     const arena = try self.arena_pool.acquire(bytes.len, "cdp data");
     errdefer arena.release();
 
-    const raw = try arena.dupe(u8, bytes);
-    const input = std.json.parseFromSliceLeaky(
-        CDP.InputMessage,
-        arena.allocator(),
-        raw,
-        .{ .ignore_unknown_fields = true },
-    ) catch {
+    var raw: []const u8 = try arena.dupe(u8, bytes);
+    const input = json_input.parseLeaky(CDP.InputMessage, arena.allocator(), &raw, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        if (self.guest) {
+            // the loop drops the guest, not the browser (errdefer releases the arena)
+            return error.InvalidJSON;
+        }
         self.inbox.push(arena, .{ .disconnect = error.InvalidJSON });
         pushed.* = true;
         return false;
@@ -334,16 +351,21 @@ fn pushCdp(self: *Link, bytes: []const u8, pushed: *bool) !bool {
     if (std.mem.eql(u8, input.method, "Page.captureScreenshot")) {
         lp.screenshot.traceCapture(.{ .request = input.id, .channel = input.sessionId, .connection = @intCast(self.socket) }, "received");
     }
-    self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input } });
+    self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input, .link = self } });
     pushed.* = true;
     return true;
 }
 
-// BiDi frames are pushed raw; the worker parses them.
+// Parse a BiDi JSON frame on the run loop, like pushCdp. Unlike CDP, a frame
+// that isn't valid JSON doesn't disconnect: it's pushed with a null input,
+// and the worker answers it with an error, as the spec says.
 fn pushBiDi(self: *Link, bytes: []const u8, pushed: *bool) !bool {
     const arena = try self.arena_pool.acquire(bytes.len, "bidi data");
     errdefer arena.release();
-    self.inbox.push(arena, .{ .bidi = try arena.dupe(u8, bytes) });
+
+    var raw: []const u8 = try arena.dupe(u8, bytes);
+    const input = try BiDi.parseInput(arena.allocator(), &raw);
+    self.inbox.push(arena, .{ .bidi = .{ .raw = raw, .input = input } });
     pushed.* = true;
     return true;
 }
@@ -466,7 +488,7 @@ test "link: stops reading once the worker's inbox backs up" {
     {
         const arena = try testing.test_app.arena_pool.acquire(link.max_inbox_backlog, "backlog test");
         const payload = try arena.allocator().alloc(u8, link.max_inbox_backlog);
-        inbox.push(arena, .{ .bidi = payload });
+        inbox.push(arena, .{ .bidi = .{ .raw = payload, .input = null } });
     }
     try testing.expectEqual(link.max_inbox_backlog, inbox.queuedBytes());
     try testing.expectError(error.InboxBacklog, link.readAvailable(1024));

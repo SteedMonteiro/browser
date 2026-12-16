@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 pub const NodeLive = @import("collections/node_live.zig").NodeLive;
+pub const NodeList = @import("collections/NodeList.zig");
 pub const ChildNodes = @import("collections/ChildNodes.zig");
 pub const DOMTokenList = @import("collections/DOMTokenList.zig");
 pub const DOMStringList = @import("collections/DOMStringList.zig");
@@ -29,19 +30,11 @@ pub const HTMLFormControlsCollection = @import("collections/HTMLFormControlsColl
 pub fn registerTypes() []const type {
     return &.{
         HTMLCollection,
-        HTMLCollection.Iterator,
         @import("collections/NodeList.zig"),
-        @import("collections/NodeList.zig").KeyIterator,
-        @import("collections/NodeList.zig").ValueIterator,
-        @import("collections/NodeList.zig").EntryIterator,
         @import("collections/HTMLAllCollection.zig"),
-        @import("collections/HTMLAllCollection.zig").Iterator,
         HTMLOptionsCollection,
         HTMLFormControlsCollection,
         RadioNodeList,
         DOMTokenList,
-        DOMTokenList.KeyIterator,
-        DOMTokenList.ValueIterator,
-        DOMTokenList.EntryIterator,
     };
 }

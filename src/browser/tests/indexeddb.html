@@ -1,5 +1,7 @@
 <!DOCTYPE html>
+<meta charset="UTF-8">
 <body>
+<meta name=lp-mode content=test>
 <script src="testing.js"></script>
 
 <!-- The bare-slice milestone: open a database, create an object store during
@@ -390,6 +392,73 @@
 }
 </script>
 
+<!-- An inactive readonly transaction: "active" is checked before "read only",
+     so writes throw TransactionInactiveError, not ReadOnlyError. -->
+<script id="readonly_inactive_order" type=module>
+{
+    const state = await testing.async();
+    const open = indexedDB.open("ro-inactive-db", 1);
+    open.onupgradeneeded = (e) => e.target.result.createObjectStore("s");
+    open.onsuccess = (e) => {
+        const store = e.target.result.transaction("s", "readonly").objectStore("s");
+        setTimeout(() => {
+            const names = [];
+            for (const fn of [() => store.put("v", "k"), () => store.add("v", "k"), () => store.clear(), () => store.delete("k")]) {
+                try { fn(); names.push(null); } catch (err) { names.push(err.name); }
+            }
+            state.resolve(names);
+        }, 0);
+    };
+    await state.done((names) => testing.expectEqual(
+        "TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError",
+        names.join(",")));
+}
+</script>
+
+<!-- Cursor checks run in spec order: transaction active, then source deleted,
+     then (continuePrimaryKey) source/direction, then got value. -->
+<script id="cursor_inactive_before_got_value" type=module>
+{
+    const state = await testing.async();
+    const open = indexedDB.open("cursor-order-db", 1);
+    open.onupgradeneeded = (e) => e.target.result.createObjectStore("s").put("v", "k");
+    open.onsuccess = (e) => {
+        const r = e.target.result.transaction("s", "readonly").objectStore("s").openKeyCursor();
+        r.onsuccess = () => {
+            r.onsuccess = null;
+            const cursor = r.result;
+            cursor.advance(1);
+            // Inactive (not finished) and got-value cleared: inactive wins.
+            setTimeout(() => {
+                try { cursor.advance(1); state.resolve(null); } catch (err) { state.resolve(err.name); }
+            }, 0);
+        };
+    };
+    await state.done((name) => testing.expectEqual("TransactionInactiveError", name));
+}
+</script>
+
+<script id="cursor_deleted_before_source" type=module>
+{
+    const state = await testing.async();
+    const open = indexedDB.open("cursor-deleted-db", 1);
+    open.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        const store = db.createObjectStore("s");
+        store.put("v", "k");
+        const r = store.openCursor();
+        r.onsuccess = () => {
+            r.onsuccess = null;
+            const cursor = r.result;
+            db.deleteObjectStore("s");
+            // An object-store cursor is also the wrong source, but deletion wins.
+            try { cursor.continuePrimaryKey("k", "k"); state.resolve(null); } catch (err) { state.resolve(err.name); }
+        };
+    };
+    await state.done((name) => testing.expectEqual("InvalidStateError", name));
+}
+</script>
+
 <!-- In-line keys: a store with a keyPath extracts the key from the value, and
      an explicit key argument is a DataError. -->
 <script id="inline_keys" type=module>
@@ -409,11 +478,16 @@
         let threw = null;
         try { store.add({ isbn: "222" }, "extra"); } catch (err) { threw = err; }
 
-        const g = store.get("111");
-        g.onsuccess = () => state.resolve({ title: g.result.title, threw: threw && threw.name });
+        // An explicit undefined key is the same as no key (Playwright's
+        // storageState restore passes one).
+        store.add({ isbn: "333", title: "C" }, undefined);
+        store.put({ isbn: "444", title: "D" }, undefined);
+
+        const g = store.getAll();
+        g.onsuccess = () => state.resolve({ titles: g.result.map((r) => r.title).join(), threw: threw && threw.name });
     };
     await state.done((got) => {
-        testing.expectEqual("A", got.title);
+        testing.expectEqual("A,C,D", got.titles);
         testing.expectEqual("DataError", got.threw);
     });
 }
@@ -448,12 +522,14 @@
         const b = store.add("second");  // key 2
         store.add("tenth", 10);         // explicit key bumps the generator
         const c = store.add("eleventh"); // key 11
-        c.onsuccess = () => state.resolve({ a: a.result, b: b.result, c: c.result });
+        const d = store.put("twelfth", undefined); // undefined = no key: key 12
+        d.onsuccess = () => state.resolve({ a: a.result, b: b.result, c: c.result, d: d.result });
     };
     await state.done((got) => {
         testing.expectEqual(1, got.a);
         testing.expectEqual(2, got.b);
         testing.expectEqual(11, got.c);
+        testing.expectEqual(12, got.d);
     });
 }
 </script>
@@ -1539,6 +1615,44 @@
 
     await state.done((data) => {
         testing.expectEqual('popup_idb_self_close', data.from);
+    });
+}
+</script>
+
+<!-- A CryptoKey is serializable: a DPoP client keeps its non-extractable key
+     pair in IndexedDB and signs with it after reading it back. -->
+<script id="crypto_key_pair" type=module>
+{
+    const state = await testing.async();
+    const subtle = crypto.subtle;
+    const es256 = { name: "ECDSA", hash: "SHA-256" };
+    const data = new Uint8Array([4, 5, 6]);
+    const pair = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    const req = indexedDB.open("keys-db", 1);
+    req.onupgradeneeded = (e) => e.target.result.createObjectStore("keys");
+    req.onsuccess = (e) => {
+        const store = e.target.result.transaction("keys", "readwrite").objectStore("keys");
+        store.put(pair, "dpop");
+        const getReq = store.get("dpop");
+        getReq.onsuccess = async () => {
+            const stored = getReq.result;
+            state.resolve({
+                privateType: stored.privateKey.type,
+                privateExtractable: stored.privateKey.extractable,
+                curve: stored.publicKey.algorithm.namedCurve,
+                signedByCopy: await subtle.verify(es256, pair.publicKey, await subtle.sign(es256, stored.privateKey, data), data),
+                verifiedByCopy: await subtle.verify(es256, stored.publicKey, await subtle.sign(es256, pair.privateKey, data), data),
+            });
+        };
+    };
+    await state.done((got) => {
+        testing.expectEqual({
+            privateType: "private",
+            privateExtractable: false,
+            curve: "P-256",
+            signedByCopy: true,
+            verifiedByCopy: true,
+        }, got);
     });
 }
 </script>

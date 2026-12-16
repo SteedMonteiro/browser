@@ -20,8 +20,9 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
+const inline_format = @import("../frame/inline_format.zig");
 
 const Range = @import("Range.zig");
 const AbstractRange = @import("AbstractRange.zig");
@@ -37,18 +38,21 @@ pub const SelectionDirection = enum { backward, forward, none };
 _rc: lp.RC = .{},
 _range: ?*Range = null,
 _direction: SelectionDirection = .none,
+// execCommand('bold') at a caret, for the text typed next. Only pending while
+// _range is flagged _has_typing_style.
+_typing_style: inline_format.TypingStyle = .initFill(null),
 
 pub const init: Selection = .{};
 
-pub fn deinit(self: *Selection, page: *Page) void {
+pub fn deinit(self: *Selection, group: *PageGroup) void {
     if (self._range) |r| {
-        r.asAbstractRange().releaseRef(page);
+        r.asAbstractRange().releaseRef(group);
         self._range = null;
     }
 }
 
-pub fn releaseRef(self: *Selection, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Selection, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *Selection) void {
@@ -120,7 +124,7 @@ fn isInTree(self: *const Selection) bool {
     return anchor_node.isConnected() and focus_node.isConnected();
 }
 
-fn getAnchorNode(self: *const Selection) ?*Node {
+pub fn getAnchorNode(self: *const Selection) ?*Node {
     const range = self._range orelse return null;
 
     const node = switch (self._direction) {
@@ -147,7 +151,7 @@ fn getDirection(self: *const Selection) []const u8 {
     return @tagName(self._direction);
 }
 
-fn getFocusNode(self: *const Selection) ?*Node {
+pub fn getFocusNode(self: *const Selection) ?*Node {
     const range = self._range orelse return null;
 
     const node = switch (self._direction) {
@@ -158,7 +162,7 @@ fn getFocusNode(self: *const Selection) ?*Node {
     return if (node.isConnected()) node else null;
 }
 
-fn getFocusOffset(self: *const Selection) u32 {
+pub fn getFocusOffset(self: *const Selection) u32 {
     const range = self._range orelse return 0;
     const focus_node = self.getFocusNode() orelse return 0;
     if (!focus_node.isConnected()) return 0;
@@ -296,7 +300,7 @@ fn deleteFromDocument(self: *Selection, frame: *Frame) !void {
     try self.dispatchSelectionChangeEvent();
 }
 
-fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void {
+pub fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void {
     const range = self._range orelse return error.InvalidState;
     const offset = _offset orelse 0;
 
@@ -671,7 +675,7 @@ fn applyModify(self: *Selection, alter: ModifyAlter, new_node: *Node, new_offset
     }
 }
 
-fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
+pub fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
     if (parent._type == .document_type) return error.InvalidNodeType;
 
     // If the node is not contained in the document, do not change the selection
@@ -690,7 +694,7 @@ fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
     try self.dispatchSelectionChangeEvent();
 }
 
-fn setBaseAndExtent(
+pub fn setBaseAndExtent(
     self: *Selection,
     anchor_node: *Node,
     anchor_offset: u32,
@@ -771,7 +775,8 @@ pub fn toString(self: *const Selection, frame: *Frame) ![]const u8 {
 
 fn setRange(self: *Selection, new_range: ?*Range, frame: *Frame) void {
     if (self._range) |existing| {
-        _ = existing.asAbstractRange().releaseRef(frame.page);
+        existing.asAbstractRange()._has_typing_style = false;
+        _ = existing.asAbstractRange().releaseRef(frame.page_group);
     }
     if (new_range) |nr| {
         nr.asAbstractRange().acquireRef();

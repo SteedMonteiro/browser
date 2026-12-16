@@ -2,9 +2,11 @@ const std = @import("std");
 
 const lp = @import("lightpanda");
 const js = lp.js;
+const log = lp.log;
 const browser_tools = lp.tools;
 const BrowserTool = browser_tools.Tool;
 
+const cli = @import("../cli.zig");
 const protocol = @import("protocol.zig");
 const Server = @import("Server.zig");
 const McpTool = protocol.Tool;
@@ -36,16 +38,26 @@ const read_only: protocol.ToolAnnotations = .{ .readOnlyHint = true, .destructiv
 fn annotations(tool: BrowserTool) protocol.ToolAnnotations {
     return switch (tool) {
         .nodeDetails, .findElement, .getUrl, .getCookies, .getEnv, .extract, .diagnostics, .capabilities, .snapshot => read_only,
+        // Changes nothing on the page, but a third-party model answers it:
+        // not closed-world, and not the same twice.
+        .classify => .{ .readOnlyHint = true, .destructiveHint = false },
         // Drains the buffer: a second call returns something else.
         .verify, .reportDiagnostic => .{ .destructiveHint = false, .openWorldHint = false },
         .consoleLogs => .{ .readOnlyHint = true, .destructiveHint = false, .openWorldHint = false },
+        // Listing is read-only, but `follow` makes a different window current.
+        .popups => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .goto, .search, .markdown, .html, .links, .tree, .interactiveElements, .structuredData, .detectForms => .{ .destructiveHint = false, .idempotentHint = true },
-        // Overwrites `path` when given.
-        .screenshot => .{ .idempotentHint = true },
+        // Overwrite `path`.
+        .screenshot, .download => .{ .idempotentHint = true },
         .waitForSelector, .waitForScript, .waitForState => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .evaluate, .click, .press => .{},
+        // Clicks a control it chooses, and `login` sends credentials.
+        .acceptCookies, .login => .{},
         .fill, .selectOption, .setChecked, .hover => .{ .destructiveHint = false, .idempotentHint = true, .openWorldHint = false },
         .scroll => .{ .destructiveHint = false, .openWorldHint = false },
+        .pageTools => read_only,
+        // Runs the site's own code, which can do anything.
+        .callPageTool => .{},
     };
 }
 
@@ -93,6 +105,17 @@ const session_id_schema = browser_tools.minify(
     \\}
 );
 
+const run_schema = browser_tools.minify(
+    \\{
+    \\  "type": "object",
+    \\  "properties": {
+    \\    "script": { "type": "string", "description": "The agent script source, as `save` writes it or `lightpanda run` takes it. Pass this or `path`." },
+    \\    "path": { "type": "string", "description": "A script file to run instead of `script`, such as one `save` wrote. Relative to the server's working directory." },
+    \\    "timeout": { "type": "integer", "description": "Optional. Milliseconds before the script is stopped and reported as an error with its output so far. At least 1; defaults to 60000." }
+    \\  }
+    \\}
+);
+
 /// MCP-only tools, absent from the agent and scripts.
 pub const extra_tools = [_]McpTool{
     .{
@@ -109,6 +132,13 @@ pub const extra_tools = [_]McpTool{
         .annotations = .{ .idempotentHint = true, .openWorldHint = false },
         .description = "Save the session as a reusable Lightpanda agent script. You hold the conversation, so synthesize the `script` yourself — `const page = new Page(); await page.goto(url);` then call the builtins you used as tools (extract, click, fill, …) as methods on `page` with the same object arguments. Keep `$LP_*` placeholders; never inline a resolved secret.\n\n" ++ browser_tools.save_synthesis_prompt ++ "\n\n" ++ browser_tools.save_script_rules,
         .inputSchema = save_schema,
+    },
+    .{
+        .name = "run",
+        .title = "Run an agent script",
+        .annotations = .{},
+        .description = "Run a Lightpanda agent script in this session, as `lightpanda run` does, and return its console output followed by the value it returns. Pass the source as `script`, or the `path` of a file `save` wrote. The script drives pages through `const page = new Page(); await page.goto(url);` and the builtins as methods on `page`; `$LP_*` placeholders are resolved. To read several URLs, make one `new Page()` per URL and `await Promise.all(pages.map((p, i) => p.goto(urls[i])))` so they load in parallel, then read each with `page.extract` or `await page.evaluate`. Pages the script opens are closed when it ends; cookies and storage stay in the session, so a login carries over to the next call. Script variables do not carry over. A thrown error, a failed step or the timeout ends the script and is reported as an error after the output so far.",
+        .inputSchema = run_schema,
     },
     .{
         .name = "session_new",
@@ -142,25 +172,66 @@ const ExtraTool = enum(u8) {
     session_new = 201,
     session_list = 202,
     session_close = 203,
-    session_observe = 204,
+    run = 204,
+    session_observe = 205,
 };
+
+pub const tool_names = blk: {
+    var names: [all_tools.len][]const u8 = undefined;
+    for (all_tools, 0..) |tool, i| names[i] = tool.name;
+    break :blk names;
+};
+
+/// Which of `all_tools` a server exposes, by index.
+pub const Enabled = std.StaticBitSet(all_tools.len);
+
+/// Parses the comma-separated names `--tools` takes. An unknown name, or
+/// no name at all, is logged here.
+pub fn parseEnabled(names: []const u8) error{InvalidArgument}!Enabled {
+    var enabled: Enabled = .empty;
+    var it = std.mem.tokenizeAny(u8, names, ", ");
+    while (it.next()) |name| {
+        const index = indexOf(name) orelse return cli.invalidChoice("--tools", "", name, &tool_names);
+        enabled.set(index);
+    }
+    if (enabled.count() == 0) {
+        log.fatal(.app, "invalid option value", .{ .arg = "--tools", .value = names, .hint = "expected tool names, see --list-tools" });
+        return error.InvalidArgument;
+    }
+    return enabled;
+}
+
+/// Writes every tool name in the format `--tools` takes.
+pub fn writeNames(writer: *std.Io.Writer) !void {
+    for (tool_names, 0..) |name, i| {
+        if (i != 0) try writer.writeByte(',');
+        try writer.writeAll(name);
+    }
+    try writer.writeByte('\n');
+}
+
+fn indexOf(name: []const u8) ?usize {
+    for (tool_names, 0..) |tool_name, i| {
+        if (std.mem.eql(u8, tool_name, name)) return i;
+    }
+    return null;
+}
 
 pub fn handleList(server: *Server, arena: std.mem.Allocator, req: protocol.Request) !void {
     const id = req.id orelse return;
     const isolated = server.active_session.session.secret_guard.isolation_mode;
-    if (!server.isObserver() and !isolated) return server.sendResult(id, .{ .tools = &all_tools });
-    var allowed: std.ArrayList(McpTool) = .empty;
-    for (all_tools) |tool| {
+    var enabled: std.ArrayList(McpTool) = try .initCapacity(arena, all_tools.len);
+    for (all_tools, 0..) |tool, i| {
+        if (!server.enabled_tools.isSet(i)) continue;
         if (isolated and (std.mem.eql(u8, tool.name, "getEnv") or std.mem.eql(u8, tool.name, "save") or std.mem.eql(u8, tool.name, "session_observe"))) continue;
-        if (!server.isObserver()) {
-            try allowed.append(arena, tool);
-            continue;
+        if (server.isObserver()) {
+            if (std.meta.stringToEnum(BrowserTool, tool.name)) |browser_tool| {
+                if (!observerAllowed(browser_tool)) continue;
+            } else if (!std.mem.eql(u8, tool.name, "session_list") and !std.mem.eql(u8, tool.name, "session_observe")) continue;
         }
-        if (std.meta.stringToEnum(BrowserTool, tool.name)) |browser_tool| {
-            if (observerAllowed(browser_tool)) try allowed.append(arena, tool);
-        } else if (std.mem.eql(u8, tool.name, "session_list") or std.mem.eql(u8, tool.name, "session_observe")) try allowed.append(arena, tool);
+        enabled.appendAssumeCapacity(tool);
     }
-    return server.sendResult(id, .{ .tools = allowed.items });
+    try server.sendResult(id, .{ .tools = enabled.items });
 }
 
 pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Request) !void {
@@ -170,6 +241,12 @@ pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
     const call_params = browser_tools.parseValue(protocol.CallParams, arena, params) catch {
         return server.sendError(id, .InvalidParams, "Invalid params");
     };
+
+    if (indexOf(call_params.name)) |index| {
+        if (!server.enabled_tools.isSet(index)) {
+            return server.sendError(id, .MethodNotFound, "Tool not enabled: the server was started with --tools and this one is not in its list");
+        }
+    }
 
     if (std.meta.stringToEnum(ExtraTool, call_params.name)) |tool| {
         const start = lp.datetime.milliTimestamp(.awake);
@@ -184,6 +261,7 @@ pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
             .session_new => handleSessionNew(server, arena, call_params.arguments),
             .session_list => handleSessionList(server, arena),
             .session_close => handleSessionClose(server, arena, call_params.arguments),
+            .run => handleRun(server, arena, call_params.arguments),
         };
         server.app.telemetry.recordTool(@backingInt(tool), .mcp, switch (result) {
             .ok => .ok,
@@ -191,9 +269,9 @@ pub fn handleCall(server: *Server, arena: std.mem.Allocator, req: protocol.Reque
             .invalid_params => .invalid_params,
         }, start);
         return switch (result) {
-            .ok => |text| sendToolResultText(server, id, text, false),
-            .fail => |text| sendToolResultText(server, id, text, true),
-            .invalid_params => |msg| server.sendError(id, .InvalidParams, msg),
+            .ok => |text| sendToolResult(server, id, .{ .text = text }, false),
+            .fail => |text| sendToolResult(server, id, .{ .text = text, .is_error = true }, false),
+            .invalid_params => |msg| sendToolResult(server, id, .{ .text = msg, .is_error = true, .failure = .invalid_params }, false),
         };
     }
 
@@ -220,7 +298,7 @@ fn dispatchBrowserTool(
                 if (std.ascii.eqlIgnoreCase(key, "expect") or (tool != .reportDiagnostic and std.ascii.eqlIgnoreCase(key, "url"))) navigates = true;
             }
         };
-        if (!safe or navigates) return sendToolResultText(server, id, "ObserverReadOnly: this connection can inspect the existing page and diagnostics but cannot control it or navigate.", true);
+        if (!safe or navigates) return sendToolResult(server, id, .{ .text = "ObserverReadOnly: this connection can inspect the existing page and diagnostics but cannot control it or navigate.", .is_error = true }, false);
     }
     const peer = try server.peer(server.active_peer_id);
     const previous_cursor = active.session.diagnostic_cursor;
@@ -229,52 +307,64 @@ fn dispatchBrowserTool(
         peer.summary_cursor = active.session.diagnostic_cursor;
         active.session.diagnostic_cursor = previous_cursor;
     }
-    const result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true, .source = .mcp, .actor = server.active_peer_id }) catch |err| {
-        // evaluate/extract surface failures in-band so the LLM can self-correct;
-        // other tools' operational failures are protocol-level.
-        if (surfacesErrorInBand(tool)) {
-            return sendToolResultText(server, id, @errorName(err), true);
-        }
-        const code: protocol.ErrorCode = switch (err) {
-            error.FrameNotLoaded => .FrameNotLoaded,
-            error.NodeNotFound, error.InvalidParams, error.ActionBlocked => .InvalidParams,
-            error.Cancelled => .Cancelled,
-            error.Timeout, error.NavigationTimeout => .Timeout,
-            error.NavigationFailed, error.InternalError, error.OutOfMemory => .InternalError,
-        };
-        return server.sendError(id, code, browser_tools.errorMessage(err));
+    var result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true, .page_tools_seen = &active.page_tools_seen, .tree_seen = &active.tree_seen, .source = .mcp, .actor = server.active_peer_id }) catch |err| {
+        // Bad arguments too: the spec asks for them in-band, so the model can
+        // correct the call.
+        return sendToolResult(server, id, .{ .text = browser_tools.errorMessage(err), .is_error = true, .failure = browser_tools.errorCode(err) }, false);
     };
 
+    // Here and not in the tool: scripts and the agent read the status
+    // themselves, and a 404 must not throw in `page.goto`.
+    if (tool == .goto and !result.is_error) {
+        if (active.session.currentFrame()) |frame| if (browser_tools.navError(frame)) |nav_error| {
+            result.is_error = true;
+            result.failure = switch (nav_error) {
+                .http_error => .http_error,
+                .blocked => .blocked,
+            };
+        };
+    }
+    try sendToolResult(server, id, result, tool.producesData());
+}
+
+fn sendToolResult(server: *Server, id: std.json.Value, result: browser_tools.ToolResult, produces_data: bool) !void {
+    const error_code: ?[]const u8 = if (result.errorCode()) |code| @tagName(code) else null;
+    const meta: ?protocol.ResultMeta = if (result.search_engine != null or error_code != null) .{
+        .@"io.lightpanda/searchEngine" = result.search_engine,
+        .@"io.lightpanda/errorCode" = error_code,
+    } else null;
     if (result.image) |image| {
         const Content = struct { protocol.ImageContent(lp.screenshot.Prepared), protocol.TextContent([]const u8) };
         return server.sendResult(id, protocol.CallToolResult(Content){
             .content = .{ .{ .data = image, .mimeType = "image/png" }, .{ .text = result.text } },
             .isError = result.is_error,
+            ._meta = meta,
         });
     }
+    const Content = []const protocol.TextContent([]const u8);
+    const content = [_]protocol.TextContent([]const u8){.{ .text = result.text }};
     if (result.page_state) |page_state| {
-        const Content = []const protocol.TextContent([]const u8);
-        const content = [_]protocol.TextContent([]const u8){.{ .text = result.text }};
         return server.sendResult(id, protocol.StructuredCallToolResult(Content, browser_tools.PageState){
             .content = &content,
             .structuredContent = page_state,
             .isError = result.is_error,
+            ._meta = meta,
         });
     }
-    if (tool.producesData()) {
+    if (produces_data) {
         if (result.diagnostics) |batch| if (batch.events.len > 0 or batch.historyTruncated) {
-            const Content = []const protocol.TextContent([]const u8);
             const Evidence = struct { text: []const u8, diagnostics: lp.Diagnostics.Batch };
             const text = result.data_text orelse result.text;
-            const content = [_]protocol.TextContent([]const u8){.{ .text = text }};
+            const data_content = [_]protocol.TextContent([]const u8){.{ .text = text }};
             return server.sendResult(id, protocol.StructuredCallToolResult(Content, Evidence){
-                .content = &content,
+                .content = &data_content,
                 .structuredContent = .{ .text = text, .diagnostics = batch },
                 .isError = result.is_error,
+                ._meta = meta,
             });
         };
     }
-    try sendToolResultText(server, id, result.text, result.is_error);
+    try server.sendResult(id, protocol.CallToolResult(Content){ .content = &content, .isError = result.is_error, ._meta = meta });
 }
 
 fn observerAllowed(tool: BrowserTool) bool {
@@ -282,10 +372,6 @@ fn observerAllowed(tool: BrowserTool) bool {
         .diagnostics, .capabilities, .snapshot, .tree, .nodeDetails, .findElement, .getUrl, .interactiveElements, .markdown, .html, .links, .structuredData, .detectForms, .reportDiagnostic => true,
         else => false,
     };
-}
-
-fn surfacesErrorInBand(tool: BrowserTool) bool {
-    return tool == .evaluate or tool == .extract;
 }
 
 /// An MCP-only tool's reply: a tool result, or a protocol-level InvalidParams.
@@ -309,7 +395,7 @@ fn handleSave(arena: std.mem.Allocator, arguments: ?std.json.Value) ExtraResult 
     const script = browser_tools.reverseSubstituteEnvVars(arena, args.script) catch
         return .{ .fail = "out of memory" };
 
-    writeScript(args.path, script) catch |err| {
+    lp.script_file.write(args.path, script, false) catch |err| {
         const msg = arena.print("could not write {s}: {s}", .{ args.path, @errorName(err) }) catch
             return .{ .fail = "could not write script file" };
         return .{ .fail = msg };
@@ -318,6 +404,76 @@ fn handleSave(arena: std.mem.Allocator, arguments: ?std.json.Value) ExtraResult 
     const where = browser_tools.absolutePath(arena, args.path);
     const lines = std.mem.count(u8, script, "\n") + 1;
     return okFmt(arena, "saved {d} line(s) to {s}", .{ lines, where });
+}
+
+const default_run_timeout_ms = 60_000;
+const max_run_console_bytes = 64 * 1024;
+
+fn handleRun(server: *Server, arena: std.mem.Allocator, arguments: ?std.json.Value) ExtraResult {
+    const Args = struct { script: ?[]const u8 = null, path: ?[]const u8 = null, timeout: ?u32 = null };
+    const usage = "expected { script: string } or { path: string }, with an optional timeout: integer";
+    const args = browser_tools.parseArgs(Args, arena, arguments) catch return .{ .invalid_params = usage };
+    if ((args.script == null) == (args.path == null)) return .{ .invalid_params = usage };
+    if (args.timeout == 0) return .{ .invalid_params = "timeout must be at least 1 ms" };
+
+    const script = args.script orelse blk: {
+        const path = args.path.?;
+        if (!browser_tools.isPathSafe(path)) return .{ .fail = browser_tools.unsafe_path_message };
+        break :blk lp.script_file.read(arena, path) catch |err| {
+            const msg = arena.print("could not read {s}: {s}", .{ path, @errorName(err) }) catch
+                return .{ .fail = "could not read script file" };
+            return .{ .fail = msg };
+        };
+    };
+    return runScript(server, arena, script, args.path orelse "<mcp>", args.timeout orelse default_run_timeout_ms) catch .{ .fail = "out of memory" };
+}
+
+/// Streams each console line while the script runs, up to the cap the
+/// result's console output has.
+const ConsoleStream = struct {
+    server: *Server,
+    bytes: usize = 0,
+
+    fn observe(context: *anyopaque, method: lp.Runtime.ConsoleMethod, line: []const u8) void {
+        const self: *ConsoleStream = @ptrCast(@alignCast(context));
+        self.bytes += line.len + 1;
+        if (self.bytes > max_run_console_bytes) return;
+        self.server.reportConsoleLine(switch (method) {
+            .debug => .debug,
+            .info, .log => .info,
+            .warn => .warning,
+            .@"error" => .@"error",
+        }, line);
+    }
+};
+
+fn runScript(server: *Server, arena: std.mem.Allocator, script: []const u8, name: []const u8, timeout_ms: u32) error{OutOfMemory}!ExtraResult {
+    const active = server.active_session;
+    const session = active.session;
+
+    // A long-lived session would keep every page a script opens, so those are
+    // closed after it, on success and on error. Cookies and storage stay.
+    const before = try browser_tools.pageIds(arena, session);
+    defer browser_tools.closePagesOpenedSince(arena, session, &active.registry, before);
+
+    const runtime = lp.Runtime.init(server.allocator, server.app, session, &active.registry) catch |err|
+        return .{ .fail = @errorName(err) };
+    defer runtime.deinit();
+
+    var stream: ConsoleStream = .{ .server = server };
+    runtime.console_observer = .{ .context = &stream, .notify = ConsoleStream.observe };
+    runtime.timeout_ms = timeout_ms;
+    const run = try runtime.runCaptured(arena, script, name, max_run_console_bytes);
+
+    var output: std.ArrayList(u8) = .empty;
+    try output.appendSlice(arena, run.console);
+    try output.appendSlice(arena, run.returned);
+    if (run.timed_out) {
+        try output.print(arena, "script timed out after {d} ms\n", .{timeout_ms});
+    } else if (run.message) |m| {
+        try output.print(arena, "{s}\n", .{m});
+    }
+    return if (run.timed_out or run.message != null) .{ .fail = output.items } else .{ .ok = output.items };
 }
 
 /// The session tools need a transport that routes by session id (HTTP's
@@ -393,18 +549,6 @@ fn okFmt(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) Extr
     return .{ .ok = msg };
 }
 
-fn writeScript(path: []const u8, content: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(lp.io, path, .{ .truncate = true });
-    defer file.close(lp.io);
-    try file.writeStreamingAll(lp.io, content);
-    if (content.len > 0 and content[content.len - 1] != '\n') try file.writeStreamingAll(lp.io, "\n");
-}
-
-fn sendToolResultText(server: *Server, id: std.json.Value, msg: []const u8, is_error: bool) !void {
-    const content = [_]protocol.TextContent([]const u8){.{ .text = msg }};
-    try server.sendResult(id, protocol.CallToolResult([]const protocol.TextContent([]const u8)){ .content = &content, .isError = is_error });
-}
-
 const router = @import("router.zig");
 const testing = @import("../testing.zig");
 
@@ -422,6 +566,53 @@ test "MCP - tool telemetry ids are distinct" {
     }
 }
 
+test "MCP - --tools exposes only the tools it names" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+    );
+    try testing.expectEqual(all_tools.len, std.mem.count(u8, out.written(), "\"inputSchema\""));
+    out.clearRetainingCapacity();
+
+    server.enabled_tools = try parseEnabled("getUrl, session_list,goto");
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+    );
+    try testing.expectJson(.{ .id = 2, .result = .{
+        .tools = &.{ .{ .name = "goto" }, .{ .name = "getUrl" }, .{ .name = "session_list" } },
+    } }, out.written());
+    try testing.expectEqual(3, std.mem.count(u8, out.written(), "\"inputSchema\""));
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getUrl","arguments":{}}}
+    );
+    try testing.expectJson(.{ .id = 3, .result = .{ .isError = false } }, out.written());
+    out.clearRetainingCapacity();
+
+    inline for (.{ "evaluate", "save" }) |name| {
+        try router.handleMessage(server, testing.arena_allocator, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"" ++ name ++ "\",\"arguments\":{\"script\":\"1\",\"path\":\"x.js\"}}}");
+        try testing.expectJson(.{ .id = 4, .@"error" = .{ .code = -32601 } }, out.written());
+        try testing.expect(std.mem.find(u8, out.written(), "--tools") != null);
+        out.clearRetainingCapacity();
+    }
+}
+
+test "MCP - --tools rejects a name that is not a tool" {
+    log.expectLog(&.{ .app, .app });
+    try testing.expectError(error.InvalidArgument, parseEnabled("goto,markdwon"));
+    try testing.expectError(error.InvalidArgument, parseEnabled(" ,"));
+
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    try writeNames(&out.writer);
+    const listed = std.mem.trimEnd(u8, out.written(), "\n");
+    try testing.expectEqual(all_tools.len, (try parseEnabled(listed)).count());
+}
+
 test "MCP - tools/list carries titles and annotations" {
     const json = try std.json.Stringify.valueAlloc(testing.allocator, all_tools, .{});
     defer testing.allocator.free(json);
@@ -434,6 +625,7 @@ test "MCP - tools/list carries titles and annotations" {
         .{ .name = "markdown", .title = "Render the page or a subtree as markdown", .read_only = false, .destructive = false },
         .{ .name = "click", .title = "Click an element", .read_only = false, .destructive = true },
         .{ .name = "save", .title = "Save the session as an agent script", .read_only = false, .destructive = true },
+        .{ .name = "run", .title = "Run an agent script", .read_only = false, .destructive = true },
         .{ .name = "session_list", .title = "List browser sessions", .read_only = true, .destructive = false },
     };
 
@@ -472,6 +664,21 @@ test "MCP - outputSchema is declared exactly where structuredContent follows" {
     }
 }
 
+test "MCP - goto to an error page is an error, with its page state" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/status/404"}}}
+    );
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .isError = true,
+        ._meta = .{ .@"io.lightpanda/errorCode" = "http_error" },
+        .structuredContent = .{ .url = "http://localhost:9582/status/404", .httpStatus = 404 },
+    } }, out.written());
+}
+
 test "MCP - structuredContent on a navigation" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("about:blank", &out.writer);
@@ -492,6 +699,7 @@ test "MCP - structuredContent on a navigation" {
     // The fixture has no <title>, so `title` is empty rather than absent.
     try testing.expectJson(.{ .id = 1, .result = .{
         .content = &.{.{ .type = "text", .text = "Navigated. HTTP 200 OK." }},
+        .isError = false,
         .structuredContent = .{
             .url = "http://localhost:9582/src/browser/tests/mcp_actions.html",
             .httpStatus = 200,
@@ -536,6 +744,22 @@ test "MCP - structuredContent on a navigation" {
     } }, out.written());
 }
 
+test "MCP - a search result names its engine in _meta" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    try sendToolResult(server, .{ .integer = 1 }, .{ .text = "1. **a** — https://a.test", .search_engine = "brave" });
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .content = &.{.{ .type = "text", .text = "1. **a** — https://a.test" }},
+        ._meta = .{ .@"io.lightpanda/searchEngine" = "brave" },
+    } }, out.written());
+
+    out.clearRetainingCapacity();
+    try sendToolResult(server, .{ .integer = 2 }, .{ .text = "No results." });
+    try testing.expect(std.mem.find(u8, out.written(), "_meta") == null);
+}
+
 test "MCP - evaluate error reporting" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("about:blank", &out.writer);
@@ -562,6 +786,114 @@ test "MCP - evaluate error reporting" {
         .isError = true,
         .content = &.{.{ .type = "text" }},
     } }, out.written());
+}
+
+test "MCP - missing required argument is named in the error" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+
+    // A caller guessing the wrong argument name used to get a bare
+    // InvalidParams; the diagnosis names the field to add.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"evaluate","arguments":{"expression":"1+1"}}}
+    );
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "missing required argument 'script'" }},
+    } }, out.written());
+    out.clearRetainingCapacity();
+
+    // No arguments at all: same diagnosis.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evaluate"}}
+    );
+    try testing.expectJson(.{ .id = 2, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "missing required argument 'script'" }},
+    } }, out.written());
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"press","arguments":{"selector":"#chk"}}}
+    );
+    try testing.expectJson(.{ .id = 3, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "missing required argument 'key'" }},
+    } }, out.written());
+    out.clearRetainingCapacity();
+
+    // setChecked.checked is default-true: omitted is not "missing" — the call
+    // runs and checks the box.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"setChecked","arguments":{"selector":"#chk"}}}
+    );
+    try testing.expectJson(.{ .id = 4, .result = .{ .isError = false } }, out.written());
+    out.clearRetainingCapacity();
+
+    // PascalCase keys normalize before the check, so `Url` is not "missing".
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goto","arguments":{"Url":"about:blank"}}}
+    );
+    try testing.expectJson(.{ .id = 5, .result = .{ .isError = false } }, out.written());
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":null}}}
+    );
+    try testing.expectJson(.{ .id = 6, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "missing required argument 'script'" }},
+    } }, out.written());
+}
+
+test "MCP - a wrong-typed argument is named instead of bare InvalidParams" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+
+    // std.json coerces numeric strings, so `timeout: "60"` parses — the type
+    // check must not reject it.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"waitForSelector","arguments":{"selector":"#btn","timeout":"60"}}}
+    );
+    try testing.expectJson(.{ .id = 1, .result = .{ .isError = false } }, out.written());
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"waitForSelector","arguments":{"selector":"#btn","timeout":"many"}}}
+    );
+    try testing.expectJson(.{ .id = 2, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "argument 'timeout' must be an integer, got string \"many\"" }},
+    } }, out.written());
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"waitForSelector","arguments":{"selector":"#btn","timeout":-1}}}
+    );
+    try testing.expectJson(.{ .id = 3, .result = .{
+        .isError = true,
+        .content = &.{.{ .text = "argument 'timeout' must be an integer from 0 to 4294967295, got integer -1" }},
+    } }, out.written());
+}
+
+test "MCP - a non-CSS selector and a wrong element type name the fix" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"click","arguments":{"selector":"text=S-Pankki"}}}
+    );
+    try expectToolError(out.written(), 1, error.InvalidSelector);
+    try testing.expect(std.mem.find(u8, out.written(), "findElement(role, name)") != null);
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fill","arguments":{"selector":"#plain","value":"x"}}}
+    );
+    try expectToolError(out.written(), 2, error.InvalidNodeType);
 }
 
 test "MCP - evaluate: top-level return runs in an async wrapper" {
@@ -644,6 +976,36 @@ test "MCP - evaluate: let declaration does not leak across calls" {
 
     try testing.expectJson(.{ .id = 2, .result = .{
         .content = &.{.{ .type = "text", .text = "2" }},
+    } }, out.written());
+}
+
+test "MCP - callPageTool returns the WebMCP tool's text content" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/webmcp/page_tools.html", &out.writer);
+    defer server.deinit();
+
+    // Shows the tools, so the call's result doesn't open with them.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"pageTools"}}
+    );
+    out.clearRetainingCapacity();
+
+    const msg =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "callPageTool",
+        \\    "arguments": { "name": "mcp_error" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, msg);
+
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .content = &.{.{ .type = "text", .text = "no such order" }},
+        .isError = true,
     } }, out.written());
 }
 
@@ -767,6 +1129,204 @@ test "MCP - submitting a target=_blank form follows the new window" {
     ;
     try router.handleMessage(server, testing.arena_allocator, click);
     try testing.expect(std.mem.find(u8, out.written(), "Opened a new window; tools now act on it. Page url: http://localhost:9582/src/browser/tests/mcp_actions.html?q=1") != null);
+}
+
+test "MCP - click follows a window opened by a timer" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+    defer server.deinit();
+
+    const click =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "click",
+        \\    "arguments": { "selector": "#delayed" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, click);
+    try testing.expect(std.mem.find(u8, out.written(), "Opened a new window; tools now act on it. Page url: http://localhost:9582/src/browser/tests/mcp_actions.html") != null);
+}
+
+test "MCP - click and press can skip delayed popups while still following synchronous ones" {
+    const opened = "Opened a new window; tools now act on it. Page url: http://localhost:9582/src/browser/tests/mcp_actions.html";
+    // The title proves the handler ran even when we return before its timer fires.
+    const scheduled = "title: popup scheduled";
+    const cases = .{
+        .{ "click", .{ .selector = "#delayed", .waitForPopup = false }, scheduled },
+        .{ "click", .{ .selector = "#sync", .waitForPopup = false }, opened },
+        .{ "press", .{ .key = "Enter", .selector = "#delayed" }, opened },
+        .{ "press", .{ .key = "Enter", .selector = "#delayed", .waitForPopup = false }, scheduled },
+    };
+    inline for (cases) |case| {
+        const name, const args, const expected = case;
+        var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+        const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+        defer server.deinit();
+        const msg = try std.json.Stringify.valueAlloc(testing.arena_allocator, .{
+            .jsonrpc = "2.0",
+            .id = 1,
+            .method = "tools/call",
+            .params = .{ .name = name, .arguments = args },
+        }, .{});
+        try router.handleMessage(server, testing.arena_allocator, msg);
+        try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+    }
+}
+
+test "MCP - click doesn't watch for a popup no timer can open inside the budget" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+    defer server.deinit();
+
+    const click =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "click",
+        \\    "arguments": { "selector": "#too_late" }
+        \\  }
+        \\}
+    ;
+    const started = std.Io.Timestamp.now(lp.io, .boot);
+    try router.handleMessage(server, testing.arena_allocator, click);
+    try testing.expect(started.untilNow(lp.io, .boot).toMilliseconds() < 500);
+    try testing.expect(std.mem.find(u8, out.written(), "Page url: http://localhost:9582/src/browser/tests/mcp_async_popup.html") != null);
+}
+
+test "MCP - click follows a window opened after a fetch" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+    defer server.deinit();
+
+    const click =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "click",
+        \\    "arguments": { "selector": "#fetched" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, click);
+    try testing.expect(std.mem.find(u8, out.written(), "Opened a new window; tools now act on it. Page url: http://localhost:9582/src/browser/tests/mcp_actions.html?f=1") != null);
+}
+
+test "MCP - click with a late navigation reports the page it landed on" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+    defer server.deinit();
+
+    // The navigation commits during the late-popup watch; the result must
+    // describe the new page.
+    const click =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "click",
+        \\    "arguments": { "selector": "#late_nav" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, click);
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Page url: http://localhost:9582/src/browser/tests/mcp_actions.html") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "mcp_async_popup.html") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "Opened a new window") == null);
+}
+
+test "MCP - popups lists opened windows and follows one" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_async_popup.html", &out.writer);
+    defer server.deinit();
+
+    // The click auto-follows the first popup.
+    const click =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 1,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "click",
+        \\    "arguments": { "selector": "#sync" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, click);
+    try testing.expect(std.mem.find(u8, out.written(), "Opened a new window; tools now act on it.") != null);
+
+    // A second window.open, from the followed popup: evaluate settles
+    // nothing, so the window is only visible through popups.
+    out.clearRetainingCapacity();
+    const open_second =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 2,
+        \\  "method": "tools/call",
+        \\  "params": {
+        \\    "name": "evaluate",
+        \\    "arguments": { "script": "return window.open('mcp_actions.html?q=2', 'second') != null;" }
+        \\  }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, open_second);
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+
+    out.clearRetainingCapacity();
+    const list =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 3,
+        \\  "method": "tools/call",
+        \\  "params": { "name": "popups", "arguments": {} }
+        \\}
+    ;
+    try router.handleMessage(server, testing.arena_allocator, list);
+    const Entry = struct { id: u32, url: []const u8, title: ?[]const u8, popup: bool, current: bool };
+    const text = try testToolText(testing.arena_allocator, out.written());
+    const entries = try std.json.parseFromSliceLeaky([]Entry, testing.arena_allocator, text, .{});
+    try testing.expectEqual(@as(usize, 3), entries.len);
+    try testing.expect(std.mem.endsWith(u8, entries[0].url, "mcp_async_popup.html"));
+    try testing.expectEqual(false, entries[0].popup);
+    try testing.expect(std.mem.endsWith(u8, entries[1].url, "mcp_actions.html"));
+    try testing.expectEqual(true, entries[1].current);
+    try testing.expect(std.mem.endsWith(u8, entries[2].url, "mcp_actions.html?q=2"));
+    try testing.expectEqual(false, entries[2].current);
+    const second_id = entries[2].id;
+    const root_id = entries[0].id;
+
+    out.clearRetainingCapacity();
+    const follow = try testing.arena_allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"popups\",\"arguments\":{{\"follow\":{d}}}}}}}", .{second_id});
+    try router.handleMessage(server, testing.arena_allocator, follow);
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+
+    const get_url =
+        \\{
+        \\  "jsonrpc": "2.0",
+        \\  "id": 5,
+        \\  "method": "tools/call",
+        \\  "params": { "name": "getUrl", "arguments": {} }
+        \\}
+    ;
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator, get_url);
+    try testing.expect(std.mem.find(u8, out.written(), "mcp_actions.html?q=2") != null);
+
+    out.clearRetainingCapacity();
+    const back = try testing.arena_allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"popups\",\"arguments\":{{\"follow\":{d}}}}}}}", .{root_id});
+    try router.handleMessage(server, testing.arena_allocator, back);
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator, get_url);
+    try testing.expect(std.mem.find(u8, out.written(), "mcp_async_popup.html") != null);
 }
 
 test "MCP - evaluate: localStorage persists across navigations and is origin-scoped" {
@@ -1259,6 +1819,275 @@ test "MCP - save writes the script to disk" {
     try std.testing.expectEqualStrings("const page = new Page();\nawait page.goto(\"https://example.com\");\n", written);
 }
 
+test "MCP - run: runs a script that save wrote" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "script.js");
+
+    try router.handleMessage(server, aa, try aa.print(
+        \\{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"save","arguments":{{"path":"{s}","script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn page.evaluate(\"document.getElementById('btn').textContent\");"}}}}}}
+    , .{path}));
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa, try aa.print(
+        \\{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"run","arguments":{{"path":"{s}"}}}}}}
+    , .{path}));
+    try testing.expectEqual("Click Me\n", try testToolText(aa, out.written()));
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"path":"../script.js"}}}
+    );
+    try testing.expectEqual(browser_tools.unsafe_path_message, try testToolText(aa, out.written()));
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa, try aa.print(
+        \\{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"run","arguments":{{"path":"{s}","script":"return 1;"}}}}}}
+    , .{path}));
+    try testing.expectJson(.{ .id = 4, .result = .{ .isError = true, ._meta = .{ .@"io.lightpanda/errorCode" = "invalid_params" } } }, out.written());
+}
+
+test "MCP - run: a script drives the session and returns its output" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nconsole.log('btn:', await page.evaluate(\"document.getElementById('btn').textContent\"));\nreturn page.extract({ btn: '#btn' });"}}}
+    );
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    try testing.expectJson(.{
+        .method = "notifications/message",
+        .params = .{ .level = "info", .logger = "console", .data = "btn: Click Me" },
+    }, lines.next().?);
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .isError = false,
+        .content = &.{.{ .type = "text", .text = "btn: Click Me\n{\"btn\":\"Click Me\"}\n" }},
+    } }, lines.next().?);
+    try testing.expectEqual("", lines.rest());
+
+    try testing.expectEqual(0, server.active_session.session.pages.items.len);
+}
+
+test "MCP - run: logging/setLevel filters console notifications" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"verbose"}}
+    );
+    try testing.expectJson(.{ .id = 1, .@"error" = .{ .code = -32602 } }, out.written());
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"warning"}}
+    );
+    try testing.expectJson("{\"id\":2,\"result\":{}}", out.written());
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"script":"console.log('quiet');\nconsole.error('loud');"}}}
+    );
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    try testing.expectJson(.{ .method = "notifications/message", .params = .{ .level = "error", .data = "loud" } }, lines.next().?);
+    try testing.expectEqual("quiet\nloud\n", try testToolText(aa, lines.next().?));
+}
+
+test "MCP - run: closes the pages it opened, keeps cookies and earlier pages" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_actions.html"}}}
+    );
+    const session = server.active_session.session;
+    try testing.expectEqual(1, session.pages.items.len);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nawait page.evaluate(\"document.cookie = 'login=1'\");\nthrow new Error('stop');"}}}
+    );
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":true") != null);
+    try testing.expectEqual(1, session.pages.items.len);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn page.evaluate('document.cookie');"}}}
+    );
+    try testing.expectEqual("login=1\n", try testToolText(aa, out.written()));
+    try testing.expectEqual(1, session.pages.items.len);
+}
+
+test "MCP - run: closing its pages drops their registry nodes" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn page.waitForSelector({ selector: '#btn' });"}}}
+    );
+    try testing.expectEqual(0, server.active_session.registry.lookup_by_id.count());
+
+    // A re-goto runs resetFrame over every registry entry.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn 'ok';"}}}
+    );
+    try testing.expectEqual("ok\n", try testToolText(aa, out.written()));
+}
+
+test "MCP - run: console output is capped" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"for (let i = 0; i < 100; i++) console.log('x'.repeat(1000));\nreturn 'done';"}}}
+    );
+    const text = try testToolText(aa, out.written());
+    const note = "\n[console output truncated at 65536 bytes]\ndone\n";
+    try testing.expect(std.mem.endsWith(u8, text, note));
+    try testing.expectEqual(max_run_console_bytes, text.len - note.len);
+}
+
+test "MCP - run: a zero timeout is rejected" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"timeout":0,"script":"return 1;"}}}
+    );
+    try testing.expectJson(.{ .id = 1, .result = .{ .isError = true, ._meta = .{ .@"io.lightpanda/errorCode" = "invalid_params" } } }, out.written());
+}
+
+test "MCP - run: a script that outlives its timeout is stopped" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"timeout":200,"script":"console.log('before');\nwhile (true) {}"}}}
+    );
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":true") != null);
+    try testing.expectEqual("before\nscript timed out after 200 ms\n", try testToolText(aa, out.written()));
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"timeout":150,"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nawait page.evaluate('while (true) {}');"}}}
+    );
+    try testing.expect(std.mem.find(u8, out.written(), "script timed out after 150 ms") != null);
+    try testing.expectEqual(0, server.active_session.session.pages.items.len);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"timeout":200,"script":"console.log('before');\nawait null;\nwhile (true) {}"}}}
+    );
+    try testing.expectEqual("before\nscript timed out after 200 ms\n", try testToolText(aa, out.written()));
+
+    // /xhr/hang replies after 2 s.
+    out.clearRetainingCapacity();
+    const started = std.Io.Timestamp.now(lp.io, .boot);
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"timeout":100,"script":"await new Page().goto('http://localhost:9582/xhr/hang');"}}}
+    );
+    try testing.expectEqual("script timed out after 100 ms\n", try testToolText(aa, out.written()));
+    try testing.expect(started.untilNow(lp.io, .boot).toMilliseconds() < 1500);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn page.evaluate(\"document.getElementById('btn').textContent\");"}}}
+    );
+    try testing.expectEqual("Click Me\n", try testToolText(aa, out.written()));
+}
+
+test "MCP - run: an error ends the script and follows its output" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"console.log('before');\nthrow new Error('boom');\nconsole.log('after');"}}}
+    );
+    const text = try testToolText(aa, out.written());
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":true") != null);
+    try testing.expect(std.mem.startsWith(u8, text, "before\n"));
+    try testing.expect(std.mem.find(u8, text, "boom") != null);
+    try testing.expect(std.mem.find(u8, text, "after") == null);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"new Page().click('#btn');"}}}
+    );
+    try testing.expect(std.mem.find(u8, out.written(), "\"isError\":true") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "call page.goto(url) first") != null);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{}}}
+    );
+    try testing.expectJson(.{ .id = 3, .result = .{ .isError = true, ._meta = .{ .@"io.lightpanda/errorCode" = "invalid_params" } } }, out.written());
+}
+
+test "MCP - run: script variables do not carry over between calls" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    var server = try Server.init(testing.allocator, testing.test_app, &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"globalThis.seen = 1; return typeof seen;"}}}
+    );
+    try testing.expectEqual("number\n", try testToolText(aa, out.written()));
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"return typeof seen;"}}}
+    );
+    try testing.expectEqual("undefined\n", try testToolText(aa, out.written()));
+}
+
+test "MCP - run: acts on the caller's session only" {
+    const aa = testing.arena_allocator;
+    var out_a: std.Io.Writer.Allocating = .init(aa);
+    var a = try Server.init(testing.allocator, testing.test_app, &out_a.writer);
+    defer a.deinit();
+    var out_b: std.Io.Writer.Allocating = .init(aa);
+    var b = try Server.init(testing.allocator, testing.test_app, &out_b.writer);
+    defer b.deinit();
+
+    const set_cookie =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nawait page.evaluate(\"document.cookie = 'who=a'\");"}}}
+    ;
+    const read_cookie =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"const page = new Page();\nawait page.goto('http://localhost:9582/src/browser/tests/mcp_actions.html');\nreturn (await page.evaluate('document.cookie')) || '(none)';"}}}
+    ;
+    try router.handleMessage(a, aa, set_cookie);
+    try testing.expect(std.mem.find(u8, out_a.written(), "\"isError\":false") != null);
+
+    out_a.clearRetainingCapacity();
+    try router.handleMessage(a, aa, read_cookie);
+    try testing.expectEqual("who=a\n", try testToolText(aa, out_a.written()));
+    try router.handleMessage(b, aa, read_cookie);
+    try testing.expectEqual("(none)\n", try testToolText(aa, out_b.written()));
+}
+
 test "MCP - tree rejects stale backendNodeId instead of dumping whole document" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("about:blank", &out.writer);
@@ -1286,6 +2115,22 @@ test "MCP - tree treats zero-filled backendNodeId as omitted" {
     try testing.expect(std.mem.find(u8, written, "\"isError\":true") == null);
 }
 
+test "MCP - tree delta answers against the session's last full tree" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+
+    const msg =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tree","arguments":{"delta":true}}}
+    ;
+    try router.handleMessage(server, aa, msg);
+    try testing.expect(std.mem.startsWith(u8, try testToolText(aa, out.written()), "[full tree]\n"));
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa, msg);
+    try testing.expectEqual("[unchanged since the last full tree]\n", try testToolText(aa, out.written()));
+}
+
 test "MCP - stale backendNodeId surfaces recovery guidance" {
     var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
@@ -1298,6 +2143,109 @@ test "MCP - stale backendNodeId surfaces recovery guidance" {
     const written = out.written();
     try testing.expect(std.mem.find(u8, written, "NodeNotFound") != null);
     try testing.expect(std.mem.find(u8, written, "omit backendNodeId") != null);
+}
+
+test "MCP - actions reject a stale backendNodeId pointing at a detached node" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+    server.active_session.enterIsolate();
+    defer server.active_session.exitIsolate();
+
+    const frame = server.active_session.session.currentFrame().?;
+    const inp = frame.document.getElementById("inp").?.asNode();
+    const inp_id = (try server.active_session.registry.register(inp)).id;
+    var id_buf: [12]u8 = undefined;
+    const inp_id_str = std.mem.print(&id_buf, "{d}", .{inp_id}) catch unreachable;
+
+    // Sanity: the fresh id fills the live input.
+    const fill_by_id = try std.mem.concat(aa, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"fill\",\"arguments\":{\"backendNodeId\":", inp_id_str, ",\"value\":\"first\"}}}",
+    });
+    try router.handleMessage(server, aa, fill_by_id);
+    try testing.expect(std.mem.find(u8, out.written(), "Filled element") != null);
+    out.clearRetainingCapacity();
+
+    // Simulate a re-render: replace the input with a fresh clone — same
+    // markup and selector, new node. The old id stays registered but now
+    // points at the detached element.
+    const rerender =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"const i = document.getElementById('inp'); i.replaceWith(i.cloneNode(false));"}}}
+    ;
+    try router.handleMessage(server, aa, rerender);
+    out.clearRetainingCapacity();
+
+    // The stale id must be rejected instead of silently filling the
+    // detached node: it resolves but is no longer connected, so it comes
+    // back as NodeNotFound with the recovery guidance.
+    try router.handleMessage(server, aa, fill_by_id);
+    const stale = out.written();
+    try testing.expect(std.mem.find(u8, stale, "NodeNotFound") != null);
+    try testing.expect(std.mem.find(u8, stale, "\"io.lightpanda/errorCode\":\"node_not_found\"") != null);
+    out.clearRetainingCapacity();
+
+    const press_by_id = try std.mem.concat(aa, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"press\",\"arguments\":{\"key\":\"Enter\",\"backendNodeId\":", inp_id_str, "}}}",
+    });
+    try router.handleMessage(server, aa, press_by_id);
+    try testing.expect(std.mem.find(u8, out.written(), "NodeNotFound") != null);
+    out.clearRetainingCapacity();
+
+    // The CSS selector re-resolves the fresh node and fills it.
+    const sel_fill =
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fill","arguments":{"selector":"#inp","value":"second"}}}
+    ;
+    try router.handleMessage(server, aa, sel_fill);
+    try testing.expect(std.mem.find(u8, out.written(), "Filled element") != null);
+}
+
+test "MCP - reads still accept a detached backendNodeId" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_actions.html", &out.writer);
+    defer server.deinit();
+    server.active_session.enterIsolate();
+    defer server.active_session.exitIsolate();
+
+    const frame = server.active_session.session.currentFrame().?;
+    const btn = frame.document.getElementById("btn").?.asNode();
+    const btn_id = (try server.active_session.registry.register(btn)).id;
+    var id_buf: [12]u8 = undefined;
+    const btn_id_str = std.mem.print(&id_buf, "{d}", .{btn_id}) catch unreachable;
+
+    const detach =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"document.getElementById('btn').remove()"}}}
+    ;
+    try router.handleMessage(server, aa, detach);
+
+    // A disconnected node stays a legitimate read target — it can be out of
+    // the document yet still matter (e.g. a tab panel kept for re-attachment),
+    // so only actions reject detached ids.
+    const tree_msg = try std.mem.concat(aa, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\",\"arguments\":{\"backendNodeId\":", btn_id_str, "}}}",
+    });
+    try router.handleMessage(server, aa, tree_msg);
+    try testing.expect(std.mem.find(u8, out.written(), "Click Me") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\"error\"") == null);
+    out.clearRetainingCapacity();
+
+    const details_msg = try std.mem.concat(aa, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nodeDetails\",\"arguments\":{\"backendNodeId\":", btn_id_str, "}}}",
+    });
+    try router.handleMessage(server, aa, details_msg);
+    try testing.expect(std.mem.find(u8, out.written(), "\"error\"") == null);
+    out.clearRetainingCapacity();
+
+    for ([_][]const u8{ "markdown", "html" }) |tool| {
+        const msg = try std.mem.concat(aa, u8, &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"", tool, "\",\"arguments\":{\"backendNodeId\":", btn_id_str, "}}}",
+        });
+        try router.handleMessage(server, aa, msg);
+        try testing.expect(std.mem.find(u8, out.written(), "Click Me") != null);
+        try testing.expect(std.mem.find(u8, out.written(), "\"error\"") == null);
+        out.clearRetainingCapacity();
+    }
 }
 
 test "MCP - PascalCase argument keys from LLMs are normalized to canonical" {
@@ -1328,7 +2276,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     const frame = server.active_session.session.currentFrame().?;
 
     {
-        const btn = frame.document.getElementById("btn", frame).?.asNode();
+        const btn = frame.document.getElementById("btn").?.asNode();
         const btn_id = (try server.active_session.registry.register(btn)).id;
         var btn_id_buf: [12]u8 = undefined;
         const btn_id_str = std.mem.print(&btn_id_buf, "{d}", .{btn_id}) catch unreachable;
@@ -1347,7 +2295,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const inp = frame.document.getElementById("inp", frame).?.asNode();
+        const inp = frame.document.getElementById("inp").?.asNode();
         const inp_id = (try server.active_session.registry.register(inp)).id;
         var inp_id_buf: [12]u8 = undefined;
         const inp_id_str = std.mem.print(&inp_id_buf, "{d}", .{inp_id}) catch unreachable;
@@ -1359,7 +2307,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const sel = frame.document.getElementById("sel", frame).?.asNode();
+        const sel = frame.document.getElementById("sel").?.asNode();
         const sel_id = (try server.active_session.registry.register(sel)).id;
         var sel_id_buf: [12]u8 = undefined;
         const sel_id_str = std.mem.print(&sel_id_buf, "{d}", .{sel_id}) catch unreachable;
@@ -1371,24 +2319,24 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     // A scroll container, and a node with no scroll-container ancestor, are
-    // scrolled themselves.
-    const scrollbox = frame.document.getElementById("scrollbox", frame).?.asNode();
+    // scrolled themselves. The plain one has nothing to scroll: it stays at 0.
+    const scrollbox = frame.document.getElementById("scrollbox").?.asNode();
     const scrollbox_id = (try server.active_session.registry.register(scrollbox)).id;
-    const plain = frame.document.getElementById("plain", frame).?.asNode();
+    const plain = frame.document.getElementById("plain").?.asNode();
     const plain_id = (try server.active_session.registry.register(plain)).id;
-    for ([_]struct { id: lp.NodeRegistry.Id, y: i32, expected_y: u32 }{ .{ .id = scrollbox_id, .y = 50, .expected_y = 50 }, .{ .id = plain_id, .y = 7, .expected_y = 0 } }) |c| {
+    for ([_]struct { id: lp.NodeRegistry.Id, y: i32, lands: i32 }{ .{ .id = scrollbox_id, .y = 50, .lands = 50 }, .{ .id = plain_id, .y = 7, .lands = 0 } }) |c| {
         const msg = try aa.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"scroll\",\"arguments\":{{\"backendNodeId\":{d},\"y\":{d}}}}}}}", .{ c.id, c.y });
         try router.handleMessage(server, aa, msg);
-        const expected = try aa.print("Scrolled element (backendNodeId: {d}) to x: 0, y: {d}", .{ c.id, c.expected_y });
+        const expected = try aa.print("Scrolled element (backendNodeId: {d}) to x: 0, y: {d}", .{ c.id, c.lands });
         try testing.expect(std.mem.find(u8, out.written(), expected) != null);
         out.clearRetainingCapacity();
     }
 
     // A leaf inside a scroll container scrolls the container, not the leaf.
     {
-        const leaf = frame.document.getElementById("innerleaf", frame).?.asNode();
+        const leaf = frame.document.getElementById("innerleaf").?.asNode();
         const leaf_id = (try server.active_session.registry.register(leaf)).id;
-        const outer = frame.document.getElementById("outerscroll", frame).?.asNode();
+        const outer = frame.document.getElementById("outerscroll").?.asNode();
         const outer_id = (try server.active_session.registry.register(outer)).id;
         const msg = try aa.print("{{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{{\"name\":\"scroll\",\"arguments\":{{\"backendNodeId\":{d},\"y\":30}}}}}}", .{leaf_id});
         try router.handleMessage(server, aa, msg);
@@ -1399,7 +2347,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
 
     // A selector targets the element as a backendNodeId does.
     {
-        const outer = frame.document.getElementById("outerscroll", frame).?.asNode();
+        const outer = frame.document.getElementById("outerscroll").?.asNode();
         const outer_id = (try server.active_session.registry.register(outer)).id;
         try router.handleMessage(server, aa,
             \\{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"scroll","arguments":{"selector":"#innerleaf","y":30}}}
@@ -1411,9 +2359,9 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
 
     // The container may be declared in a stylesheet rather than inline.
     {
-        const leaf = frame.document.getElementById("sheetleaf", frame).?.asNode();
+        const leaf = frame.document.getElementById("sheetleaf").?.asNode();
         const leaf_id = (try server.active_session.registry.register(leaf)).id;
-        const outer = frame.document.getElementById("sheetscroll", frame).?.asNode();
+        const outer = frame.document.getElementById("sheetscroll").?.asNode();
         const outer_id = (try server.active_session.registry.register(outer)).id;
         const msg = try aa.print("{{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{{\"name\":\"scroll\",\"arguments\":{{\"backendNodeId\":{d},\"y\":30}}}}}}", .{leaf_id});
         try router.handleMessage(server, aa, msg);
@@ -1437,7 +2385,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const el = frame.document.getElementById("hoverTarget", frame).?.asNode();
+        const el = frame.document.getElementById("hoverTarget").?.asNode();
         const el_id = (try server.active_session.registry.register(el)).id;
         var id_buf: [12]u8 = undefined;
         const id_str = std.mem.print(&id_buf, "{d}", .{el_id}) catch unreachable;
@@ -1448,7 +2396,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const el = frame.document.getElementById("keyTarget", frame).?.asNode();
+        const el = frame.document.getElementById("keyTarget").?.asNode();
         const el_id = (try server.active_session.registry.register(el)).id;
         var id_buf: [12]u8 = undefined;
         const id_str = std.mem.print(&id_buf, "{d}", .{el_id}) catch unreachable;
@@ -1459,7 +2407,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const el = frame.document.getElementById("sel2", frame).?.asNode();
+        const el = frame.document.getElementById("sel2").?.asNode();
         const el_id = (try server.active_session.registry.register(el)).id;
         var id_buf: [12]u8 = undefined;
         const id_str = std.mem.print(&id_buf, "{d}", .{el_id}) catch unreachable;
@@ -1470,7 +2418,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const el = frame.document.getElementById("chk", frame).?.asNode();
+        const el = frame.document.getElementById("chk").?.asNode();
         const el_id = (try server.active_session.registry.register(el)).id;
         var id_buf: [12]u8 = undefined;
         const id_str = std.mem.print(&id_buf, "{d}", .{el_id}) catch unreachable;
@@ -1481,7 +2429,7 @@ test "MCP - Actions: click, fill, scroll, hover, press, selectOption, setChecked
     }
 
     {
-        const el = frame.document.getElementById("rad", frame).?.asNode();
+        const el = frame.document.getElementById("rad").?.asNode();
         const el_id = (try server.active_session.registry.register(el)).id;
         var id_buf: [12]u8 = undefined;
         const id_str = std.mem.print(&id_buf, "{d}", .{el_id}) catch unreachable;
@@ -1544,7 +2492,7 @@ test "MCP - click that navigates clears node registry" {
     defer server.active_session.exitIsolate();
 
     const before_frame = server.active_session.session.currentFrame().?;
-    const link = before_frame.document.getElementById("navlink", before_frame).?.asNode();
+    const link = before_frame.document.getElementById("navlink").?.asNode();
     const link_id = (try server.active_session.registry.register(link)).id;
     try testing.expect(server.active_session.registry.lookup_by_id.contains(link_id));
 
@@ -1731,7 +2679,7 @@ test "MCP - findElement" {
     try router.handleMessage(server, aa,
         \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"findElement","arguments":{}}}
     );
-    try testing.expectJson(.{ .id = 4, .@"error" = .{ .code = -32602, .message = "InvalidParams" } }, out.written());
+    try expectToolError(out.written(), 4, error.InvalidParams);
     out.clearRetainingCapacity();
 
     try router.handleMessage(server, aa,
@@ -1806,10 +2754,7 @@ test "MCP - waitForSelector: timeout" {
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"waitForSelector","arguments":{"selector":"#nonexistent","timeout":20}}}
     ;
     try router.handleMessage(server, testing.arena_allocator, msg);
-    try testing.expectJson(.{
-        .id = 1,
-        .@"error" = .{ .message = browser_tools.errorMessage(error.NodeNotFound) },
-    }, out.written());
+    try expectToolError(out.written(), 1, error.NodeNotFound);
 }
 
 test "MCP - markdown: full page, selector scope, maxBytes truncation" {
@@ -1975,6 +2920,41 @@ test "MCP - waitForScript: truthy returns, falsy times out" {
     try testing.expect(std.mem.find(u8, out.written(), "Timeout") != null);
 }
 
+test "MCP - detectForms explains a rejected field without triggering validation" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_form_validation.html", &out.writer);
+    defer server.deinit();
+
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"detectForms","arguments":{}}}
+    );
+    const ordinary = try testToolText(aa, out.written());
+    try testing.expect(std.mem.find(u8, ordinary, "validationMessage") == null);
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"detectForms","arguments":{"includeValidation":true}}}
+    );
+    const Field = struct { backendNodeId: u32, validationMessage: ?[]const u8 = null };
+    const Form = struct { fields: []Field };
+    const forms = try std.json.parseFromSliceLeaky([]Form, aa, try testToolText(aa, out.written()), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(1, forms.len);
+    const fields = forms[0].fields;
+    try testing.expectEqual(6, fields.len);
+    try testing.expectEqual("Outside delivery area", fields[0].validationMessage.?);
+    try testing.expectEqual("Please enter a valid value.", fields[1].validationMessage.?);
+    try testing.expectEqual("Please enter a value that matches the step.", fields[2].validationMessage.?);
+    try testing.expectEqual(null, fields[3].validationMessage);
+    try testing.expectEqual("Please select an item in the list.", fields[4].validationMessage.?);
+    try testing.expectEqual("Please fill out this field.", fields[5].validationMessage.?);
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"window.invalidEvents"}}}
+    );
+    try testing.expectEqual("0", try testToolText(aa, out.written()));
+}
+
 test "MCP - press Enter on form input triggers submit (lowercase alias)" {
     const aa = testing.arena_allocator;
     var out: std.Io.Writer.Allocating = .init(aa);
@@ -2115,13 +3095,13 @@ test "MCP - secret isolation blocks getEnv/getCookies(values)/save/evaluate/scre
     try router.handleMessage(server, aa,
         \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"getEnv","arguments":{"name":"LP_ANY"}}}
     );
-    try Check.contains("2.getEnv", out.written(), "\"error\"");
+    try Check.contains("2.getEnv", out.written(), "\"isError\":true");
 
     out.clearRetainingCapacity();
     try router.handleMessage(server, aa,
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getCookies","arguments":{"includeValues":true}}}
     );
-    try Check.contains("2.getCookies", out.written(), "\"error\"");
+    try Check.contains("2.getCookies", out.written(), "\"isError\":true");
 
     // 3. Untrusted caller CANNOT invoke lp_internal/privateCapture.
     out.clearRetainingCapacity();
@@ -2153,7 +3133,7 @@ test "MCP - secret isolation blocks getEnv/getCookies(values)/save/evaluate/scre
         \\{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"markdown","arguments":{}}}
     );
     try Check.absent("6.md.secret", out.written(), "lp_sec_test_AtomicKey987654321");
-    try Check.contains("6.md.err", out.written(), "\"error\"");
+    try Check.contains("6.md.err", out.written(), "\"isError\":true");
 
     out.clearRetainingCapacity();
     try router.handleMessage(server, aa,
@@ -2210,15 +3190,31 @@ test "MCP - secret isolation blocks getEnv/getCookies(values)/save/evaluate/scre
     try router.handleMessage(server, aa,
         \\{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}
     );
-    try Check.contains("8.screenshot.err", out.written(), "\"error\"");
+    try Check.contains("8.screenshot.err", out.written(), "\"isError\":true");
 }
 
-/// The text of a tools/call result, which tools like findElement fill with JSON.
-fn testToolText(arena: std.mem.Allocator, response: []const u8) ![]const u8 {
+/// The text of the tools/call result ending `output`, after any
+/// notifications; tools like findElement fill it with JSON.
+fn expectToolError(written: []const u8, id: i64, err: browser_tools.ToolError) !void {
+    try testing.expectJson(.{ .id = id, .result = .{
+        .content = &.{.{ .type = "text", .text = browser_tools.errorMessage(err) }},
+        .isError = true,
+        ._meta = .{ .@"io.lightpanda/errorCode" = @tagName(browser_tools.errorCode(err)) },
+    } }, written);
+}
+
+fn testToolText(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
+    const response = testLastLine(output);
     const Response = struct { result: struct { content: []const struct { text: []const u8 } } };
     const parsed = try std.json.parseFromSliceLeaky(Response, arena, response, .{ .ignore_unknown_fields = true });
     try testing.expectEqual(1, parsed.result.content.len);
     return parsed.result.content[0].text;
+}
+
+fn testLastLine(output: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, output, "\n");
+    const start = if (std.mem.findScalarLast(u8, trimmed, '\n')) |i| i + 1 else 0;
+    return trimmed[start..];
 }
 
 fn testLoadPage(url: [:0]const u8, writer: *std.Io.Writer) !*Server {

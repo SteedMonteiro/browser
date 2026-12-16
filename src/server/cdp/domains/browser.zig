@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const lp = @import("lightpanda");
 const id = @import("../id.zig");
 const CDP = @import("../CDP.zig");
@@ -38,7 +39,16 @@ const REVISION = "@9e6ded5ac1ff5e38d930ae52bd9aec09bd1a68e4";
 // CDP_USER_AGENT const is not used by the browser for the HTTP client (see
 // src/http/client.zig) nor exposed to the JS (see
 // src/browser/html/navigator.zig).
-const CDP_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+//
+// Its platform is the host's, as in Chrome's reduced user agent: clients read
+// it to pick shortcut modifiers (Browser Use selects all with Meta+A when it
+// says macOS, Ctrl+A otherwise), and the editing keys follow the host OS (see
+// src/browser/frame/user_input.zig).
+const CDP_USER_AGENT = "Mozilla/5.0 (" ++ switch (builtin.os.tag) {
+    .macos => "Macintosh; Intel Mac OS X 10_15_7",
+    .windows => "Windows NT 10.0; Win64; x64",
+    else => "X11; Linux x86_64",
+} ++ ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const PRODUCT = "Chrome/124.0.6367.29";
 
 const JS_VERSION = "12.4.254.8";
@@ -86,12 +96,9 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
         eventsEnabled: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    if (params.browserContextId) |browser_context_id| {
-        const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-        if (std.mem.eql(u8, browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
+    try validBrowserContext(cmd, params.browserContextId);
+
+    const events_enabled = params.eventsEnabled orelse false;
 
     // `default` defers the choice to the browser; we map it to `deny` (no
     // download is written unless a driver explicitly opts in).
@@ -101,8 +108,16 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
         .allow_and_name
     else if (std.mem.eql(u8, params.behavior, "deny") or std.mem.eql(u8, params.behavior, "default"))
         .deny
+    else if (std.mem.eql(u8, params.behavior, "stream") and events_enabled == true)
+        // Our extension to download behavior.
+        .stream
     else
         return error.InvalidParams;
+
+    // These write to disk, so they need to know where.
+    if ((behavior == .allow or behavior == .allow_and_name) and params.downloadPath == null) {
+        return error.InvalidParams;
+    }
 
     // Drivers (notably Playwright) send Browser.setDownloadBehavior at the
     // browser level during connection setup, before any target/context has
@@ -119,7 +134,13 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
     // downloadPath comes from the (transient) command arena; persist it on the
     // session arena since Frame reads it on later navigations.
     session.download_path = if (params.downloadPath) |p| try session.arena.dupe(u8, p) else null;
-    session.download_events_enabled = params.eventsEnabled orelse false;
+    session.download_events_enabled = events_enabled;
+    // Like Chrome, download events go to the session that asked for them, and
+    // stay sessionless when asked at the browser level (as Playwright does).
+    bc.download_session_id = blk: {
+        const sid = cmd.input.session_id orelse break :blk null;
+        break :blk cmd.cdp.resolveSessionId(sid);
+    };
 
     if (session.download_events_enabled) {
         try bc.downloadEventsEnable();
@@ -140,7 +161,10 @@ pub fn downloadWillBegin(bc: *CDP.BrowserContext, event: *const Notification.Dow
         .guid = event.guid,
         .url = event.url,
         .suggestedFilename = event.suggested_filename,
-    }, .{});
+        // Not in Chrome's event; clients can't otherwise get the type of a
+        // download, e.g. one streamed as LP.downloadData (issue #3861).
+        .contentType = event.content_type,
+    }, .{ .session_id = bc.download_session_id });
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#event-downloadProgress
@@ -155,7 +179,7 @@ pub fn downloadProgress(bc: *CDP.BrowserContext, msg: *const Notification.Downlo
             .completed => "completed",
             .canceled => "canceled",
         },
-    }, .{});
+    }, .{ .session_id = bc.download_session_id });
 }
 
 fn getWindowForTarget(cmd: *CDP.Command) !void {
@@ -186,17 +210,26 @@ fn grantPermissions(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.grantPermissions", .{ .param = "origin", .value = v });
     }
-    if (params.browserContextId) |v| {
-        log.debug(.not_implemented, "Browser.grantPermissions", .{ .param = "browserContextId", .value = v });
-    }
+    try validBrowserContext(cmd, params.browserContextId);
 
     const browser = &cmd.cdp.browser;
     for (params.permissions) |name| {
-        try browser.setPermission(name, .granted);
+        // The rest are named like their web permission (geolocation, notifications)
+        for (web_permissions.get(name) orelse &.{name}) |web_name| {
+            try browser.setPermission(web_name, .granted);
+        }
     }
 
     return cmd.sendResult(null, .{});
 }
+
+// Browser.grantPermissions takes PermissionType names, which the Browser stores
+// as the web permissions pages ask for. Playwright and Puppeteer grant
+// clipboard-read as clipboardReadWrite.
+const web_permissions = std.StaticStringMap([]const []const u8).initComptime(.{
+    .{ "clipboardReadWrite", &.{ "clipboard-read", "clipboard-write" } },
+    .{ "clipboardSanitizedWrite", &.{"clipboard-write"} },
+});
 
 // Set a single permission to an explicit state ("granted", "denied" or
 // "prompt"), reflected by navigator.permissions.query().
@@ -211,9 +244,7 @@ fn setPermission(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.setPermission", .{ .param = "origin", .value = v });
     }
-    if (params.browserContextId) |v| {
-        log.debug(.not_implemented, "Browser.setPermission", .{ .param = "browserContextId", .value = v });
-    }
+    try validBrowserContext(cmd, params.browserContextId);
 
     const state = std.meta.stringToEnum(PermissionState, params.setting) orelse {
         return error.InvalidPermissionSetting;
@@ -225,8 +256,17 @@ fn setPermission(cmd: *CDP.Command) !void {
 // Clear all granted permissions; navigator.permissions.query() falls back to
 // the default "prompt".
 fn resetPermissions(cmd: *CDP.Command) !void {
+    if (try cmd.params(struct { browserContextId: ?[]const u8 = null })) |params| {
+        try validBrowserContext(cmd, params.browserContextId);
+    }
     cmd.cdp.browser.clearPermissions();
     return cmd.sendResult(null, .{});
+}
+
+fn validBrowserContext(cmd: *const CDP.Command, context_id: ?[]const u8) !void {
+    const browser_context_id = context_id orelse return;
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    if (std.mem.eql(u8, browser_context_id, bc.id) == false) return error.UnknownBrowserContextId;
 }
 
 const testing = @import("../testing.zig");
@@ -247,6 +287,14 @@ test "cdp.browser: getVersion" {
         .userAgent = CDP_USER_AGENT,
         .jsVersion = JS_VERSION,
     }, .{ .id = 32, .index = 0, .session_id = null });
+}
+
+test "cdp.browser: getVersion reports the host platform" {
+    // Ctrl+A selects all except on macOS: a client that reads the platform
+    // from the user agent must find the one the editing keys follow.
+    const mac = std.mem.indexOf(u8, CDP_USER_AGENT, "Mac OS X") != null;
+    try testing.expectEqual(builtin.os.tag == .macos, mac);
+    try testing.expect(std.mem.indexOf(u8, CDP_USER_AGENT, "Chrome/") != null);
 }
 
 // Clients route replies by (sessionId, id): a reply must echo the sessionId of its command.
@@ -296,6 +344,17 @@ test "cdp.browser: grant/set/reset permissions reach navigator.permissions" {
     try testing.expectEqual(.granted, browser.permissions.get("geolocation").?);
     try testing.expectEqual(.granted, browser.permissions.get("notifications").?);
 
+    // PermissionType names differing from the web permission are stored as it
+    try ctx.processMessage(.{
+        .id = 43,
+        .method = "Browser.grantPermissions",
+        .params = .{ .permissions = &[_][]const u8{"clipboardReadWrite"} },
+    });
+    try ctx.expectSentResult(null, .{ .id = 43, .session_id = null });
+    try testing.expectEqual(.granted, browser.permissions.get("clipboard-read").?);
+    try testing.expectEqual(.granted, browser.permissions.get("clipboard-write").?);
+    try testing.expectEqual(null, browser.permissions.get("clipboardReadWrite"));
+
     // setPermission: override a single permission to an explicit state.
     try ctx.processMessage(.{
         .id = 41,
@@ -312,6 +371,34 @@ test "cdp.browser: grant/set/reset permissions reach navigator.permissions" {
     });
     try ctx.expectSentResult(null, .{ .id = 42, .session_id = null });
     try testing.expectEqual(@as(usize, 0), browser.permissions.count());
+}
+
+test "cdp.browser: permission commands reject unknown contexts" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-PERM" });
+    const browser = bc.session.browser;
+    try browser.setPermission("geolocation", .denied);
+
+    const unknown = "BID-UNKNOWN";
+    inline for (.{
+        .{ "Browser.grantPermissions", .{ .permissions = &[_][]const u8{"geolocation"}, .browserContextId = unknown } },
+        .{ "Browser.setPermission", .{ .permission = .{ .name = "geolocation" }, .setting = "granted", .browserContextId = unknown } },
+        .{ "Browser.resetPermissions", .{ .browserContextId = unknown } },
+    }, 1..) |command, message_id| {
+        try ctx.processMessage(.{ .id = message_id, .method = command[0], .params = command[1] });
+        try ctx.expectSentError(-31998, "UnknownBrowserContextId", .{ .id = message_id });
+        try testing.expectEqual(@as(?PermissionState, .denied), browser.permissions.get("geolocation"));
+    }
+
+    try ctx.processMessage(.{
+        .id = 4,
+        .method = "Browser.resetPermissions",
+        .params = .{ .browserContextId = "BID-PERM" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try testing.expectEqual(null, browser.permissions.get("geolocation"));
 }
 
 test "cdp.browser: disposing a context clears its permission overrides" {
@@ -333,7 +420,7 @@ test "cdp.browser: disposing a context clears its permission overrides" {
     try testing.expectEqual(@as(usize, 2), browser.permissions.count());
 
     try ctx.processMessage(.{ .id = 3, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = "BID-UNKNOWN" } });
-    try ctx.expectSentError(-32602, "No browser context with the given id found", .{ .id = 3 });
+    try ctx.expectSentError(-32000, "Failed to find context with id BID-UNKNOWN", .{ .id = 3 });
     try testing.expectEqual(@as(usize, 2), browser.permissions.count());
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = "BID-PERM-OLD" } });
@@ -460,6 +547,12 @@ test "cdp.browser: setDownloadBehavior writes an attachment to disk and emits ev
     try ctx.expectSentEvent("Browser.downloadWillBegin", .{
         .url = "http://127.0.0.1:9582/download/report.csv",
         .suggestedFilename = "report.csv",
+        .contentType = "text/csv",
+    }, .{});
+    try ctx.expectSentEvent("Browser.downloadProgress", .{
+        .state = "inProgress",
+        .totalBytes = 30,
+        .receivedBytes = 0,
     }, .{});
     try ctx.expectSentEvent("Browser.downloadProgress", .{
         .state = "completed",
@@ -470,4 +563,286 @@ test "cdp.browser: setDownloadBehavior writes an attachment to disk and emits ev
     const written = try tmp.dir.readFileAlloc(testing.io, "report.csv", testing.allocator, .limited(1024));
     defer testing.allocator.free(written);
     try testing.expectEqualSlices(u8, "col1,col2\nhello,world\n42,1337\n", written);
+}
+
+test "cdp.browser: stream behavior streams an attachment navigation as LP.downloadData" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL" });
+
+    try ctx.processMessage(.{
+        .id = 38,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 38 });
+
+    const frame = (try bc.session.createPage()).frame().?;
+    try frame.navigate("http://127.0.0.1:9582/download/report.csv", .{});
+    try testing.waitForPage(bc);
+
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{
+        .url = "http://127.0.0.1:9582/download/report.csv",
+        .suggestedFilename = "report.csv",
+        .contentType = "text/csv",
+    }, .{});
+    try ctx.expectSentEvent("LP.downloadData", .{
+        // "col1,col2\nhello,world\n42,1337\n"
+        .data = "Y29sMSxjb2wyCmhlbGxvLHdvcmxkCjQyLDEzMzcK",
+    }, .{});
+    try ctx.expectSentEvent("Browser.downloadProgress", .{
+        .state = "completed",
+        .totalBytes = 30,
+        .receivedBytes = 30,
+    }, .{});
+
+    // The body went over CDP, so it isn't rendered as a page.
+    try ctx.processMessage(.{ .id = 39, .method = "Runtime.evaluate", .params = .{
+        .expression = "document.body.textContent",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "" } }, .{ .id = 39 });
+}
+
+test "cdp.browser: a failed attachment navigation renders instead of downloading" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL" });
+
+    try ctx.processMessage(.{
+        .id = 40,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{
+            .behavior = "allow",
+            .downloadPath = download_path,
+            .eventsEnabled = true,
+        },
+    });
+    try ctx.expectSentResult(null, .{ .id = 40 });
+
+    // Like Chrome, which shows an error page rather than downloading a 404.
+    const frame = (try bc.session.createPage()).frame().?;
+    try frame.navigate("http://127.0.0.1:9582/download/missing.csv", .{});
+    try testing.waitForPage(bc);
+
+    try ctx.processMessage(.{ .id = 41, .method = "Runtime.evaluate", .params = .{
+        .expression = "document.body.textContent",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "not found" } }, .{ .id = 41 });
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "missing.csv", .{}));
+}
+
+// Clicks a link of cdp/download_link.html, then waits for the network to go
+// idle, which includes the download.
+fn clickDownloadLink(ctx: *testing.TestContext, bc: *CDP.BrowserContext, message_id: usize, comptime link: []const u8) !void {
+    try ctx.processMessage(.{ .id = message_id, .method = "Runtime.evaluate", .params = .{
+        .expression = "document.getElementById('" ++ link ++ "').click()",
+    } });
+    try testing.waitForPage(bc);
+}
+
+test "cdp.browser: setDownloadBehavior stream requires eventsEnabled" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-LPS" });
+
+    // Events are the only way the bytes reach the client.
+    try ctx.processMessage(.{
+        .id = 42,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "stream" },
+    });
+    try ctx.expectSentError(-31998, "InvalidParams", .{ .id = 42 });
+    try testing.expectEqual(.deny, bc.session.download_behavior);
+
+    try ctx.processMessage(.{
+        .id = 43,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 43 });
+    try testing.expectEqual(.stream, bc.session.download_behavior);
+    try testing.expect(bc.session.download_path == null);
+}
+
+test "cdp.browser: setDownloadBehavior allow requires downloadPath" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DLP" });
+
+    // With nowhere to write, every download would fail unannounced.
+    try ctx.processMessage(.{
+        .id = 54,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "allow", .eventsEnabled = true },
+    });
+    try ctx.expectSentError(-31998, "InvalidParams", .{ .id = 54 });
+
+    try ctx.processMessage(.{
+        .id = 55,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{ .behavior = "allowAndName" },
+    });
+    try ctx.expectSentError(-31998, "InvalidParams", .{ .id = 55 });
+    try testing.expectEqual(.deny, bc.session.download_behavior);
+}
+
+test "cdp.browser: setDownloadBehavior writes an <a download> to disk and emits events" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL", .url = "cdp/download_link.html" });
+
+    // Sent on the page session, like lightpanda-io/demo puppeteer/download.js,
+    // so the events must come back on it, as in Chrome.
+    try ctx.processMessage(.{
+        .id = 44,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "SID-DL",
+        .params = .{
+            .behavior = "allow",
+            .downloadPath = download_path,
+            .eventsEnabled = true,
+        },
+    });
+    try ctx.expectSentResult(null, .{ .id = 44 });
+    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id.?);
+
+    try clickDownloadLink(&ctx, bc, 45, "csv");
+    // The guid is random, so it's omitted from these subset matches.
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{
+        .url = "data:text/csv,name%2Cvalue%0Aexample%2C42",
+        .suggestedFilename = "report.csv",
+        .contentType = "text/csv",
+    }, .{ .session_id = "SID-DL" });
+    try ctx.expectSentEvent("Browser.downloadProgress", .{
+        .state = "completed",
+        .totalBytes = 21,
+        .receivedBytes = 21,
+    }, .{ .session_id = "SID-DL" });
+
+    // download="../../evil.txt" is reduced to its basename, so the file
+    // still lands in downloadPath.
+    try clickDownloadLink(&ctx, bc, 46, "traversal");
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{ .suggestedFilename = "evil.txt" }, .{ .session_id = "SID-DL" });
+
+    const csv = try tmp.dir.readFileAlloc(testing.io, "report.csv", testing.allocator, .limited(1024));
+    defer testing.allocator.free(csv);
+    try testing.expectEqualSlices(u8, "name,value\nexample,42", csv);
+
+    const evil = try tmp.dir.readFileAlloc(testing.io, "evil.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(evil);
+    try testing.expectEqualSlices(u8, "x", evil);
+}
+
+test "cdp.browser: a failed <a download> is canceled and nothing is written" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const download_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(download_path);
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL", .url = "cdp/download_link.html" });
+
+    try ctx.processMessage(.{
+        .id = 49,
+        .method = "Browser.setDownloadBehavior",
+        .params = .{
+            .behavior = "allow",
+            .downloadPath = download_path,
+            .eventsEnabled = true,
+        },
+    });
+    try ctx.expectSentResult(null, .{ .id = 49 });
+
+    // Like Chrome: the 404 is announced, then canceled with 0/0 bytes, even
+    // though its body advertised a Content-Length.
+    try clickDownloadLink(&ctx, bc, 50, "missing");
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{
+        .url = "http://127.0.0.1:9582/download/missing.csv",
+        .suggestedFilename = "missing.csv",
+    }, .{});
+    try ctx.expectSentEvent("Browser.downloadProgress", .{
+        .state = "canceled",
+        .totalBytes = 0,
+        .receivedBytes = 0,
+    }, .{});
+
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "missing.csv", .{}));
+}
+
+test "cdp.browser: stream behavior streams an <a download> as LP.downloadData" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL", .url = "cdp/download_link.html" });
+
+    // Sent on SID-DL, so every download event must come back on it.
+    try ctx.processMessage(.{
+        .id = 47,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "SID-DL",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 47 });
+
+    // Over HTTP, so the body takes the streaming transfer path.
+    try clickDownloadLink(&ctx, bc, 48, "attachment");
+    try ctx.expectSentEvent("Browser.downloadWillBegin", .{
+        .url = "http://127.0.0.1:9582/download/report.csv",
+        .suggestedFilename = "report.csv",
+        .contentType = "text/csv",
+    }, .{ .session_id = "SID-DL" });
+    try ctx.expectSentEvent("LP.downloadData", .{
+        // "col1,col2\nhello,world\n42,1337\n"
+        .data = "Y29sMSxjb2wyCmhlbGxvLHdvcmxkCjQyLDEzMzcK",
+    }, .{ .session_id = "SID-DL" });
+    try ctx.expectSentEvent("Browser.downloadProgress", .{
+        .state = "completed",
+        .totalBytes = 30,
+        .receivedBytes = 30,
+    }, .{ .session_id = "SID-DL" });
+}
+
+test "cdp.browser: detaching the download session resets the download behavior" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-DL" });
+
+    try ctx.processMessage(.{
+        .id = 51,
+        .method = "Browser.setDownloadBehavior",
+        .sessionId = "SID-DL",
+        .params = .{ .behavior = "stream", .eventsEnabled = true },
+    });
+    try ctx.expectSentResult(null, .{ .id = 51 });
+    try testing.expectEqualSlices(u8, "SID-DL", bc.download_session_id.?);
+
+    // Like Chrome, which drops the behavior along with the session that set
+    // it, so events never go to a sessionId the client dropped.
+    try ctx.processMessage(.{
+        .id = 52,
+        .method = "Target.detachFromTarget",
+        .params = .{ .sessionId = "SID-DL" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 52 });
+    try testing.expect(bc.download_session_id == null);
+    try testing.expectEqual(.deny, bc.session.download_behavior);
+    try testing.expectEqual(false, bc.session.download_events_enabled);
 }

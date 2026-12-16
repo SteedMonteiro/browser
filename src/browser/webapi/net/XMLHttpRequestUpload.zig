@@ -18,7 +18,7 @@
 
 const js = @import("../../js/js.zig");
 
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const EventTarget = @import("../EventTarget.zig");
 const XMLHttpRequest = @import("XMLHttpRequest.zig");
@@ -27,9 +27,8 @@ const XMLHttpRequestEventTarget = @import("XMLHttpRequestEventTarget.zig");
 // https://xhr.spec.whatwg.org/#xmlhttprequestupload
 //
 // Returned by XMLHttpRequest.upload. It only inherits from
-// XMLHttpRequestEventTarget; it has no members of its own. We don't yet emit
-// upload progress events, but the object still needs to exist so scripts (e.g.
-// htmx) can call addEventListener on it without throwing.
+// XMLHttpRequestEventTarget; it has no members of its own. XMLHttpRequest
+// dispatches the upload progress events on it.
 const XMLHttpRequestUpload = @This();
 
 pub const Proto = XMLHttpRequestEventTarget;
@@ -37,8 +36,8 @@ pub const Proto = XMLHttpRequestEventTarget;
 _proto: *XMLHttpRequestEventTarget,
 _xhr: *XMLHttpRequest,
 
-pub fn releaseRef(self: *XMLHttpRequestUpload, page: *Page) void {
-    self._xhr.releaseRef(page);
+pub fn releaseRef(self: *XMLHttpRequestUpload, group: *PageGroup) void {
+    self._xhr.releaseRef(group);
 }
 
 pub fn acquireRef(self: *XMLHttpRequestUpload) void {

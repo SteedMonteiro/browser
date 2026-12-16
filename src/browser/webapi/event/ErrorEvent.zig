@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Event = @import("../Event.zig");
 
@@ -83,19 +84,10 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, opts_: ?Options, trusted: bool
     return event;
 }
 
-pub fn deinit(self: *ErrorEvent, page: *Page) void {
+pub fn deinit(self: *ErrorEvent, _: *PageGroup) void {
     if (self._error) |e| {
         e.release();
     }
-    self._proto.deinit(page);
-}
-
-pub fn releaseRef(self: *ErrorEvent, page: *Page) void {
-    self._proto._rc.release(self, page);
-}
-
-pub fn acquireRef(self: *ErrorEvent) void {
-    self._proto.acquireRef();
 }
 
 pub fn asEvent(self: *ErrorEvent) *Event {
@@ -108,14 +100,6 @@ pub fn getMessage(self: *const ErrorEvent) []const u8 {
 
 fn getFilename(self: *const ErrorEvent) []const u8 {
     return self._filename;
-}
-
-fn getLineNumber(self: *const ErrorEvent) u32 {
-    return self._line_number;
-}
-
-fn getColumnNumber(self: *const ErrorEvent) u32 {
-    return self._column_number;
 }
 
 fn getError(self: *const ErrorEvent) ?js.Value.Global {
@@ -136,8 +120,8 @@ pub const JsApi = struct {
     pub const constructor = bridge.constructor(ErrorEvent.init, .{});
     pub const message = bridge.accessor(ErrorEvent.getMessage, null, .{});
     pub const filename = bridge.accessor(ErrorEvent.getFilename, null, .{});
-    pub const lineno = bridge.accessor(ErrorEvent.getLineNumber, null, .{});
-    pub const colno = bridge.accessor(ErrorEvent.getColumnNumber, null, .{});
+    pub const lineno = bridge.fastAccessor("_line_number", null);
+    pub const colno = bridge.fastAccessor("_column_number", null);
     pub const @"error" = bridge.accessor(ErrorEvent.getError, null, .{ .null_as_undefined = true });
 };
 

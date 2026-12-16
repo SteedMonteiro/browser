@@ -21,21 +21,28 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
+const reflect = @import("../reflect.zig");
 const EventManager = @import("../EventManager.zig");
 
 const Node = @import("Node.zig");
 const Event = @import("Event.zig");
 const Screen = @import("Screen.zig");
+const OffscreenCanvas = @import("canvas/OffscreenCanvas.zig");
+const Clipboard = @import("Clipboard.zig");
 const Worker = @import("Worker.zig");
 const Window = @import("Window.zig");
 const FileReader = @import("FileReader.zig");
 const AbortSignal = @import("AbortSignal.zig");
 const MessagePort = @import("MessagePort.zig");
+const ModelContext = @import("ModelContext.zig");
 const Performance = @import("Performance.zig");
 const Permissions = @import("Permissions.zig");
 const Notification = @import("Notification.zig");
+const PaymentRequest = @import("payment/PaymentRequest.zig");
+const PaymentResponse = @import("payment/PaymentResponse.zig");
 const SharedWorker = @import("SharedWorker.zig");
 const ServiceWorker = @import("ServiceWorker.zig");
 const ServiceWorkerContainer = @import("ServiceWorkerContainer.zig");
@@ -89,6 +96,7 @@ pub const Type = enum(u8) {
     audio_node,
     base_audio_context,
     broadcast_channel,
+    clipboard,
     cookie_store,
     event_source,
     file_reader,
@@ -99,10 +107,14 @@ pub const Type = enum(u8) {
     idb_transaction,
     media_query_list,
     message_port,
+    model_context,
     navigation,
     navigation_history_entry,
     node,
     notification,
+    offscreen_canvas,
+    payment_request,
+    payment_response,
     performance,
     permission_status,
     screen,
@@ -141,6 +153,7 @@ pub fn Subtype(comptime tag: Type) type {
         .audio_node => AudioNode,
         .base_audio_context => BaseAudioContext,
         .broadcast_channel => BroadcastChannel,
+        .clipboard => Clipboard,
         .cookie_store => CookieStore,
         .event_source => EventSource,
         .file_reader => FileReader,
@@ -151,10 +164,14 @@ pub fn Subtype(comptime tag: Type) type {
         .idb_transaction => IDBTransaction,
         .media_query_list => MediaQueryList,
         .message_port => MessagePort,
+        .model_context => ModelContext,
         .navigation => Navigation,
         .navigation_history_entry => NavigationHistoryEntry,
         .node => Node,
         .notification => Notification,
+        .offscreen_canvas => OffscreenCanvas,
+        .payment_request => PaymentRequest,
+        .payment_response => PaymentResponse,
         .performance => Performance,
         .permission_status => Permissions.PermissionStatus,
         .screen => Screen,
@@ -183,8 +200,9 @@ pub fn Subtype(comptime tag: Type) type {
 }
 
 pub fn subtype(self: *const EventTarget, comptime T: type) *T {
-    const offset = comptime Factory.chainOffsetOf(T, T) - Factory.chainOffsetOf(T, EventTarget);
-    const sub: *T = @ptrFromInt(@intFromPtr(self) + offset);
+    // Wrapping: a Node embeds its EventTarget, so it starts before it.
+    const offset = comptime Factory.chainOffsetOf(T, T) -% Factory.chainOffsetOf(T, EventTarget);
+    const sub: *T = @ptrFromInt(@intFromPtr(self) +% offset);
     if (comptime lp.IS_DEBUG) {
         // This pointer dance only works because the factory allocates the chain
         // in a contiguous block of memory. In debug, we assert this holds via
@@ -192,6 +210,27 @@ pub fn subtype(self: *const EventTarget, comptime T: type) *T {
         std.debug.assert(Factory.protoOf(sub) == self);
     }
     return sub;
+}
+
+// Takes the reference a JS wrapper of this target would (see
+// reflect.refMostSpecific), so the target outlives its wrapper. Returns false
+// for nodes and windows, which live as long as their frame, and for types
+// that aren't reference-counted. Not named acquireRef: Local.findFinalizerType
+// would make EventTarget the finalizer type of every target.
+pub fn retain(self: *EventTarget, group: *PageGroup) bool {
+    return self.refMostSpecific(.acquire, group);
+}
+
+// Undoes a retain that returned true.
+pub fn releaseRetained(self: *EventTarget, group: *PageGroup) void {
+    _ = self.refMostSpecific(.release, group);
+}
+
+fn refMostSpecific(self: *EventTarget, comptime op: reflect.RefOp, group: *PageGroup) bool {
+    return switch (self._type) {
+        .generic, .node, .window => false,
+        inline else => |tag| reflect.refMostSpecific(self.subtype(Subtype(tag)), op, group),
+    };
 }
 
 // Returns the target as a more specific type, or null if it isn't a `T`.
@@ -235,12 +274,12 @@ pub fn dispatchEvent(self: *EventTarget, event: *Event, exec: *js.Execution) !bo
                 .node => self.subtype(Node).ownerFrame(caller) orelse caller,
                 .window => blk: {
                     const window = self.subtype(Window);
-                    break :blk if (window._closed) caller else window._frame;
+                    break :blk if (window._closed) caller else window._frame.get() orelse caller;
                 },
                 else => caller,
             };
             event.acquireRef();
-            defer _ = event.releaseRef(frame.page);
+            defer _ = event.releaseRef(frame.page_group);
             try frame._event_manager.dispatch(self, event);
         },
         .worker => |wgs| try wgs.dispatch(self, event, .{}),
@@ -416,6 +455,7 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .video_encoder => writer.writeAll("<VideoEncoder>"),
         .media_query_list => writer.writeAll("<MediaQueryList>"),
         .message_port => writer.writeAll("<MessagePort>"),
+        .model_context => writer.writeAll("<ModelContext>"),
         .broadcast_channel => writer.writeAll("<BroadcastChannel>"),
         .text_track => writer.writeAll("<TextTrack>"),
         .text_track_cue => writer.writeAll("<TextTrackCue>"),
@@ -428,11 +468,15 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .font_face_set => writer.writeAll("<FontFaceSet>"),
         .websocket => writer.writeAll("<WebSocket>"),
         .event_source => writer.writeAll("<EventSource>"),
+        .clipboard => writer.writeAll("<Clipboard>"),
         .cookie_store => writer.writeAll("<CookieStore>"),
         .idb_request => writer.writeAll("<IDBRequest>"),
         .idb_database => writer.writeAll("<IDBDatabase>"),
         .idb_transaction => writer.writeAll("<IDBTransaction>"),
         .notification => writer.writeAll("<Notification>"),
+        .offscreen_canvas => writer.writeAll("<OffscreenCanvas>"),
+        .payment_request => writer.writeAll("<PaymentRequest>"),
+        .payment_response => writer.writeAll("<PaymentResponse>"),
         .permission_status => writer.writeAll("<PermissionStatus>"),
         .navigation_history_entry => writer.writeAll("<NavigationHistoryEntry>"),
     };
@@ -449,6 +493,7 @@ pub fn toString(self: *EventTarget) []const u8 {
         .audio_node => return self.subtype(AudioNode).toString(),
         .base_audio_context => return "[object BaseAudioContext]",
         .broadcast_channel => return "[object BroadcastChannel]",
+        .clipboard => return "[object Clipboard]",
         .cookie_store => return "[object CookieStore]",
         .event_source => return "[object EventSource]",
         .file_reader => return "[object FileReader]",
@@ -463,10 +508,14 @@ pub fn toString(self: *EventTarget) []const u8 {
         .message_port => return "[object MessagePort]",
         .media_stream => return "[object MediaStream]",
         .media_stream_track => return "[object MediaStreamTrack]",
+        .model_context => return "[object ModelContext]",
         .navigation => return "[object Navigation]",
         .navigation_history_entry => return "[object NavigationHistoryEntry]",
         .node => return "[object Node]",
         .notification => return "[object Notification]",
+        .offscreen_canvas => return "[object OffscreenCanvas]",
+        .payment_request => return "[object PaymentRequest]",
+        .payment_response => return "[object PaymentResponse]",
         .performance => return "[object Performance]",
         .permission_status => return "[object PermissionStatus]",
         .screen => return "[object Screen]",
@@ -512,4 +561,6 @@ test "WebApi: EventTarget" {
     // (fine to go up to 8, since it'll always be padded to that)
     try testing.expectEqual(1, @sizeOf(EventTarget));
     try testing.htmlRunner("events.html", .{});
+    try testing.htmlRunner("event/listener_removal.html", .{});
+    try testing.htmlRunner("event/message_multiple_listeners.html", .{});
 }

@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 const Frame = @import("../Frame.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const File = @import("File.zig");
 const FileList = @import("FileList.zig");
@@ -43,7 +44,6 @@ pub fn registerTypes() []const type {
         DataTransfer,
         DataTransferItem,
         DataTransferItemList,
-        DataTransferItemList.Iterator,
     };
 }
 
@@ -53,18 +53,26 @@ _arena: *lp.Arena,
 _rc: lp.RC = .{},
 _items: std.ArrayList(*DataTransferItem) = .empty,
 _item_list: *DataTransferItemList,
-// FileList lives on the factory allocator and is frame-tracked, so each File ref it
-// holds is released at frame teardown (same path as `<input type=file>`).
 _files: *FileList,
 _drop_effect: []const u8 = "none",
-_effect_allowed: []const u8 = "uninitialized",
+_effect_allowed: []const u8 = "none",
+_mode: Mode = .read_write,
+
+// https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-mode
+// A drag's dragenter/dragover/dragleave see the item types but not their data,
+// and only a dragstart may change the items.
+pub const Mode = enum {
+    read_write,
+    read_only,
+    protected,
+};
 
 pub fn init(frame: *Frame) !*DataTransfer {
     const arena = try frame.getArena(.medium, "DataTransfer");
     errdefer arena.release();
 
     const fl = try frame._factory.create(FileList{});
-    try frame.trackFileList(fl);
+    try frame.page.trackFileList(fl);
 
     const self = try arena.create(DataTransfer);
     const list = try arena.create(DataTransferItemList);
@@ -77,7 +85,7 @@ pub fn init(frame: *Frame) !*DataTransfer {
     return self;
 }
 
-pub fn deinit(self: *DataTransfer, _: *Page) void {
+pub fn deinit(self: *DataTransfer, _: *PageGroup) void {
     self._arena.release();
 }
 
@@ -85,8 +93,8 @@ pub fn acquireRef(self: *DataTransfer) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *DataTransfer, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *DataTransfer, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata
@@ -102,6 +110,9 @@ fn normalizeFormat(arena: Allocator, format: []const u8) ![]const u8 {
 }
 
 pub fn getData(self: *const DataTransfer, format: []const u8, frame: *Frame) ![]const u8 {
+    if (self._mode == .protected) {
+        return "";
+    }
     const norm = try normalizeFormat(frame.local_arena, format);
     for (self._items.items) |it| {
         if (it._kind == .string and std.mem.eql(u8, it._type, norm)) {
@@ -112,6 +123,9 @@ pub fn getData(self: *const DataTransfer, format: []const u8, frame: *Frame) ![]
 }
 
 pub fn setData(self: *DataTransfer, format: []const u8, data: []const u8) !void {
+    if (self._mode != .read_write) {
+        return;
+    }
     const norm = try normalizeFormat(self._arena.allocator(), format);
     const owned_data = try self._arena.dupe(u8, data);
     for (self._items.items) |it| {
@@ -126,13 +140,16 @@ pub fn setData(self: *DataTransfer, format: []const u8, data: []const u8) !void 
 }
 
 fn clearData(self: *DataTransfer, format_: ?[]const u8, frame: *Frame) !void {
+    if (self._mode != .read_write) {
+        return;
+    }
     if (format_) |format| {
         const norm = try normalizeFormat(frame.local_arena, format);
         var i: usize = 0;
         while (i < self._items.items.len) {
             const it = self._items.items[i];
             if (it._kind == .string and std.mem.eql(u8, it._type, norm)) {
-                _ = self._items.orderedRemove(i);
+                detach(self._items.orderedRemove(i), frame.page);
             } else {
                 i += 1;
             }
@@ -143,7 +160,7 @@ fn clearData(self: *DataTransfer, format_: ?[]const u8, frame: *Frame) !void {
     var i: usize = 0;
     while (i < self._items.items.len) {
         if (self._items.items[i]._kind == .string) {
-            _ = self._items.orderedRemove(i);
+            detach(self._items.orderedRemove(i), frame.page);
         } else {
             i += 1;
         }
@@ -154,6 +171,9 @@ fn clearData(self: *DataTransfer, format_: ?[]const u8, frame: *Frame) !void {
 
 // add(File) -> file item ; add(DOMString, DOMString) -> string item.
 pub fn addItem(self: *DataTransfer, data: js.Value, type_: ?[]const u8, frame: *Frame) !?*DataTransferItem {
+    if (self._mode != .read_write) {
+        return null;
+    }
     if (data.toZig(*File)) |file| {
         return try self.addFileItem(file, frame);
     } else |_| {}
@@ -176,24 +196,37 @@ fn addFileItem(self: *DataTransfer, file: *File, frame: *Frame) !*DataTransferIt
 }
 
 pub fn removeItem(self: *DataTransfer, index: u32, frame: *Frame) !void {
-    if (index >= self._items.items.len) {
+    if (self._mode != .read_write or index >= self._items.items.len) {
         return;
     }
     const it = self._items.orderedRemove(index);
+    detach(it, frame.page);
     if (it._kind == .file) {
-        it._payload.file._proto.releaseRef(frame.page);
         try self.rebuildFiles(frame);
     }
 }
 
 pub fn clearItems(self: *DataTransfer, frame: *Frame) !void {
+    if (self._mode != .read_write) {
+        return;
+    }
     for (self._items.items) |it| {
-        if (it._kind == .file) {
-            it._payload.file._proto.releaseRef(frame.page);
-        }
+        detach(it, frame.page);
     }
     self._items.clearRetainingCapacity();
     try self.rebuildFiles(frame);
+}
+
+/// https://html.spec.whatwg.org/multipage/dnd.html#the-datatransferitem-interface
+/// A script can keep an item after its entry is removed. The entry's ref on
+/// the `File` is released here, so the item gives up the pointer with it and
+/// goes to the disabled mode.
+fn detach(it: *DataTransferItem, page: *Page) void {
+    switch (it._payload) {
+        .file => |file| file._proto.releaseRef(page.group),
+        .string, .removed => {},
+    }
+    it._payload = .removed;
 }
 
 // Rebuild the FileList slice from the current file-kind items, in order.
@@ -285,4 +318,43 @@ pub const JsApi = struct {
 const testing = @import("../../testing.zig");
 test "WebApi: DataTransfer" {
     try testing.htmlRunner("data_transfer.html", .{});
+}
+
+test "WebApi: DataTransfer removed item has no File" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\globalThis.dt = new DataTransfer();
+            \\globalThis.removed = dt.items.add(new File(['abcdefgh'], 'a.txt'));
+            \\globalThis.cleared = dt.items.add(new File(['ijklmnop'], 'b.txt'));
+            \\globalThis.copied = null;
+            \\document.addEventListener('copy', (e) => {
+            \\  copied = e.clipboardData.items.add(new File(['qrstuvwx'], 'c.txt'));
+            \\  e.preventDefault();
+            \\});
+            \\document.execCommand('copy');
+        , null);
+    }
+
+    // Collects the Files' wrappers, which leaves each File on the ref of its
+    // entry alone. Not env.memoryPressureNotification: it skips small heaps.
+    const isolate = testing.test_session.browser.env.isolate;
+    for (0..3) |_| {
+        isolate.memoryPressureNotification(.critical);
+    }
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const files = try ls.local.exec(
+        \\dt.items.remove(0);
+        \\dt.items.clear();
+        \\[removed, cleared, copied].filter((item) => item.getAsFile() !== null).length;
+    , null);
+    try testing.expectEqual(0, try files.toF64());
 }

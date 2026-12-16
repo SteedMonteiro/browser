@@ -52,15 +52,19 @@ const State = struct {
     list_depth: usize = 0,
     list_stack: [32]ListState = undefined,
     pre_node: ?*Node = null,
+    in_code: bool = false,
     in_table: bool = false,
     table_row_index: usize = 0,
     table_col_count: usize = 0,
     last_char_was_newline: bool = true,
+    after_list_marker: bool = false,
+    after_heading_marker: bool = false,
+    in_heading: bool = false,
 };
 
 fn shouldAddSpacing(tag: Element.Tag) bool {
     return switch (tag) {
-        .p, .h1, .h2, .h3, .h4, .h5, .h6, .blockquote, .pre, .table => true,
+        .p, .h1, .h2, .h3, .h4, .h5, .h6, .blockquote, .pre, .table, .hr => true,
         else => false,
     };
 }
@@ -92,6 +96,130 @@ fn classLanguage(el: *Element) ?[]const u8 {
     return null;
 }
 
+/// CommonMark allows at most nine digits in a list marker.
+const max_list_start = 999_999_999;
+
+/// The number of an `<ol>`'s first item: its `start` attribute, or 1.
+fn listStart(ol: *Element) usize {
+    const start = ol.getAttributeSafe(comptime .wrap("start")) orelse return 1;
+    const value = std.fmt.parseInt(u32, std.mem.trim(u8, start, &std.ascii.whitespace), 10) catch return 1;
+    return @min(value, max_list_start);
+}
+
+/// The index of the `.` or `)` that ends an ordered list marker
+fn orderedListMarker(word: []const u8) ?usize {
+    if (word.len < 2 or word.len > 10) {
+        return null;
+    }
+    const last = word.len - 1;
+    if (word[last] != '.' and word[last] != ')') {
+        return null;
+    }
+    for (word[0..last]) |c| {
+        if (std.ascii.isDigit(c) == false) {
+            return null;
+        }
+    }
+    return last;
+}
+
+/// Whether text starting right after a `&` could read as an entity or
+/// numeric character reference (`&amp;`, `&#38;`):
+fn isEntity(text: []const u8, at_end: bool) bool {
+    if (text.len == 0) {
+        return at_end;
+    }
+    for (text, 0..) |c, i| {
+        if (c == ';') {
+            return i > 0;
+        }
+        if (std.ascii.isAlphanumeric(c) == false and c != '#') {
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Whether every byte of text is `c`.
+fn allOf(text: []const u8, c: u8) bool {
+    for (text) |b| {
+        if (b != c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isAsciiAlnum(c: ?u8) bool {
+    const b = c orelse return false;
+    return std.ascii.isAlphanumeric(b);
+}
+
+fn longestBacktickRun(text: []const u8) usize {
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (text) |c| {
+        run = if (c == '`') run + 1 else 0;
+        longest = @max(longest, run);
+    }
+    return longest;
+}
+
+/// Passes a blockquote's content on as it is written, with the `> ` marker on
+/// every line. Newlines wait for the next text, so the ones at either end of
+/// the quote are dropped.
+const QuoteWriter = struct {
+    parent: *std.Io.Writer,
+    newlines: usize = 0,
+    at_line_start: bool = true,
+    has_text: bool = false,
+    writer: std.Io.Writer,
+
+    const vtable = std.Io.Writer.VTable{ .drain = drain };
+
+    fn init(parent: *std.Io.Writer) QuoteWriter {
+        return .{ .parent = parent, .writer = .{ .vtable = &vtable, .buffer = &.{} } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *QuoteWriter = @alignCast(@fieldParentPtr("writer", w));
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.consume(bytes);
+            total += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.consume(pattern);
+            total += pattern.len;
+        }
+        return total;
+    }
+
+    fn consume(self: *QuoteWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        var first = true;
+        while (lines.next()) |line| : (first = false) {
+            if (!first and self.has_text) self.newlines += 1;
+            if (line.len == 0) continue;
+            if (self.newlines > 0) {
+                try self.parent.writeByte('\n');
+                for (1..self.newlines) |_| try self.parent.writeAll(">\n");
+                self.newlines = 0;
+                self.at_line_start = true;
+            }
+            if (self.at_line_start) try self.parent.writeAll("> ");
+            try self.parent.writeAll(line);
+            self.at_line_start = false;
+            self.has_text = true;
+        }
+    }
+
+    fn finish(self: *QuoteWriter) std.Io.Writer.Error!void {
+        try self.parent.writeAll(if (self.has_text) "\n" else ">\n");
+    }
+};
+
 // Iterative else large trees will stackoverflow
 const Context = struct {
     state: State,
@@ -99,6 +227,8 @@ const Context = struct {
     frame: *Frame,
     tree: RenderTree,
     stack: std.ArrayList(Open) = .empty,
+    // Parsed once: a page can hold tens of thousands of links.
+    base: ?URL.Base,
 
     // Content still to render, followed by what closes the element.
     const Open = struct {
@@ -114,10 +244,23 @@ const Context = struct {
         element: Element.Tag,
         block_anchor: struct { href: []const u8, label: ?[]const u8 },
         inline_anchor: struct { href: []const u8, standalone: bool },
+        inline_code: struct { ticks: usize, href: ?[]const u8 },
+        blockquote: *QuoteWriter,
     };
+
+    fn init(writer: *std.Io.Writer, state: RenderTree.State, frame: *Frame) Context {
+        return .{
+            .state = .{},
+            .writer = writer,
+            .frame = frame,
+            .tree = .{ .frame = frame, .state = state },
+            .base = .init(frame.base(), frame.charset),
+        };
+    }
 
     fn deinit(self: *Context) void {
         self.stack.deinit(self.frame.local_arena);
+        if (self.base) |base| base.deinit();
     }
 
     fn ensureNewline(self: *Context) !void {
@@ -125,6 +268,20 @@ const Context = struct {
             try self.writer.writeByte('\n');
             self.state.last_char_was_newline = true;
         }
+    }
+
+    fn resolveHref(self: *Context, raw: []const u8) []const u8 {
+        const frame = self.frame;
+        const base = self.base orelse {
+            return URL.resolve(frame.local_arena, frame.base(), raw, .{ .encoding = frame.charset }) catch raw;
+        };
+        return base.resolve(frame.local_arena, raw) catch raw;
+    }
+
+    fn writeLinkTarget(self: *Context, href: []const u8) !void {
+        try self.writer.writeAll("](");
+        try self.writer.writeAll(href);
+        try self.writer.writeByte(')');
     }
 
     fn render(self: *Context, node: *Node) Error!void {
@@ -181,17 +338,47 @@ const Context = struct {
             if (shouldAddSpacing(tag)) {
                 try self.writer.writeByte('\n');
             }
-        } else if (tag == .li or tag == .tr) {
+        } else if (tag == .tr) {
             try self.ensureNewline();
+        } else if (tag == .li or tag == .dt or tag == .dd) {
+            // A table row has to stay on one line.
+            if (!self.state.in_table) {
+                try self.ensureNewline();
+            } else if (!self.state.last_char_was_newline) {
+                try self.writer.writeByte(' ');
+            }
+        }
+
+        // Markdown syntax is literal inside a code span or fence, so inline
+        // markup keeps only its text.
+        if (self.state.pre_node != null or self.state.in_code) {
+            switch (tag) {
+                .a, .b, .strong, .i, .em, .s, .del, .code => return self.open(.init(self.tree.content(el, boxed)), .none),
+                .img => {
+                    const alt = el.getAttributeInterned("alt") orelse return;
+                    try self.writer.writeAll(alt);
+                    self.state.last_char_was_newline = false;
+                    return;
+                },
+                else => {},
+            }
         }
 
         switch (tag) {
-            .h1 => try self.writer.writeAll("# "),
-            .h2 => try self.writer.writeAll("## "),
-            .h3 => try self.writer.writeAll("### "),
-            .h4 => try self.writer.writeAll("#### "),
-            .h5 => try self.writer.writeAll("##### "),
-            .h6 => try self.writer.writeAll("###### "),
+            .h1, .h2, .h3, .h4, .h5, .h6 => {
+                const level: usize = switch (tag) {
+                    .h1 => 1,
+                    .h2 => 2,
+                    .h3 => 3,
+                    .h4 => 4,
+                    .h5 => 5,
+                    else => 6,
+                };
+                try self.writer.splatByteAll('#', level);
+                try self.writer.writeByte(' ');
+                self.state.in_heading = true;
+                self.state.after_heading_marker = true;
+            },
             .ul => {
                 if (self.state.list_depth < self.state.list_stack.len) {
                     self.state.list_stack[self.state.list_depth] = .{ .type = .unordered, .index = 0 };
@@ -200,7 +387,7 @@ const Context = struct {
             },
             .ol => {
                 if (self.state.list_depth < self.state.list_stack.len) {
-                    self.state.list_stack[self.state.list_depth] = .{ .type = .ordered, .index = 1 };
+                    self.state.list_stack[self.state.list_depth] = .{ .type = .ordered, .index = listStart(el) };
                     self.state.list_depth += 1;
                 }
             },
@@ -216,6 +403,7 @@ const Context = struct {
                     try self.writer.writeAll("- ");
                 }
                 self.state.last_char_was_newline = false;
+                self.state.after_list_marker = true;
             },
             .table => {
                 self.state.in_table = true;
@@ -227,12 +415,23 @@ const Context = struct {
                 try self.writer.writeByte('|');
             },
             .td, .th => {
-                self.state.last_char_was_newline = false;
+                // The padding stands in for a line start, so the cell's
+                // first item doesn't add a second space.
+                self.state.last_char_was_newline = true;
                 try self.writer.writeByte(' ');
             },
             .blockquote => {
-                try self.writer.writeAll("> ");
-                self.state.last_char_was_newline = false;
+                // A table row has to stay on one line.
+                if (self.state.in_table) {
+                    try self.writer.writeAll("> ");
+                    self.state.last_char_was_newline = false;
+                } else {
+                    const quote = try self.frame.local_arena.create(QuoteWriter);
+                    quote.* = .init(self.writer);
+                    self.writer = &quote.writer;
+                    self.state.last_char_was_newline = true;
+                    return self.open(.init(self.tree.content(el, boxed)), .{ .blockquote = quote });
+                }
             },
             .pre => {
                 try self.writer.writeAll("```");
@@ -242,10 +441,26 @@ const Context = struct {
                 self.state.last_char_was_newline = true;
             },
             .code => {
-                if (self.state.pre_node == null) {
-                    try self.writer.writeByte('`');
-                    self.state.last_char_was_newline = false;
+                // An empty span would read as a literal pair of backticks.
+                const text = try RenderTree.codeText(self.frame.call_arena, el.asNode(), self.frame);
+                if (isAllWhitespace(text)) {
+                    return self.open(.init(self.tree.content(el, boxed)), .none);
                 }
+                // A code span can't hold a link, so a link holding the whole
+                // span is written around it instead.
+                const href = if (RenderTree.soleHref(el.asNode(), self.frame)) |raw| self.resolveHref(raw) else null;
+                if (href != null) try self.writer.writeByte('[');
+                // Backslash escapes are literal inside a code span, so its
+                // text is written as-is. The fence has to be longer than any
+                // run of backticks in the text, and is padded with a space
+                // (stripped by the reader) so a leading or trailing backtick
+                // doesn't merge with it.
+                const ticks = longestBacktickRun(text) + 1;
+                try self.writer.splatByteAll('`', ticks);
+                if (ticks > 1) try self.writer.writeByte(' ');
+                self.state.in_code = true;
+                self.state.last_char_was_newline = false;
+                return self.open(.init(self.tree.content(el, boxed)), .{ .inline_code = .{ .ticks = ticks, .href = href } });
             },
             .b, .strong => {
                 try self.writer.writeAll("**");
@@ -270,19 +485,19 @@ const Context = struct {
                 } else {
                     try self.writer.writeByte('\n');
                     self.state.last_char_was_newline = true;
+                    self.state.after_heading_marker = false;
                 }
                 return;
             },
             .img => {
                 try self.writer.writeAll("![");
                 if (el.getAttributeInterned("alt")) |alt| {
-                    try self.escape(alt);
+                    // The text sits directly between `[` and `]`.
+                    try self.escape(alt, .{ .at_start = true, .at_end = true });
                 }
                 try self.writer.writeAll("](");
                 if (el.getAttributeInterned("src")) |src| {
-                    const frame = self.frame;
-                    const absolute_src = URL.resolve(frame.call_arena, frame.base(), src, .{ .encoding = frame.charset }) catch src;
-                    try self.writer.writeAll(absolute_src);
+                    try self.writer.writeAll(self.resolveHref(src));
                 }
                 try self.writer.writeAll(")");
                 self.state.last_char_was_newline = false;
@@ -301,7 +516,7 @@ const Context = struct {
 
                 const info = RenderTree.analyzeContent(el.asNode(), frame);
                 const label = getAnchorLabel(el);
-                const href = URL.resolve(frame.local_arena, frame.base(), href_raw, .{ .encoding = frame.charset }) catch href_raw;
+                const href = self.resolveHref(href_raw);
 
                 if (info.has_block) {
                     return self.open(.init(self.tree.content(el, boxed)), .{ .block_anchor = .{
@@ -352,15 +567,12 @@ const Context = struct {
                 try self.ensureNewline();
                 try self.writer.writeByte('[');
                 try self.writer.writeAll(anchor.label orelse anchor.href);
-                try self.writer.writeAll("](");
-                try self.writer.writeAll(anchor.href);
-                try self.writer.writeAll(")\n");
+                try self.writeLinkTarget(anchor.href);
+                try self.writer.writeByte('\n');
                 return;
             },
             .inline_anchor => |anchor| {
-                try self.writer.writeAll("](");
-                try self.writer.writeAll(anchor.href);
-                try self.writer.writeByte(')');
+                try self.writeLinkTarget(anchor.href);
                 if (anchor.standalone) {
                     try self.writer.writeByte('\n');
                     self.state.last_char_was_newline = true;
@@ -369,19 +581,32 @@ const Context = struct {
                 }
                 return;
             },
+            .inline_code => |code| {
+                if (code.ticks > 1) try self.writer.writeByte(' ');
+                try self.writer.splatByteAll('`', code.ticks);
+                if (code.href) |href| try self.writeLinkTarget(href);
+                self.state.in_code = false;
+                self.state.last_char_was_newline = false;
+                return;
+            },
+            .blockquote => |quote| {
+                try quote.finish();
+                self.writer = quote.parent;
+                self.state.last_char_was_newline = true;
+                return;
+            },
         };
 
         switch (tag) {
+            .h1, .h2, .h3, .h4, .h5, .h6 => {
+                // A heading without text never cleared it.
+                self.state.in_heading = false;
+                self.state.after_heading_marker = false;
+            },
             .pre => {
                 try self.ensureNewline();
                 try self.writer.writeAll("```\n");
                 self.state.pre_node = null;
-            },
-            .code => {
-                if (self.state.pre_node == null) {
-                    try self.writer.writeByte('`');
-                    self.state.last_char_was_newline = false;
-                }
             },
             .b, .strong => {
                 try self.writer.writeAll("**");
@@ -395,7 +620,6 @@ const Context = struct {
                 try self.writer.writeAll("~~");
                 self.state.last_char_was_newline = false;
             },
-            .blockquote => {},
             .ul, .ol => {
                 if (self.state.list_depth > 0) self.state.list_depth -= 1;
             },
@@ -418,6 +642,9 @@ const Context = struct {
                 try self.writer.writeAll(" |");
                 self.state.table_col_count += 1;
                 self.state.last_char_was_newline = false;
+            },
+            .dt, .dd => {
+                if (!self.state.in_table) try self.ensureNewline();
             },
             else => {},
         }
@@ -444,6 +671,13 @@ const Context = struct {
             return;
         }
 
+        // A table cell or a heading holds only inline content.
+        const line_start = !self.state.in_table and !self.state.after_heading_marker and
+            (self.state.last_char_was_newline or self.state.after_list_marker);
+        // Whether the text runs straight on from what was written before it.
+        const leading = !self.state.last_char_was_newline and !std.ascii.isWhitespace(text[0]);
+        const trailing_space = std.ascii.isWhitespace(text[text.len - 1]);
+
         // Collapse whitespace
         var it = std.mem.tokenizeAny(u8, text, " \t\n\r");
         var first = true;
@@ -452,8 +686,18 @@ const Context = struct {
                 try self.writer.writeByte(' ');
             }
 
-            try self.escape(word);
+            if (self.state.in_code) {
+                try self.writeCode(word);
+            } else {
+                try self.escape(word, .{
+                    .line_start = first and line_start,
+                    .at_start = first and leading,
+                    .at_end = !trailing_space and it.peek() == null,
+                });
+            }
             self.state.last_char_was_newline = false;
+            self.state.after_list_marker = false;
+            self.state.after_heading_marker = false;
             first = false;
         }
 
@@ -463,20 +707,92 @@ const Context = struct {
         }
     }
 
-    fn escape(self: *Context, text: []const u8) !void {
+    // A GFM table splits a row into cells before it parses code spans, so
+    // a `|` inside a code span in a table still has to be escaped.
+    fn writeCode(self: *Context, text: []const u8) !void {
+        if (!self.state.in_table) return self.writer.writeAll(text);
         var start: usize = 0;
         for (text, 0..) |c, i| {
-            switch (c) {
-                '\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '!', '|' => {
-                    if (i > start) try self.writer.writeAll(text[start..i]);
-                    try self.writer.writeByte('\\');
-                    try self.writer.writeByte(c);
-                    start = i + 1;
-                },
-                else => {},
-            }
+            if (c != '|') continue;
+            if (i > start) try self.writer.writeAll(text[start..i]);
+            try self.writer.writeAll("\\|");
+            start = i + 1;
         }
         if (start < text.len) try self.writer.writeAll(text[start..]);
+    }
+
+    const EscapeOpts = struct {
+        // The text starts a line or block, where `-`, `#`, `>`, `1.`, etc
+        line_start: bool = false,
+        // The text runs on directly from whatever was written before it
+        at_start: bool = false,
+        // The text is followed directly by whatever is written next
+        at_end: bool = false,
+    };
+
+    // Escapes a character only where a CommonMark/GFM reader could take it
+    // as syntax. A word's edges are whitespace, unless at_start or at_end.
+    //
+    // `!` is never escaped: it only matters before a `[`, which the text's
+    // own `[` never is, being escaped. A link written right after a text
+    // ending in `!` reads as an image; knowing one follows would mean
+    // holding the `!` back across every write.
+    fn escape(self: *Context, text: []const u8, opts: EscapeOpts) !void {
+        if (text.len == 0) {
+            return;
+        }
+        const list_marker = if (opts.line_start) orderedListMarker(text) else null;
+        // A GFM table needs a delimiter row (`|---|`, `:--|`, `---`), made
+        // only of these and starting with one of them.
+        const delimiter_like = for (text) |c| {
+            if (c != '|' and c != '-' and c != ':') {
+                break false;
+            }
+        } else true;
+        // A run of `*`, `_` or `~` with whitespace on both sides can neither
+        // open nor close emphasis or strikethrough.
+        const lone_run = !opts.line_start and !opts.at_start and !opts.at_end and allOf(text, text[0]);
+
+        var start: usize = 0;
+        for (text, 0..) |c, i| {
+            const prev: ?u8 = if (i > 0) text[i - 1] else null;
+            const next: ?u8 = if (i + 1 < text.len) text[i + 1] else null;
+            const line_start = i == 0 and opts.line_start;
+            const needed = switch (c) {
+                '`', '[', ']' => true,
+                '*', '~' => !lone_run,
+                // Inside a word an underscore can't open or close emphasis.
+                '_' => !lone_run and !(isAsciiAlnum(prev) and isAsciiAlnum(next)),
+                // Before punctuation it would escape that, at the end it
+                // could escape the markup written next.
+                '\\' => if (next) |n| std.ascii.isPunctuation(n) else opts.at_end,
+                // Raw HTML or an autolink.
+                '<' => if (next) |n| std.ascii.isAlphabetic(n) or n == '/' or n == '!' or n == '?' else opts.at_end,
+                '&' => isEntity(text[i + 1 ..], opts.at_end),
+                '|' => self.state.in_table or (line_start and delimiter_like),
+                // List item, thematic break, setext underline, table.
+                '-', ':' => line_start and delimiter_like,
+                '+', '=' => line_start and allOf(text, c),
+                // A heading's opening, or its closing sequence, which takes
+                // any word of `#`s ending the heading.
+                '#' => allOf(text, '#') and ((line_start and text.len <= 6) or self.state.in_heading),
+                '>' => line_start,
+                '.', ')' => list_marker == i,
+                else => false,
+            };
+            if (needed == false) {
+                continue;
+            }
+            if (i > start) {
+                try self.writer.writeAll(text[start..i]);
+            }
+            try self.writer.writeByte('\\');
+            try self.writer.writeByte(c);
+            start = i + 1;
+        }
+        if (start < text.len) {
+            try self.writer.writeAll(text[start..]);
+        }
     }
 };
 
@@ -554,12 +870,7 @@ pub fn dump(state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: 
     }
     if (opts.max_bytes) |limit| {
         var lw = LimitedWriter.init(writer, limit);
-        var ctx: Context = .{
-            .state = .{},
-            .writer = &lw.writer,
-            .frame = frame,
-            .tree = .{ .frame = frame, .state = state },
-        };
+        var ctx: Context = .init(&lw.writer, state, frame);
         defer ctx.deinit();
         ctx.render(node) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -575,12 +886,7 @@ pub fn dump(state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: 
         return;
     }
 
-    var ctx: Context = .{
-        .state = .{},
-        .writer = writer,
-        .frame = frame,
-        .tree = .{ .frame = frame, .state = state },
-    };
+    var ctx: Context = .init(writer, state, frame);
     defer ctx.deinit();
     try ctx.render(node);
     if (!ctx.state.last_char_was_newline) {
@@ -611,12 +917,76 @@ test "browser.markdown: basic" {
     try testMarkdownHTML("Hello world", "Hello world\n");
 }
 
+test "browser.markdown: XHTML CDATA" {
+    var page = try testing.pageTest("frames/support/xhtml_page.xhtml", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    try dump(.{ .root = frame.document.asNode() }, .{}, &aw.writer, frame);
+    try testing.expect(std.mem.find(u8, aw.written(), "Visible CDATA") != null);
+}
+
+test "browser.markdown: content-visibility: hidden skips the contents" {
+    try testMarkdownHTML(
+        \\<p>before</p><div style="content-visibility: hidden">skipped<p>skipped too</p></div>
+        \\<section hidden="until-found"><p>collapsed</p></section><p>after</p>
+    , "\nbefore\n\nafter\n");
+}
+
 test "browser.markdown: whitespace" {
     try testMarkdownHTML("<span>A</span> <span>B</span>", "A B\n");
 }
 
 test "browser.markdown: escaping" {
-    try testMarkdownHTML("<p># Not a header</p>", "\n\\# Not a header\n");
+    const cases = [_]struct { []const u8, []const u8 }{
+        // Never syntax.
+        .{ "<p>Human copy-and-paste (Top) {x} C# a+b a=b a>b 1. 2) wow! a|b</p>", "\nHuman copy-and-paste (Top) {x} C# a+b a=b a>b 1. 2) wow! a|b\n" },
+        // Always syntax.
+        .{ "<p>a*b `c` [d] ~e~</p>", "\na\\*b \\`c\\` \\[d\\] \\~e\\~\n" },
+        // A lone run between spaces can't open or close emphasis.
+        .{ "<p>2 * 3 ** 4 _ ~ 5</p>", "\n2 * 3 ** 4 _ ~ 5\n" },
+        .{ "<p><b>x</b>* y *<i>z</i></p>", "\n**x**\\* y \\**z*\n" },
+        .{ "<p>* a</p><p>___</p>", "\n\\* a\n\n\\_\\_\\_\n" },
+        // Line start: heading, list, thematic break, setext, blockquote.
+        .{ "<p># Not a header</p>", "\n\\# Not a header\n" },
+        .{ "<p>- a</p><p>+ b</p><p>---</p><p>===</p><p>> q</p>", "\n\\- a\n\n\\+ b\n\n\\---\n\n\\===\n\n\\> q\n" },
+        .{ "<p>#hashtag</p><p>-5 degrees</p><p>+1 for that</p><p>=x</p><p>####### seven</p>", "\n#hashtag\n\n-5 degrees\n\n+1 for that\n\n=x\n\n####### seven\n" },
+        // Heading text is inline, but a trailing word of `#`s would close it.
+        .{ "<h2>- dash</h2><h2>foo #</h2><h2>C#</h2>", "\n## - dash\n\n## foo \\#\n\n## C#\n" },
+        .{ "<h2>a<br>- b</h2><h2><div>Title</div><div>1. sub</div></h2>", "\n## a\n\\- b\n\n## Title\n1\\. sub\n" },
+        .{ "<h1><img alt=\"Logo\" src=\"/l.png\"></h1><p>- a</p><h2></h2><p>1. b</p>", "\n# ![Logo](http://localhost/l.png)\n\n\\- a\n\n## \n1\\. b\n" },
+        .{ "<p>2026. A year</p><p>1) one</p><p>1.5 x</p>", "\n2026\\. A year\n\n1\\) one\n\n1.5 x\n" },
+        .{ "<p>a<br>- b</p>", "\na\n\\- b\n" },
+        .{ "<ul><li>- a</li><li># b</li><li>1. c</li></ul>", "- \\- a\n- \\# b\n- 1\\. c\n" },
+        .{ "<p><b>- a</b></p>", "\n**- a**\n" },
+        .{ "<table><tr><td>- a</td><td>b|c</td></tr></table>", "\n| - a | b\\|c |\n|---|---|\n" },
+        // Underscore: only where it could open or close emphasis.
+        .{ "<p>snake_case _a_ b_ 1_2</p>", "\nsnake_case \\_a\\_ b\\_ 1_2\n" },
+        // Backslash: before punctuation, or before markup written next.
+        .{ "<p>C:\\Users a\\*b c\\<b>d</b></p>", "\nC:\\Users a\\\\\\*b c\\\\**d**\n" },
+        // `!` is never escaped, so one right before a link makes it an image.
+        .{ "<p>Hello world!</p><p><b>Warning!</b> read this</p>", "\nHello world!\n\n**Warning!** read this\n" },
+        .{ "<p>See this!<a href=\"/x\">y</a></p>", "\nSee this![y](http://localhost/x)\n" },
+        // HTML and entities.
+        .{ "<p>&lt;div&gt; a &lt; b &amp;amp; AT&amp;T &amp;#38; &amp;x y</p>", "\n\\<div> a < b \\&amp; AT&T \\&#38; &x y\n" },
+        .{ "<p><span>&lt;</span>div&gt; <span>&amp;</span>amp;</p>", "\n\\<div> \\&amp;\n" },
+        .{ "<p>Q&amp;A <b>AT&amp;T</b> <a href=\"/x\">R&amp;D</a></p>", "\nQ&A **AT&T** [R&D](http://localhost/x)\n" },
+        // GFM delimiter row.
+        .{ "<p>a | b<br>|---|---|<br>:-- | --<br>---|---<br>| x<br>:-)</p>", "\na | b\n\\|---|---|\n\\:-- | --\n\\---|---\n\\| x\n:-)\n" },
+        // Image alt: its `]` follows directly.
+        .{ "<img alt=\"a] b\\\" src=\"/i\"><img alt=\"wow!\" src=\"/i\">", "![a\\] b\\\\](http://localhost/i)![wow!](http://localhost/i)\n" },
+    };
+    for (cases) |case| {
+        try testMarkdownHTML(case[0], case[1]);
+    }
+}
+
+test "browser.markdown: definition list" {
+    try testMarkdownHTML("<dl><dt>Term</dt><dd>Definition</dd><dt>Other</dt><dd>Meaning</dd></dl>", "Term\nDefinition\nOther\nMeaning\n");
+    try testMarkdownHTML("<dl>\n  <dt>Term</dt>\n  <dd>Definition</dd>\n</dl>", "Term\nDefinition\n");
+    try testMarkdownHTML("<dd>D</dd><span>b</span>", "D\nb\n");
+    try testMarkdownHTML("<table><tr><td><dl><dt>T</dt><dd>D</dd></dl></td><td>x</td></tr></table>", "\n| T D | x |\n|---|---|\n");
+    try testMarkdownHTML("<table><tr><td>a<ul><li>T</li><li>D</li></ul></td><td>x</td></tr></table>", "\n| a - T - D | x |\n|---|---|\n");
 }
 
 test "browser.markdown: strikethrough" {
@@ -633,6 +1003,21 @@ test "browser.markdown: ordered list" {
     try testMarkdownHTML(
         \\<ol><li>First</li><li>Second</li></ol>
     , "1. First\n2. Second\n");
+}
+
+test "browser.markdown: ordered list start" {
+    try testMarkdownHTML(
+        \\<ol start="3"><li>Third</li><li>Fourth</li></ol>
+    , "3. Third\n4. Fourth\n");
+}
+
+test "browser.markdown: ordered list start out of range" {
+    try testMarkdownHTML(
+        \\<ol start="18446744073709551615"><li>a</li><li>b</li></ol>
+    , "1. a\n2. b\n");
+    try testMarkdownHTML(
+        \\<ol start="1234567890"><li>a</li></ol>
+    , "999999999. a\n");
 }
 
 test "browser.markdown: table" {
@@ -688,8 +1073,32 @@ test "browser.markdown: nested lists" {
     );
 }
 
+test "browser.markdown: hr after a paragraph" {
+    try testMarkdownHTML("<p>Intro</p><hr><p>Next</p>", "\nIntro\n\n---\n\nNext\n");
+}
+
 test "browser.markdown: blockquote" {
     try testMarkdownHTML("<blockquote>Hello world</blockquote>", "\n> Hello world\n");
+}
+
+test "browser.markdown: blockquote with paragraphs" {
+    try testMarkdownHTML(
+        \\<blockquote><p>One</p><p>Two</p></blockquote><p>After</p>
+    , "\n> One\n>\n> Two\n\nAfter\n");
+}
+
+test "browser.markdown: blockquote in a table cell stays on the row" {
+    try testMarkdownHTML(
+        \\<table><tr><td><blockquote>q</blockquote></td><td>x</td></tr></table>
+    , "\n| > q | x |\n|---|---|\n");
+}
+
+test "browser.markdown: blockquote text is passed on as it is written" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var quote: QuoteWriter = .init(&out.writer);
+    try quote.writer.writeAll("One\n\nTwo");
+    try std.testing.expectEqualStrings("> One\n>\n> Two", out.written());
 }
 
 test "browser.markdown: links" {
@@ -722,6 +1131,57 @@ test "browser.markdown: code" {
         \\```
         \\line 1
         \\line 2
+        \\```
+        \\
+    );
+}
+
+test "browser.markdown: inline code" {
+    try testMarkdownHTML("<p>Set <code>max_retries</code> to <code>2*n</code></p>",
+        \\
+        \\Set `max_retries` to `2*n`
+        \\
+    );
+    try testMarkdownHTML("<p><code>a`b</code> and <code>``x``</code></p>",
+        \\
+        \\`` a`b `` and ``` ``x`` ```
+        \\
+    );
+    try testMarkdownHTML(
+        \\<table><thead><tr><th>Type</th></tr></thead>
+        \\<tbody><tr><td><code>string | null</code></td></tr></tbody></table>
+    ,
+        \\
+        \\| Type |
+        \\|---|
+        \\| `string \| null` |
+        \\
+    );
+}
+
+test "browser.markdown: empty inline code" {
+    try testMarkdownHTML("<p>a<code></code>b<code> </code>c<code><img src=\"/x.png\"></code>d</p>",
+        \\
+        \\ab c![](http://localhost/x.png)d
+        \\
+    );
+}
+
+test "browser.markdown: links inside inline code" {
+    try testMarkdownHTML("<p>See <code><a href=\"/vec\">Vec</a></code> and <code><a href=\"/vec\">Vec</a>&lt;<a href=\"/t\">T</a>&gt;</code></p>",
+        \\
+        \\See [`Vec`](http://localhost/vec) and `Vec<T>`
+        \\
+    );
+}
+
+test "browser.markdown: inline markup inside code is literal" {
+    try testMarkdownHTML("<p><code><b>x</b> <i>y</i> <img src=\"/e.png\" alt=\"z\"></code> <code>a<img alt=\"``\"></code></p><pre><a href=\"/f\">f</a>(<em>a</em>)</pre>",
+        \\
+        \\`x y z` ``` a`` ```
+        \\
+        \\```
+        \\f(a)
         \\```
         \\
     );
@@ -899,18 +1359,23 @@ test "browser.markdown: anchor without href is plain text" {
     , "");
 }
 
-test "browser.markdown: hidden elements are skipped" {
+test "browser.markdown: inline aria-hidden is cut, block containers kept" {
     try testMarkdownHTML(
         \\<p>before</p>
         \\<p style="display:none">inline</p>
         \\<div hidden><p>attribute</p></div>
         \\<p aria-hidden="true">aria</p>
         \\<span aria-hidden="TRUE">aria caps</span>
+        \\<span style="display:inline-block" aria-hidden="true">icon lig</span>
+        \\<div aria-hidden="true"><span>kept child</span></div>
         \\<p aria-hidden="false">aria false</p>
         \\<details><summary>Summary</summary><p>collapsed</p></details><dialog><p>closed dialog</p></dialog><p>after</p>
     ,
         \\
         \\before
+        \\
+        \\aria
+        \\kept child
         \\
         \\aria false
         \\Summary
@@ -918,6 +1383,56 @@ test "browser.markdown: hidden elements are skipped" {
         \\after
         \\
     );
+}
+
+test "browser.markdown: inline aria-hidden holding a block is kept" {
+    try testMarkdownHTML(
+        \\<x-root aria-hidden="true"><h1>Shop</h1></x-root>
+        \\<x-root aria-hidden="true"><x-page><p>nested</p></x-page></x-root>
+        \\<span aria-hidden="true"><div>wrapped</div></span>
+    ,
+        \\
+        \\# Shop
+        \\
+        \\nested
+        \\wrapped
+        \\
+    );
+}
+
+test "browser.markdown: inline aria-hidden with no rendered block is cut" {
+    try testMarkdownHTML(
+        \\<p>before</p>
+        \\<span aria-hidden="true"><div style="display:none">hidden block</div>icon</span>
+        \\<span aria-hidden="true"><svg><foreignObject><div>in svg</div></foreignObject></svg>glyph</span>
+        \\<span aria-hidden="true"><b>nested</b> inline</span>
+        \\<p>after</p>
+    ,
+        \\
+        \\before
+        \\
+        \\after
+        \\
+    );
+}
+
+test "browser.markdown: inline aria-hidden shadow host follows its flat tree" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    frame.url = "http://localhost/";
+
+    const doc = frame.window._document;
+    const host = try doc.createElement("div", null, frame);
+    try host.setHTMLUnsafe(
+        \\<x-app aria-hidden="true"><template shadowrootmode="open"><p>shadow block</p></template></x-app>
+        \\<x-icon aria-hidden="true"><template shadowrootmode="open"><span>star</span></template></x-icon>
+    , null, frame);
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try dump(.{ .root = host.asNode() }, .{}, &aw.writer, frame);
+
+    try testing.expectString("\nshadow block\n", aw.written());
 }
 
 test "browser.markdown: stylesheet display:none is skipped" {

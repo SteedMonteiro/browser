@@ -1,88 +1,204 @@
+// Copyright (C) 2023-2026  Lightpanda (Selecy SAS)
+//
+// Francis Bouvier <francis@lightpanda.io>
+// Pierre Tachoire <pierre@lightpanda.io>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 const std = @import("std");
+const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
+const Factory = @import("../../Factory.zig");
 
+const RuleStore = @import("../../css/RuleStore.zig");
+const StyleManager = @import("../../StyleManager.zig");
+
+const GenericRule = @import("GenericRule.zig");
+const CSSRuleList = @import("CSSRuleList.zig");
 const CSSStyleRule = @import("CSSStyleRule.zig");
+const CSSStyleSheet = @import("CSSStyleSheet.zig");
+const CSSGroupingRule = @import("CSSGroupingRule.zig");
+const CSSStyleDeclaration = @import("CSSStyleDeclaration.zig");
 
+/// A view of one entry in a RuleStore. The sheet keeps one view per rule
+/// (see CSSStyleSheet.ruleView), so a rule read twice is the same object.
 const CSSRule = @This();
 
-pub const Type = union(enum) {
-    style: *CSSStyleRule,
-    charset: void,
-    import: void,
-    media: void,
-    font_face: void,
-    frame: void,
-    keyframes: void,
-    keyframe: void,
-    margin: void,
-    namespace: void,
-    counter_style: void,
-    supports: void,
-    document: void,
-    font_feature_values: void,
-    viewport: void,
-    region_style: void,
-    layer: void,
-    unknown: void,
+pub const Type = enum(u8) {
+    style,
+    generic,
+    grouping,
 };
 
 _type: Type,
-/// Original source text for at-rules (`@keyframes`, `@media`, ...). Empty
-/// for `.style` because `CSSStyleRule.getCssText` constructs its own
-/// serialization from selector + declarations. The bridge dispatches the
-/// most-derived `cssText` accessor (CSSStyleRule's), so this field only
-/// surfaces for opaque at-rule placeholders. See lightpanda-io/browser#2459.
-_text: []const u8 = "",
+_id: u32,
 
-pub fn as(self: *CSSRule, comptime T: type) *T {
-    return self.is(T).?;
-}
+// The rule's position in `_store` when last seen: inserts and deletes shift it.
+_hint: u32,
 
-pub fn is(self: *CSSRule, comptime T: type) ?*T {
-    switch (self._type) {
-        .style => |r| return if (T == CSSStyleRule) r else null,
-        else => return null,
-    }
-}
+// Either the sheet's `_store`, a rule's nested one, or `_detached_store`.
+_store: *RuleStore,
 
-pub fn init(rule_type: Type, frame: *Frame) !*CSSRule {
-    return frame._factory.create(CSSRule{
-        ._type = rule_type,
-    });
-}
-
-/// Construct an at-rule placeholder with stored source text. Used when an
-/// `@keyframes` / `@media` / etc. lands via `insertRule` or `replaceSync`
-/// so that JS-side reads via `cssRules` see the rule (matching length and
-/// `cssText`) without the CSS engine actually applying it.
-pub fn initAtRule(rule_type: Type, text: []const u8, frame: *Frame) !*CSSRule {
-    return frame._factory.create(CSSRule{
-        ._type = rule_type,
-        ._text = try frame.dupeString(text),
-    });
-}
-
-pub fn getType(self: *const CSSRule) u16 {
-    return switch (self._type) {
-        // `@layer` rules postdate the legacy numeric type constants, so
-        // their `type` is 0 (CSSOM §6.4.1) — same as unknown at-rules.
-        .layer, .unknown => 0,
-        else => @as(u16, @backingInt(std.meta.activeTag(self._type))) + 1,
+pub fn Subtype(comptime tag: Type) type {
+    return switch (tag) {
+        .style => CSSStyleRule,
+        .generic => GenericRule,
+        .grouping => CSSGroupingRule,
     };
 }
 
-pub fn getCssText(self: *const CSSRule, _: *Frame) []const u8 {
-    return self._text;
+fn tagOf(comptime T: type) Type {
+    if (T == CSSStyleRule) {
+        return .style;
+    }
+    if (T == GenericRule) {
+        return .generic;
+    }
+    if (T == CSSGroupingRule) {
+        return .grouping;
+    }
+    @compileError(@typeName(T) ++ " is not a CSSRule subtype");
 }
 
-fn getParentRule(_: *const CSSRule) ?*CSSRule {
-    return null;
+// Takes a const rule but returns a mutable subtype; see Node.subtype.
+pub fn subtype(self: *const CSSRule, comptime T: type) *T {
+    const offset = comptime Factory.chainOffsetOf(T, T) - Factory.chainOffsetOf(T, CSSRule);
+    const sub: *T = @ptrFromInt(@intFromPtr(self) + offset);
+    if (comptime lp.IS_DEBUG) {
+        // The arithmetic rides on the factory allocating the chain in one
+        // block; the _proto_canary back pointer checks it.
+        std.debug.assert(Factory.protoOf(sub) == self);
+    }
+    return sub;
 }
 
-fn getParentStyleSheet(self: *const CSSRule) ?*CSSRule {
-    _ = self;
-    return null;
+pub fn is(self: *const CSSRule, comptime T: type) ?*T {
+    if (self._type != comptime tagOf(T)) {
+        return null;
+    }
+    return self.subtype(T);
+}
+
+pub fn as(self: *const CSSRule, comptime T: type) *T {
+    return self.is(T).?;
+}
+
+/// The rule's entry. Only valid until the list next changes.
+pub fn entry(self: *CSSRule) *RuleStore.Entry {
+    const index = self._store.indexOf(self._id, self._hint).?;
+    self._hint = index;
+    return &self._store.entries()[index];
+}
+
+pub fn changed(self: *const CSSRule, frame: *Frame) void {
+    if (self._store._detached) {
+        // removed from the sheet. Not in any cascade
+        return;
+    }
+    self._store._sheet.rulesModified(frame);
+}
+
+pub fn getType(self: *CSSRule) u16 {
+    return self.entry()._kind.ruleType();
+}
+
+pub fn getCssText(self: *CSSRule, frame: *Frame) ![]const u8 {
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    try writeCssText(self.entry(), &buf, frame);
+    return buf.written();
+}
+
+fn writeCssText(rule: *const RuleStore.Entry, buf: *std.Io.Writer.Allocating, frame: *Frame) std.Io.Writer.Error!void {
+    const children = rule._children orelse {
+        if (rule._kind == .style) {
+            return writeStyleRule(rule, buf, frame);
+        }
+        // kept as written
+        return buf.writer.writeAll(rule.text());
+    };
+    if (rule._kind == .style and children.entries().len == 0) {
+        return writeStyleRule(rule, buf, frame);
+    }
+    // A grouping rule, or a style rule with nested rules. As Chrome writes
+    // it: one child a line, not re-indented.
+    try buf.writer.print("{s} {{\n", .{rule.text()});
+    if (rule._block.length() > 0) {
+        // Nested in a style rule, its declarations are that rule's
+        try buf.writer.writeAll("  ");
+        try CSSStyleDeclaration.formatBlock(&rule._block, &buf.writer, frame);
+        try buf.writer.writeByte('\n');
+    }
+    for (children.entries()) |*child| {
+        try buf.writer.writeAll("  ");
+        try writeCssText(child, buf, frame);
+        try buf.writer.writeByte('\n');
+    }
+    try buf.writer.writeByte('}');
+}
+
+// A style rule without nested rules: one line.
+fn writeStyleRule(rule: *const RuleStore.Entry, buf: *std.Io.Writer.Allocating, frame: *Frame) !void {
+    try buf.writer.print("{s} {{ ", .{rule.text()});
+    if (rule._block.length() > 0) {
+        try CSSStyleDeclaration.formatBlock(&rule._block, &buf.writer, frame);
+        try buf.writer.writeByte(' ');
+    }
+    try buf.writer.writeByte('}');
+}
+
+fn getParentRule(self: *const CSSRule) ?*CSSRule {
+    // null once removed (the rule sits in the sheet's detached store)
+    return self._store._owner;
+}
+
+/// The rules nested in this one. Either a grouping rule's, or a style rule's (CSS nesting).
+pub fn childStore(self: *CSSRule, frame: *Frame) !*RuleStore {
+    const own = self.entry();
+    // A style rule's is only created when something is nested in it
+    const store = own._children orelse blk: {
+        const store = try RuleStore.init(frame.page_group.recycling, self._store._sheet, self._store._depth + 1);
+        store._detached = self._store._detached;
+        own._children = store;
+        break :blk store;
+    };
+    store._owner = self;
+    return store;
+}
+
+/// cssRules of a rule that holds rules. [SameObject]: the bridge caches it on
+/// the rule's wrapper, so this runs once per wrapper.
+pub fn childList(self: *CSSRule, frame: *Frame) !js.NoIdentity(CSSRuleList) {
+    return .wrap(try CSSRuleList.init(try self.childStore(frame), frame));
+}
+
+pub fn insertChildRule(self: *CSSRule, rule: []const u8, maybe_index: ?u32, frame: *Frame) !u32 {
+    const store = try self.childStore(frame);
+    return store._sheet.insertChildRule(store, rule, maybe_index orelse 0, frame);
+}
+
+pub fn deleteChildRule(self: *CSSRule, index: u32, frame: *Frame) !void {
+    // Not childStore: a style rule with nothing nested in it would get a store
+    const store = self.entry()._children orelse return error.IndexSizeError;
+    return store._sheet.deleteChildRule(store, index, frame);
+}
+
+fn getParentStyleSheet(self: *const CSSRule) ?*CSSStyleSheet {
+    if (self._store._detached) {
+        return null;
+    }
+    return self._store._sheet;
 }
 
 pub const JsApi = struct {

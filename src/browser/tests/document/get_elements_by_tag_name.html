@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 <div>0</div>
 <div>1</div>
@@ -25,7 +26,7 @@
 <script id=basic>
   {
     const all = document.getElementsByTagName('*');
-    testing.expectEqual(24, all.length);
+    testing.expectEqual(25, all.length);
     testing.expectEqual(false, "values" in all);
     testing.expectEqual(false, "entries" in all);
     testing.expectEqual(false, "forEach" in all);
@@ -172,5 +173,22 @@
     const list = document.getElementsByTagName('div');
     testing.expectEqual('0', list[0].textContent);
     testing.expectEqual(3, list.length);
+  }
+</script>
+
+<script id=long_custom_tag_name>
+  {
+    // Longer than a String keeps inline, so the filter is copied.
+    const el = document.createElement('my-long-custom-element');
+    el.id = 'long';
+    document.body.appendChild(el);
+    const upper = document.getElementsByTagName('MY-LONG-CUSTOM-ELEMENT');
+    const list = document.getElementsByTagName('my-long-custom-element');
+    testing.expectEqual(1, list.length);
+    testing.expectEqual('long', list[0].id);
+    testing.expectEqual(1, upper.length);
+    testing.expectEqual(0, document.getElementsByTagName('my-long-custom-elements').length);
+    el.remove();
+    testing.expectEqual(0, list.length);
   }
 </script>

@@ -34,8 +34,6 @@ const screenshot = @import("screenshot.zig");
 const capture = @import("capture.zig");
 const RenderTree = @import("RenderTree.zig");
 
-const Node = @import("webapi/Node.zig");
-
 const log = lp.log;
 const flate = std.compress.flate;
 const Allocator = std.mem.Allocator;

@@ -29,7 +29,6 @@ const Command = lp.Command;
 const Schema = lp.Schema;
 const Recorder = lp.Recorder;
 const ScriptRuntime = lp.Runtime;
-const Candidate = zenai.provider.Candidate;
 
 const App = @import("../App.zig");
 const Conversation = @import("Conversation.zig");
@@ -162,6 +161,8 @@ app_dir: ?[]const u8,
 /// other settings doesn't clobber the remembered provider.
 no_llm_persisted: bool,
 model_base_url: ?[:0]const u8,
+/// Backs the `X-HF-Bill-To` header the AI client borrows; see `hfBillHeaders`.
+hf_bill_header: [1]std.http.Header = undefined,
 /// Cached chat-model ids for the current provider, backed by
 /// `model_completion_arena`; invalidated on `/provider` switch.
 model_completions: ?ModelCompletions,
@@ -176,6 +177,8 @@ conversation: Conversation,
 model: []u8,
 /// Per-turn reasoning budget for LLM turns. Mutable at runtime via `/effort`.
 effort: Config.Effort,
+/// `--temperature`: null leaves the provider's default.
+temperature: ?f32,
 script_file: ?[]const u8,
 /// `--url`: opened before the first turn, so a `--task` run does not spend a
 /// model turn navigating to its own start page.
@@ -193,6 +196,10 @@ synthetic_tool_call_id: u32 = 0,
 /// and the navigation a read tool's `url` made.
 save_calls: std.ArrayList(SavedCall) = .empty,
 capturing_for_save: bool = false,
+/// Set while the model repairs a `--save` script whose replay came back
+/// empty: it may read the page the replay left, not act on it or leave it.
+save_repair: bool = false,
+prompt_target: ?PromptTarget = null,
 /// Aggregate Anthropic/OpenAI/Gemini token usage across every model call.
 /// Printed as a structured `$usage ...` line on stderr at the end of `--task`
 /// (one-shot) mode so wrappers can capture per-task cost.
@@ -224,12 +231,10 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
     if (opts.capture_final_only and opts.capture_dir == null) return error.CaptureNeedsDirectory;
     if (opts.viewport_width) |width| if (width == 0 or width > 8192) return error.InvalidViewport;
     if (opts.viewport_height) |height| if (height == 0 or height > 8192) return error.InvalidViewport;
-    var providers_buf: [@typeInfo(Config.AiProvider).@"enum".field_names.len]Candidate = undefined;
-    const found_providers = settings.availableProviders(&providers_buf);
+    var providers_buf: settings.ProviderBuf = undefined;
+    const found_providers = settings.availableProviders(&providers_buf, null);
     const available_providers = try allocator.alloc([]const u8, found_providers.len);
-    for (found_providers, 0..) |f, i| {
-        available_providers[i] = @tagName(f.provider);
-    }
+    for (found_providers, available_providers) |p, *name| name.* = @tagName(p);
 
     if (opts.task != null and opts.script_file != null) {
         log.fatal(.app, "conflicting flags", .{
@@ -257,6 +262,10 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         });
         return error.ConflictingFlags;
     }
+    if (opts.temperature) |t| if (t < 0) {
+        log.fatal(.app, "invalid --temperature", .{ .value = t, .hint = "temperature must be non-negative" });
+        return error.InvalidArgument;
+    };
     if (opts.no_llm and opts.provider != null) {
         log.warn(.app, "ignoring --provider", .{ .reason = "--no-llm takes precedence" });
     }
@@ -295,7 +304,7 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
     const banner_before = will_repl and (!resolve or settings.hasDetectableKey(opts, remembered));
     if (banner_before) welcome.print(resolve);
 
-    var resolved: ?settings.ResolvedProvider = if (resolve) try settings.resolveCredentials(allocator, opts, remembered, will_repl) else null;
+    var resolved: ?settings.ResolvedProvider = if (resolve) try settings.resolveCredentials(allocator, if (opts.provider == null or opts.provider == .lightpanda) try app.loadedCloud() else null, opts, remembered, will_repl) else null;
     // Before the ai_client errdefer, so on unwind the client goes first.
     errdefer if (resolved) |*r| r.credential.deinit(allocator);
 
@@ -321,21 +330,21 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         model = resolved_model;
     };
 
-    const effort = settings.resolveEffort(opts, remembered, will_repl, if (resolved) |r| r.credential.provider else null);
+    const effort = settings.resolveEffort(opts, remembered, will_repl, if (resolved) |r| r.credential.tag() else null);
     const verbosity = settings.resolveVerbosity(opts, remembered);
     const stream_enabled = settings.resolveStream(remembered);
-    browser_tools.search_engine = opts.search_engine orelse settings.resolveSearchEngine(remembered);
+    browser_tools.search.engine = opts.search_engine orelse settings.resolveSearchEngine(remembered);
     // A keyless engine over its cap fails every search; silence reads as a bad
     // agent rather than a missing key.
-    if (browser_tools.searchKeyStatus(browser_tools.search_engine)) |key| switch (key.state) {
+    if (browser_tools.search.keyStatus(browser_tools.search.engine)) |key| switch (key.state) {
         .set => {},
         .keyless => log.info(.app, "keyless search endpoint", .{ .env_var = key.env_var, .limit = "rate-limited per client IP" }),
-        .missing => log.warn(.app, "search key missing", .{ .env_var = key.env_var, .engine = @tagName(browser_tools.search_engine) }),
+        .missing => log.warn(.app, "search key missing", .{ .env_var = key.env_var, .engine = @tagName(browser_tools.search.engine) }),
     };
 
     if (resolved) |r| {
         if (r.source == .picked) {
-            settings.saveRemembered(.{ .provider = r.credential.provider, .model = model, .effort = effort, .verbosity = verbosity, .stream = stream_enabled, .search_engine = browser_tools.search_engine }) catch {};
+            settings.saveRemembered(.{ .provider = r.credential.provider, .model = model, .effort = effort, .verbosity = verbosity, .stream = stream_enabled, .search_engine = browser_tools.search.engine }) catch {};
         }
         // provider/model now live in the status bar; just space before the help
         std.debug.print("\n", .{});
@@ -373,6 +382,7 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         .conversation = .init(allocator, system_prompt),
         .model = model,
         .effort = effort,
+        .temperature = opts.temperature,
         .stream_enabled = stream_enabled,
         .script_file = opts.script_file,
         .start_url = opts.url,
@@ -394,8 +404,9 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         viewport.height = opts.viewport_height orelse viewport.height;
         self.ts.browser.setViewportOverride(viewport);
     }
+    if (app.config.cookieFile()) |path| lp.cookies.loadFromFile(self.ts.session, path);
 
-    self.ai_client = if (self.credential) |*c| try zenai.provider.Client.init(lp.io, allocator, c.provider, c.keySlice(), .{ .base_url = opts.base_url, .retry_policy = .long_running, .bill_to = hfBillTo(c.provider), .environ = lp.environ(), .account_id = c.accountId() }) else null;
+    self.ai_client = if (self.credential) |*c| try self.newClient(c) else null;
     errdefer if (self.ai_client) |c| c.deinit(allocator);
 
     if (opts.trace) |path| {
@@ -441,6 +452,7 @@ pub fn deinit(self: *Agent) void {
     self.allocator.free(self.conversation.system_prompt);
     self.conversation.deinit();
     self.model_completion_arena.deinit();
+    if (self.ts.browser.app.config.cookieJarFile()) |path| lp.cookies.saveToFile(&self.ts.session.cookie_jar, path);
     self.ts.deinit();
     if (self.ai_client) |ai_client| ai_client.deinit(self.allocator);
     if (self.credential) |*c| c.deinit(self.allocator);
@@ -486,19 +498,17 @@ fn globalTools() []const ProviderTool {
 
 /// Called from the sighandler thread. Flips `cancel_requested` for the LLM
 /// streaming/HTTP probe and any code polling `Session.isCancelled`, then asks
-/// V8 to bail out of whatever JS is running. Both hooks are thread-safe
-/// (`Env.terminate` takes a mutex); no terminal touches from this context.
+/// V8 to bail out of whatever JS is running. No terminal touches from this
+/// context.
 fn requestCancel(self: *Agent) void {
     self.cancel_requested.store(true, .release);
     self.http_interrupt.fire();
     {
         self.script_runtime_mutex.lockUncancelable(lp.io);
         defer self.script_runtime_mutex.unlock(lp.io);
-        if (self.active_script_runtime) |runtime| {
-            runtime.terminate();
-        }
+        if (self.active_script_runtime) |runtime| runtime.cancel();
     }
-    self.ts.browser.env.terminate();
+    self.ts.browser.env.requestTerminate();
 }
 
 /// Lives in main's stack so it can be registered with the sighandler before the
@@ -525,6 +535,10 @@ pub const SigBridge = struct {
 fn beforeTurnRequest(ctx: *anyopaque) void {
     const self: *Agent = @ptrCast(@alignCast(ctx));
     self.conversation.compactForRequest();
+    // A delta builds on the full tree, so the model must still have it whole.
+    if (self.ts.tree_seen.key != null and !self.conversation.holdsResult("tree", self.ts.tree_seen.text.items)) {
+        self.ts.tree_seen.key = null;
+    }
     beforeRequest(ctx);
 }
 
@@ -694,6 +708,9 @@ fn runTurn(self: *Agent, input: TurnInput) bool {
         else
             self.terminal.printInfo("(no response from model)", .{});
     }
+    if (self.prompt_target) |target| {
+        if (target.data) |d| self.printData(target.cmd.tool, d);
+    }
     self.conversation.prune();
     return true;
 }
@@ -788,21 +805,68 @@ fn runRepl(self: *Agent) void {
         switch (cmd) {
             .comment => continue :repl,
             .llm => |lc| {
-                var label_buf: [32]u8 = undefined;
-                const label = std.mem.print(&label_buf, "/{s}", .{@tagName(lc)}) catch "/?";
-                if (!self.requireLlm(label)) continue :repl;
-                _ = self.runTurn(.{ .prompt = lc.prompt(), .record_comment = line, .capture_for_save = true, .label = label });
+                _ = self.runPromptTurn(aa, @tagName(lc), lc.prompt(), line);
             },
-            .tool_call => |tc| {
+            .prompt => |p| {
+                var label_buf: [32]u8 = undefined;
+                const label = std.mem.print(&label_buf, "/{s}", .{@tagName(p.tool)}) catch "/?";
+                if (self.credential == null) {
+                    self.terminal.printError("{s}: text without key=value is a prompt and needs an LLM. Pass the fields as key=value (/help {s}), or " ++ llm_setup_hint ++ ".", .{ label, @tagName(p.tool) });
+                    continue :repl;
+                }
+                const prompt = promptCommandText(aa, p) catch continue :repl;
+                self.prompt_target = .{ .cmd = p, .arena = aa };
+                defer self.prompt_target = null;
+                _ = self.runTurn(.{ .prompt = prompt, .record_comment = line, .capture_for_save = true, .label = label });
+            },
+            .tool_call => |parsed| {
+                var tc = parsed;
+                if (tc.tool == .login and tc.args == null) {
+                    const names = browser_tools.lpEnvNames(aa) catch continue :repl;
+                    const has_key = zenai.decisions.envProvider(lp.environ(), App.decision_provider_env_var_name) != null;
+                    switch (Command.bareLogin(aa, names, has_key) catch continue :repl) {
+                        .args => |args| tc.args = args,
+                        .prompt => |prompt| {
+                            self.terminal.printInfo("no decision model key (" ++ App.decision_env_hint ++ "); asking the model instead", .{});
+                            _ = self.runPromptTurn(aa, tc.name(), prompt, line);
+                            continue :repl;
+                        },
+                        .usage => |message| {
+                            self.terminal.printError("{s}", .{message});
+                            continue :repl;
+                        },
+                    }
+                }
                 self.terminal.beginTool(tc.name(), slash_split.?.rest);
                 const result = self.runCommand(aa, tc);
                 self.terminal.endTool();
+
+                // Tried before checking the key: the replay path needs none.
+                if (result.failure == .missing_api_key) {
+                    // No prompt means no model may see this command (a literal
+                    // password), so it is not recorded into the conversation
+                    // either.
+                    const prompt = Command.fallbackPrompt(aa, tc) catch null orelse {
+                        self.printCommandResult(tc, result);
+                        continue :repl;
+                    };
+                    self.terminal.printInfo("no decision model key (" ++ App.decision_env_hint ++ "); asking the model instead", .{});
+                    if (!self.runPromptTurn(aa, tc.name(), prompt, line)) {
+                        self.printCommandResult(tc, result);
+                    }
+                    continue :repl;
+                }
+
                 self.printCommandResult(tc, result);
                 if (!result.is_error) {
-                    const replayable = Command.fromToolCall(tc.tool, withSelector(aa, tc.args, result.selector));
+                    const replayable = Command.fromToolCall(tc.tool, replayArgs(aa, tc.args, .{
+                        .selector = result.selector,
+                        .replay_args = result.replay_args,
+                    }));
                     self.recordSaveCommand(navigationGoto(aa, tc.tool, tc.args, result.navigated) orelse replayable);
                 }
-                self.recordSlashToolCall(command_text, tc.name(), tc.args, result) catch |err| {
+                const seen = tc.forModel(aa, command_text) catch continue :repl;
+                self.recordSlashToolCall(seen.line, tc.name(), seen.args, result) catch |err| {
                     self.terminal.printWarning("LLM conversation out of sync (/{s}: {s}); next prompt may not see this action", .{ tc.name(), @errorName(err) });
                 };
             },
@@ -869,9 +933,9 @@ fn handleStream(self: *Agent, rest: []const u8) void {
 /// `/searchEngine`: bare prints the current engine; an argument sets and
 /// persists it, warning when the chosen engine's API key is unset.
 fn handleSearchEngine(self: *Agent, rest: []const u8) void {
-    self.setEnumOption("searchEngine", &browser_tools.search_engine, rest);
-    const selected = std.meta.stringToEnum(browser_tools.SearchEngine, rest) orelse return;
-    const key = browser_tools.searchKeyStatus(selected) orelse return;
+    self.setEnumOption("searchEngine", &browser_tools.search.engine, rest);
+    const selected = std.meta.stringToEnum(browser_tools.search.Engine, rest) orelse return;
+    const key = browser_tools.search.keyStatus(selected) orelse return;
     switch (key.state) {
         .set => {},
         .keyless => self.terminal.printInfo("{s} is not set; using the keyless endpoint (rate-limited per client IP)", .{key.env_var}),
@@ -902,7 +966,8 @@ fn handleUsage(self: *Agent) void {
 
 /// Drop everything tied to the conversation: history (system prompt re-seeds
 /// lazily next turn), cumulative usage, the recorded action buffer and its save
-/// destination, and DOM node IDs. Shared by `/clear` and `/reset`.
+/// destination, DOM node IDs, and the tree the next `tree delta` diffs against.
+/// Shared by `/clear` and `/reset`.
 fn clearConversation(self: *Agent) void {
     self.conversation.rollback(0);
     self.save_buffer.reset();
@@ -910,6 +975,7 @@ fn clearConversation(self: *Agent) void {
     self.save_path = null;
     self.total_usage = .{};
     self.ts.registry.reset();
+    self.ts.tree_seen.key = null;
 }
 
 /// Forget the conversation while leaving the browser session live — loaded page
@@ -949,7 +1015,16 @@ const provider_off_keyword = "null";
 
 /// Keyless local providers (placeholder key), so reachability needs a live probe.
 /// Parallel to `local_completable`.
-const local_providers = [_]Config.AiProvider{ .ollama, .llama_cpp };
+const local_providers = zenai.provider.local_providers;
+
+/// Send a prebuilt prompt as a turn, the way `/logout` and the fallback for
+/// `/acceptCookies` and `/login` do. False when there is no model to send to.
+fn runPromptTurn(self: *Agent, arena: std.mem.Allocator, name: []const u8, prompt: []const u8, line: []const u8) bool {
+    const label = arena.print("/{s}", .{name}) catch "/?";
+    if (!self.requireLlm(label)) return false;
+    _ = self.runTurn(.{ .prompt = prompt, .record_comment = line, .capture_for_save = true, .label = label });
+    return true;
+}
 
 fn requireLlm(self: *Agent, name: []const u8) bool {
     if (self.credential == null) {
@@ -990,7 +1065,7 @@ fn reportSaved(self: *Agent, label: []const u8, value: []const u8) void {
         self.terminal.printInfo("{s}: {s}", .{ label, value });
         return;
     }
-    if (settings.saveRemembered(.{ .provider = provider, .model = self.model, .effort = self.effort, .verbosity = self.terminal.verbosity, .stream = self.stream_enabled, .search_engine = browser_tools.search_engine })) {
+    if (settings.saveRemembered(.{ .provider = provider, .model = self.model, .effort = self.effort, .verbosity = self.terminal.verbosity, .stream = self.stream_enabled, .search_engine = browser_tools.search.engine })) {
         self.terminal.printInfo("{s}: {s} (saved to {s})", .{ label, value, settings.remembered_path });
     } else |_| {
         self.terminal.printInfo("{s}: {s}", .{ label, value });
@@ -1028,25 +1103,14 @@ fn handleProvider(self: *Agent, _: std.mem.Allocator, rest: []const u8) void {
     // Re-selecting vertex (token refresh) or a subscription provider (the
     // keep/login/logout menu) falls through instead of no-op'ing.
     const vertex_project = provider == .vertex and settings.vertexProjectMode();
-    const sub_desc = auth.descriptorFor(provider);
+    const sub_desc = if (Config.zenaiProvider(provider)) |tag| auth.descriptorFor(tag) else null;
     if (self.credential) |current| if (provider == current.provider and !vertex_project and sub_desc == null) {
         self.terminal.printInfo("provider: {s}", .{@tagName(provider)});
         return;
     };
-    if (vertex_project) {
-        const token = settings.gcloudAccessToken(self.allocator) catch |err| {
-            self.terminal.printError("could not obtain a Vertex access token: {s} (details above)", .{@errorName(err)});
-            return;
-        };
-        self.setProvider(.{ .provider = .vertex, .key = .{ .owned = token } }) catch |err| {
-            self.allocator.free(token);
-            self.terminal.printError("failed to set provider: {s}", .{@errorName(err)});
-        };
-        return;
-    }
     // Subscription provider: menu over the stored session, or first-time login.
     if (sub_desc) |desc| {
-        var owned = if (auth.sessionFor(self.allocator, provider) catch null) |stored|
+        var owned = if (auth.sessionFor(self.allocator, desc.provider) catch null) |stored|
             self.promptStoredSubscription(desc, stored) orelse return
         else
             self.subscriptionLogin(desc) orelse return;
@@ -1056,24 +1120,19 @@ fn handleProvider(self: *Agent, _: std.mem.Allocator, rest: []const u8) void {
         };
         return;
     }
-    const key = zenai.provider.envApiKey(lp.environ(), provider) orelse {
-        if (provider == .vertex) {
-            self.terminal.printError("vertex needs VERTEX_API_KEY (express mode) or GOOGLE_CLOUD_PROJECT (project mode, token via gcloud)", .{});
-            return;
-        }
-        self.terminal.printError("no API key for {s}; set {s}", .{ @tagName(provider), zenai.provider.envVarName(provider) });
+    const cloud = if (provider == .lightpanda) self.ts.browser.app.loadedCloud() catch {
+        self.terminal.printError("{s} unavailable: out of memory", .{@tagName(provider)});
+        return;
+    } else null;
+    var credential = (settings.credentialFor(self.allocator, cloud, provider, self.model_base_url) catch |err| {
+        self.terminal.printError("{s} unavailable: {s} (details above)", .{ @tagName(provider), @errorName(err) });
+        return;
+    }) orelse {
+        self.terminal.printError("no credentials for {s}; set {s}", .{ @tagName(provider), settings.keyHint(provider) });
         return;
     };
-    // Ollama's key is a placeholder, so probe the server instead of trusting it.
-    if (provider == .ollama and settings.detectLocalProvider(self.allocator, .ollama, self.model_base_url) == null) {
-        self.terminal.printError("no Ollama server with a pulled model at {s}", .{self.model_base_url orelse zenai.provider.ollama_default_base_url});
-        return;
-    }
-    if (provider == .llama_cpp and settings.detectLocalProvider(self.allocator, .llama_cpp, self.model_base_url) == null) {
-        self.terminal.printError("no llama.cpp server with a loaded model at {s}", .{self.model_base_url orelse zenai.provider.llama_cpp_default_base_url});
-        return;
-    }
-    self.setProvider(.{ .provider = provider, .key = .{ .env = key } }) catch |err| {
+    self.setProvider(credential) catch |err| {
+        credential.deinit(self.allocator);
         self.terminal.printError("failed to set provider: {s}", .{@errorName(err)});
     };
 }
@@ -1116,7 +1175,7 @@ fn promptStoredSubscription(self: *Agent, desc: *const auth.Descriptor, stored: 
         return null;
     };
     self.terminal.printInfo("{s} logged out.", .{desc.label});
-    if (self.credential) |c| if (c.provider == desc.provider) self.disableProvider();
+    if (self.credential) |c| if (c.provider == Config.aiProvider(desc.provider)) self.disableProvider();
     return null;
 }
 
@@ -1134,22 +1193,33 @@ fn disableProvider(self: *Agent) void {
 
 /// `HF_BILL_TO` org for routed requests; null for non-HF providers. Without it,
 /// requests bill the token owner's personal account instead of the org.
-fn hfBillTo(provider: Config.AiProvider) ?[]const u8 {
-    if (provider != .huggingface) return null;
-    const v = std.c.getenv("HF_BILL_TO") orelse return null;
-    return std.mem.span(v);
+/// `X-HF-Bill-To` from HF_BILL_TO for Hugging Face, so the router bills that
+/// org instead of the token owner. The result borrows `self`.
+fn hfBillHeaders(self: *Agent) []const std.http.Header {
+    const v = std.c.getenv("HF_BILL_TO") orelse return &.{};
+    self.hf_bill_header = .{.{ .name = "X-HF-Bill-To", .value = std.mem.span(v) }};
+    return &self.hf_bill_header;
+}
+
+fn newClient(self: *Agent, credential: *const settings.Credential) !zenai.provider.Client {
+    var endpoint = credential.endpoint(self.model_base_url);
+    if (credential.provider == .huggingface) endpoint.extra_headers = self.hfBillHeaders();
+    return zenai.provider.Client.init(lp.io, self.allocator, endpoint, .{
+        .retry_policy = .long_running,
+        .http_client = &self.ts.browser.app.http_client,
+    });
 }
 
 /// `credential` transfers ownership of its key resources on success; on error
 /// the caller still owns them. The previous credential is released only after
 /// the old client is gone.
 fn setProvider(self: *Agent, credential: settings.Credential) !void {
-    const new_client = try zenai.provider.Client.init(lp.io, self.allocator, credential.provider, credential.keySlice(), .{ .base_url = self.model_base_url, .retry_policy = .long_running, .bill_to = hfBillTo(credential.provider), .environ = lp.environ(), .account_id = credential.accountId() });
+    const new_client = try self.newClient(&credential);
     errdefer new_client.deinit(self.allocator);
 
     // A same-provider re-select (vertex token refresh) must not reset the model.
     const same_provider = if (self.credential) |c| c.provider == credential.provider else false;
-    const new_model = try self.allocator.dupe(u8, if (same_provider) self.model else zenai.provider.defaultModel(credential.provider));
+    const new_model = try self.allocator.dupe(u8, if (same_provider) self.model else credential.defaultModel());
     if (self.ai_client) |client| client.deinit(self.allocator);
     if (self.credential) |*c| c.deinit(self.allocator);
     self.credential = credential;
@@ -1159,15 +1229,15 @@ fn setProvider(self: *Agent, credential: settings.Credential) !void {
     self.model_completions = null;
     self.allocator.free(self.model);
     self.model = new_model;
-    if (auth.descriptorFor(credential.provider)) |d| {
+    if (auth.descriptorFor(credential.tag())) |d| {
         self.terminal.printInfo("provider: {s} ({s})", .{ @tagName(credential.provider), d.label });
     } else {
         self.terminal.printInfo("provider: {s}", .{@tagName(credential.provider)});
     }
-    if (zenai.provider.defaultEffort(credential.provider)) |e| if (e != self.effort) {
-        self.effort = e;
-        self.terminal.printInfo("effort: {s} ({s} default)", .{ @tagName(e), @tagName(credential.provider) });
-    };
+    if (zenai.provider.omitsEffort(credential.tag()) and self.effort != .null) {
+        self.effort = .null;
+        self.terminal.printInfo("effort: null ({s} default)", .{@tagName(credential.provider)});
+    }
     self.reportSaved("model", self.model);
     // Prime the completion cache on the command, not on a `/model` keystroke.
     _ = completionModels(self, self.allocator);
@@ -1193,8 +1263,57 @@ const PathAndMode = struct { path: []const u8, mode: save.Mode };
 
 const SavedCall = struct {
     selector: ?[]const u8 = null,
+    replay_args: ?[]const u8 = null,
     navigated: bool = false,
+    /// Pinned prompt args as the call ran (conversation arena).
+    args: ?std.json.Value = null,
+    /// An `extract` that matched nothing, so its selectors are wrong for the page.
+    no_data: bool = false,
 };
+
+/// Active `/click the sign in…`-style turn: one target call, read-only tools only.
+const PromptTarget = struct {
+    cmd: Command.Prompt,
+    /// REPL line arena; outlives the turn.
+    arena: std.mem.Allocator,
+    done: bool = false,
+    data: ?[]const u8 = null,
+};
+
+fn urlArg(args: ?std.json.Value) ?std.json.Value {
+    const a = args orelse return null;
+    if (a != .object) return null;
+    const url = a.object.get("url") orelse return null;
+    if (url != .string or url.string.len == 0) return null;
+    return url;
+}
+
+/// A deep copy into `arena`: the model's args live in zenai's per-call arena,
+/// freed before the turn records the call.
+fn pinArgs(arena: std.mem.Allocator, args: ?std.json.Value, pinned: ?std.json.Value) error{OutOfMemory}!?std.json.Value {
+    const p = pinned orelse return args;
+    var obj: std.json.ObjectMap = if (args) |a| (if (a == .object) (try zenai.json.dupeValue(arena, a)).object else .empty) else .empty;
+    var it = p.object.iterator();
+    while (it.next()) |entry| try obj.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    return .{ .object = obj };
+}
+
+/// User turn for a prompt command. Names pinned fields but not their values
+/// (a `fill` value may be a literal secret).
+fn promptCommandText(arena: std.mem.Allocator, p: Command.Prompt) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const name = @tagName(p.tool);
+    try w.print("Make exactly one successful `{s}` call for this request:\n\n{s}\n\n", .{ name, p.text });
+    if (p.args) |args| {
+        try w.writeAll("These fields are fixed and filled in for you, so leave them out:");
+        var it = args.object.iterator();
+        while (it.next()) |entry| try w.print(" `{s}`", .{entry.key_ptr.*});
+        try w.writeAll(".\n");
+    }
+    try w.print("Inspect the current page with the read-only tools if you need to; do not navigate. Once `{s}` succeeds, reply in one short sentence.", .{name});
+    return aw.written();
+}
 
 fn resolveSavePathAndMode(self: *Agent, arena: std.mem.Allocator, filename: ?[]const u8) ?PathAndMode {
     if (self.save_path) |saved| {
@@ -1247,7 +1366,7 @@ fn handleSave(self: *Agent, arena: std.mem.Allocator, rest: []const u8) void {
     }
     const resolved = self.resolveSavePathAndMode(arena, parsed.filename) orelse return;
 
-    save.writeContentFile(resolved.path, self.save_buffer.bytes(), resolved.mode) catch |err| {
+    lp.script_file.write(resolved.path, self.save_buffer.bytes(), resolved.mode == .append) catch |err| {
         self.terminal.printError("failed to save {s}: {s}", .{ resolved.path, @errorName(err) });
         return;
     };
@@ -1327,7 +1446,7 @@ fn synthesizeSave(self: *Agent, arena: std.mem.Allocator, filename: ?[]const u8,
     }
 
     const resolved = self.resolveSavePathAndMode(arena, filename) orelse return;
-    self.synthesizeSaveTo(arena, resolved.path, resolved.mode, prompt);
+    self.synthesizeSaveTo(arena, resolved.path, resolved.mode, prompt, .none);
 }
 
 /// One-shot `--task ... --save`: overwrites the destination without the REPL's
@@ -1337,13 +1456,14 @@ fn saveOneShot(self: *Agent) void {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const path = save.ensureJsExtension(arena.allocator(), self.one_shot_save.?) catch self.one_shot_save.?;
-    self.synthesizeSaveTo(arena.allocator(), path, .replace, self.one_shot_task.?);
+    self.synthesizeSaveTo(arena.allocator(), path, .replace, self.one_shot_task.?, .replay);
 }
+
+const SaveCheck = enum { none, replay };
 
 /// LLM synthesis + write for an already-resolved destination. Shared by the
 /// interactive `/save` and one-shot `--save`.
-fn synthesizeSaveTo(self: *Agent, arena: std.mem.Allocator, path: []const u8, mode: save.Mode, prompt: ?[]const u8) void {
-    const provider_client = self.ai_client.?;
+fn synthesizeSaveTo(self: *Agent, arena: std.mem.Allocator, path: []const u8, mode: save.Mode, prompt: ?[]const u8, check: SaveCheck) void {
     self.refreshAuthIfNeeded();
 
     // Only update feeds the saved script back to the model; append stays
@@ -1372,64 +1492,21 @@ fn synthesizeSaveTo(self: *Agent, arena: std.mem.Allocator, path: []const u8, mo
     const user_msg = self.buildSaveSynthesisMessage(ma, path, previous_script, prompt) catch return self.failSave("out of memory");
     self.conversation.messages.append(self.allocator, .{ .role = .user, .content = user_msg }) catch return self.failSave("out of memory");
 
-    self.http_interrupt.reset();
-    self.terminal.spinner.start();
     self.trace_phase = "save";
     defer self.trace_phase = "turn";
-    var result = ModelCall.run(
-        self.ts.session,
-        provider_client,
-        self.model,
-        &self.conversation.messages,
-        self.allocator,
-        ma,
-        .{ .context = @ptrCast(self), .callFn = handleToolCall },
-        .{
-            .tools = &.{},
-            .max_turns = 1,
-            .max_tokens = 8192,
-            .tool_choice = .none,
-            .effort = bumpedEffort(self.effort),
-            .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
-            .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
-            .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
-        },
-    ) catch |err| {
-        self.terminal.spinner.cancel();
-        if (self.cancel_requested.load(.acquire)) {
-            self.resetAfterCancel(baseline);
-            return;
-        }
-        log.err(.app, "AI save synthesis error", .{ .err = err });
-        return self.abortSave(baseline, @errorName(err));
+    var script = switch (self.synthesizeScript(arena, .blind)) {
+        .script => |s| s,
+        .cancelled => return self.resetAfterCancel(baseline),
+        .failed => |reason| return self.abortSave(baseline, reason),
     };
-    self.terminal.spinner.stop();
-    defer result.deinit();
-    self.total_usage.add(result.usage);
-
-    if (result.cancelled) {
-        self.resetAfterCancel(baseline);
-        return;
+    if (check == .replay) {
+        script = self.replayAndRepair(arena, script) orelse return self.resetAfterCancel(baseline);
     }
-
-    // `stripCodeFence` accepts an unclosed block, so a truncated script is
-    // indistinguishable from a complete one once it is on disk.
-    if (result.finish_reason == .max_tokens) {
-        return self.abortSave(baseline, "the model ran out of output tokens mid-script");
-    }
-
-    const raw = result.text orelse return self.abortSave(baseline, "the model returned no script");
-
-    // `result.text` lives in the conversation arena, freed by the rollback
-    // below; copy into the command arena first (scrubbing may return its input
-    // as-is).
-    const owned = arena.dupe(u8, save.stripCodeFence(raw)) catch return self.abortSave(baseline, "out of memory");
-    const script = browser_tools.reverseSubstituteEnvVars(arena, owned) catch return self.abortSave(baseline, "out of memory");
 
     // The save turn is a meta-action; keep it out of the ongoing conversation.
     self.conversation.rollback(baseline);
 
-    save.writeContentFile(path, script, mode) catch |err| {
+    lp.script_file.write(path, script, mode == .append) catch |err| {
         self.terminal.printError("failed to save {s}: {s}", .{ path, @errorName(err) });
         return;
     };
@@ -1439,6 +1516,217 @@ fn synthesizeSaveTo(self: *Agent, arena: std.mem.Allocator, path: []const u8, mo
     };
     self.save_buffer.reset();
     self.terminal.printInfo("Saved synthesized script to {s}", .{path});
+}
+
+const Synthesis = union(enum) {
+    /// In the command arena, so it outlives the conversation rollback.
+    script: []const u8,
+    cancelled,
+    failed: []const u8,
+};
+
+const SynthesisMode = enum {
+    blind,
+    /// A few turns with the read-only tools, to check selectors on the page.
+    inspect,
+};
+
+const max_repair_turns = 8;
+
+/// The model's reply stays in the conversation, so a repair turn can follow it.
+fn synthesizeScript(self: *Agent, arena: std.mem.Allocator, mode: SynthesisMode) Synthesis {
+    const inspect = mode == .inspect;
+    self.save_repair = inspect;
+    defer self.save_repair = false;
+    self.http_interrupt.reset();
+    self.terminal.spinner.start();
+    var result = ModelCall.run(
+        self.ts.session,
+        self.ai_client.?,
+        self.model,
+        &self.conversation.messages,
+        self.allocator,
+        self.conversation.arena.allocator(),
+        .{ .context = @ptrCast(self), .callFn = handleToolCall },
+        .{
+            // The full list, as in a prompt turn; `toolOutcome` refuses the rest.
+            .tools = if (inspect) globalTools() else &.{},
+            .max_turns = if (inspect) max_repair_turns else 1,
+            .max_tokens = 8192,
+            .tool_choice = if (inspect) .auto else .none,
+            .effort = bumpedEffort(self.effort).level(),
+            .temperature = self.temperature,
+            .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
+            .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
+            .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
+        },
+    ) catch |err| {
+        self.terminal.spinner.cancel();
+        if (self.cancel_requested.load(.acquire)) return .cancelled;
+        log.err(.app, "AI save synthesis error", .{ .err = err });
+        return .{ .failed = @errorName(err) };
+    };
+    self.terminal.spinner.stop();
+    defer result.deinit();
+    self.total_usage.add(result.usage);
+
+    if (result.cancelled) return .cancelled;
+
+    // `extractCodeBlock` accepts an unclosed block, so a truncated script is
+    // indistinguishable from a complete one once it is on disk.
+    if (result.finish_reason == .max_tokens) return .{ .failed = "the model ran out of output tokens mid-script" };
+
+    const raw = result.text orelse return .{ .failed = "the model returned no script" };
+
+    // `result.text` lives in the conversation arena, freed by the rollback;
+    // copy into the command arena first (scrubbing may return its input as-is).
+    // A model may explain itself before the script, after tool calls above all.
+    const code = save.extractCodeBlock(raw);
+    const owned = arena.dupe(u8, code) catch return .{ .failed = "out of memory" };
+    const script = browser_tools.reverseSubstituteEnvVars(arena, owned) catch return .{ .failed = "out of memory" };
+    return .{ .script = script };
+}
+
+const max_replay_feedback_bytes = 4096;
+const replay_timeout_ms = 60_000;
+
+/// Replays a synthesized script once with no model; when the replay fails or
+/// returns nothing, the model gets one turn to fix it on the page the replay
+/// ended on. A fix is kept only when its own replay passes. A script that
+/// acts on a page is written unchecked rather than replayed. Null when the
+/// user cancelled.
+fn replayAndRepair(self: *Agent, arena: std.mem.Allocator, script: []const u8) ?[]const u8 {
+    if (!readsOnly(script)) return script;
+    const session = self.ts.session;
+    const before = browser_tools.pageIds(arena, session) catch return script;
+    defer browser_tools.closePagesOpenedSince(arena, session, &self.ts.registry, before);
+
+    const replay = self.replayScript(arena, script);
+    const problem = switch (replay) {
+        .ok => return script,
+        .unchecked => |reason| {
+            self.terminal.printWarning("can't replay the script ({s}); saving it unchecked", .{reason});
+            return script;
+        },
+        .cancelled => return null,
+        .failed, .empty => |p| p,
+    };
+    const empty = replay == .empty;
+    self.terminal.printWarning("the script's replay {s}; asking the model to check it", .{firstLine(problem)});
+
+    const diagnosis: []const u8 = if (empty)
+        "An empty result is right when the page holds nothing that matches, as when the run above found nothing either: then reply with the script unchanged. Otherwise the script reads the page wrong"
+    else
+        "The run above found the answer, so the script reads the page wrong";
+    const last_page = browser_tools.lastPageOpenedSince(session, before);
+    const page_note: []const u8 = if (last_page != null)
+        "The page the replay ended on is open, as it is now. It kept loading after the script read it, so if it holds what the script missed, make the script wait for it (goto with waitUntil: \"networkidle\", or waitForSelector)"
+    else
+        "The replay opened no page; the browser holds the page this session last loaded";
+    const feedback = self.conversation.arena.allocator().print(
+        \\I replayed that script once with no model, in this browser session (its
+        \\cookies and storage carry over), and it {s}
+        \\
+        \\{s}. {s}.
+        \\Read it with the read-only tools and try your extract schema on it before
+        \\you answer. Check each selector and each filter against what the page
+        \\actually holds, not against what it usually looks like. Then reply with the
+        \\script in full, with the same output rules: the script alone, no
+        \\explanation.
+    , .{ problem, diagnosis, page_note }) catch return script;
+    self.conversation.messages.append(self.allocator, .{ .role = .user, .content = feedback }) catch return script;
+
+    // The repair's tool calls read the replay's page, not `pages[0]`.
+    session.setToolFrameOverride(last_page);
+    const repair = self.synthesizeScript(arena, .inspect);
+    session.setToolFrameOverride(null);
+    const fixed = switch (repair) {
+        .script => |s| s,
+        .cancelled => return null,
+        .failed => |reason| {
+            self.terminal.printWarning("the fix failed ({s}); keeping the first script", .{reason});
+            return script;
+        },
+    };
+    const ws = &std.ascii.whitespace;
+    if (empty and std.mem.eql(u8, std.mem.trim(u8, fixed, ws), std.mem.trim(u8, script, ws))) {
+        self.terminal.printInfo("the model kept the script: the empty result is the answer", .{});
+        return script;
+    }
+    if (!readsOnly(fixed)) {
+        self.terminal.printWarning("the fix acts on a page, so it can't be checked; keeping the first script", .{});
+        return script;
+    }
+    switch (self.replayScript(arena, fixed)) {
+        .ok => return fixed,
+        .cancelled => return null,
+        .unchecked => |reason| {
+            self.terminal.printWarning("can't replay the fixed script ({s}); keeping the first script", .{reason});
+            return script;
+        },
+        .failed, .empty => |p| {
+            self.terminal.printWarning("the fixed script's replay {s}; keeping the first script", .{firstLine(p)});
+            return script;
+        },
+    }
+}
+
+/// Whether the script calls no tool `BrowserTool.replaySafe` rules out. A
+/// script that fails before its first act would otherwise be "repaired"; the
+/// read-only Runtime still refuses any act this text match misses.
+fn readsOnly(script: []const u8) bool {
+    inline for (comptime std.enums.values(BrowserTool)) |tool| {
+        if (comptime !tool.replaySafe()) {
+            if (std.mem.find(u8, script, "." ++ @tagName(tool) ++ "(") != null) return false;
+        }
+    }
+    return true;
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+}
+
+const Replay = union(enum) {
+    ok,
+    /// Why the replay couldn't run: the script acts on a page, or the
+    /// runtime couldn't start.
+    unchecked: []const u8,
+    cancelled,
+    /// Completes "it …" in a sentence, then the script's console output.
+    failed: []const u8,
+    /// Same, for a run that returned an empty value, which may be the answer.
+    empty: []const u8,
+};
+
+fn replayScript(self: *Agent, arena: std.mem.Allocator, script: []const u8) Replay {
+    const runtime = self.beginScriptRuntime() catch |err| return .{ .unchecked = @errorName(err) };
+    defer self.endScriptRuntime(runtime);
+
+    runtime.timeout_ms = replay_timeout_ms;
+    runtime.read_only = true;
+
+    self.terminal.beginTool("replay", "saved script");
+    // Captured, which keeps the replay's output off stdout.
+    const captured = runtime.runCaptured(arena, script, "replay", max_replay_feedback_bytes);
+    self.terminal.endTool();
+    if (self.cancel_requested.load(.acquire)) return .cancelled;
+    if (runtime.refused) |tool| return .{ .unchecked = arena.print("it calls {s}", .{@tagName(tool)}) catch "it acts on a page" };
+
+    const done = captured catch |err| return .{ .failed = arena.print("failed: {s}", .{@errorName(err)}) catch "failed" };
+    const output = std.mem.trim(u8, done.returned, &std.ascii.whitespace);
+    const logged = std.mem.trim(u8, done.console, &std.ascii.whitespace);
+    const empty = !done.timed_out and done.message == null and browser_tools.isEmptyJson(arena, output);
+    const verdict: []const u8 = if (done.timed_out)
+        arena.print("timed out after {d} s.", .{replay_timeout_ms / 1000}) catch "timed out."
+    else if (done.message) |m|
+        arena.print("failed: {s}", .{m}) catch "failed."
+    else if (empty)
+        arena.print("returned an empty result: {s}", .{output[0..@min(output.len, max_replay_feedback_bytes)]}) catch "returned an empty result."
+    else
+        return .ok;
+    const problem = if (logged.len == 0) verdict else arena.print("{s}\n\nIts console output:\n{s}", .{ verdict, logged }) catch verdict;
+    return if (empty) .{ .empty = problem } else .{ .failed = problem };
 }
 
 /// Persist `path` as the destination reused by a subsequent bare `/save`.
@@ -1475,6 +1763,36 @@ fn logSaveBufferError(self: *Agent, err: anyerror) void {
     self.terminal.printError("save buffer disabled: {s}", .{@errorName(err)});
 }
 
+/// The args a replay should use: the call's own, with any locators the tool
+/// resolved for itself merged over them, and an ephemeral `backendNodeId`
+/// swapped for the selector the tool layer resolved. A decision the tool made
+/// by asking a model — which control dismisses a banner, which field takes the
+/// password — is written into the script this way, so the script repeats the
+/// act instead of paying to decide it again.
+fn replayArgs(arena: std.mem.Allocator, args: ?std.json.Value, saved: SavedCall) ?std.json.Value {
+    return withSelector(arena, withResolved(arena, args, saved.replay_args), saved.selector);
+}
+
+/// `resolved` (a JSON object) put over `args`. Merged, not substituted: the
+/// call's own arguments include the `$LP_*` placeholders, which must stay
+/// placeholders in a recording.
+fn withResolved(arena: std.mem.Allocator, args: ?std.json.Value, resolved: ?[]const u8) ?std.json.Value {
+    const json = resolved orelse return args;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return args;
+    if (parsed != .object) return args;
+
+    var merged: std.json.ObjectMap = blk: {
+        const original = args orelse break :blk .empty;
+        if (original != .object) return args;
+        break :blk original.object.clone(arena) catch return args;
+    };
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        merged.put(arena, entry.key_ptr.*, entry.value_ptr.*) catch return args;
+    }
+    return .{ .object = merged };
+}
+
 /// Swap a call's ephemeral `backendNodeId` for the selector the tool layer
 /// resolved, so the call can be replayed.
 fn withSelector(arena: std.mem.Allocator, args: ?std.json.Value, selector: ?[]const u8) ?std.json.Value {
@@ -1498,10 +1816,7 @@ fn recordSaveCommand(self: *Agent, cmd: Command) void {
 /// `args`/`arena` — record it before either is freed.
 fn navigationGoto(arena: std.mem.Allocator, tool: BrowserTool, args: ?std.json.Value, navigated: bool) ?Command {
     if (!navigated or !tool.navigatesToUrl()) return null;
-    const a = args orelse return null;
-    if (a != .object) return null;
-    const url = a.object.get("url") orelse return null;
-    if (url != .string or url.string.len == 0) return null;
+    const url = urlArg(args) orelse return null;
     var obj: std.json.ObjectMap = .empty;
     obj.put(arena, "url", url) catch return null;
     return Command.fromToolCall(.goto, .{ .object = obj });
@@ -1578,8 +1893,8 @@ fn printSlashHelp(self: *Agent, arena: std.mem.Allocator, target: []const u8) vo
                 .{},
             ),
             .searchEngine => self.terminal.printInfo(
-                "/searchEngine " ++ Config.tagHint(browser_tools.SearchEngine) ++ " — set the web search engine behind the search tool (currently: {s}); saved to {s}. 'auto' " ++ browser_tools.search_cascade_prose ++ "; an explicit engine is used alone. Bare /searchEngine prints the engine.",
-                .{ @tagName(browser_tools.search_engine), settings.remembered_path },
+                "/searchEngine " ++ Config.tagHint(browser_tools.search.Engine) ++ " — set the web search engine behind the search tool (currently: {s}); saved to {s}. 'auto' " ++ browser_tools.search.cascade_prose ++ "; an explicit engine is used alone. Bare /searchEngine prints the engine.",
+                .{ @tagName(browser_tools.search.engine), settings.remembered_path },
             ),
         }
         return;
@@ -1601,11 +1916,12 @@ fn printSlashHelp(self: *Agent, arena: std.mem.Allocator, target: []const u8) vo
         return;
     };
     self.terminal.printInfo("/{s} — {s}", .{ tool_schema.tool_name, tool_schema.description });
+    if (tool_schema.tool == .login) self.terminal.printInfo("{s}", .{Command.bare_login_help});
 }
 
 fn runCommand(self: *Agent, arena: std.mem.Allocator, tc: Command.ToolCall) browser_tools.ToolResult {
     // The terminal can't show an image, but the conversation can.
-    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true, .source = .user, .actor = "native-agent" }) catch |err| .{
+    return browser_tools.call(arena, self.ts.session, &self.ts.registry, tc.name(), tc.args, .{ .inline_image = self.ai_client != null, .record = true, .nav_note = true, .page_tools_seen = &self.ts.page_tools_seen, .tree_seen = &self.ts.tree_seen, .source = .user, .actor = "native-agent" }) catch |err| .{
         .text = switch (err) {
             error.OutOfMemory => "out of memory",
             error.FrameNotLoaded => "no page loaded — run /goto <url> first",
@@ -1645,16 +1961,13 @@ const ScriptOutput = struct {
 
     /// `Runtime.ConsoleObserver` callback: on the first line, clear the live
     /// spinner so output starts clean instead of colliding with the indicator.
-    fn observe(context: *anyopaque) void {
+    fn observe(context: *anyopaque, _: ScriptRuntime.ConsoleMethod, _: []const u8) void {
         const self: *ScriptOutput = @ptrCast(@alignCast(context));
         if (self.emitted) return;
         self.emitted = true;
         self.terminal.endTool();
     }
 };
-
-/// Upper bound on script source, whether read from a file or piped in.
-const max_script_bytes = 10 * 1024 * 1024;
 
 /// `lightpanda run -` reads the script from stdin.
 const stdin_script_path = "-";
@@ -1670,26 +1983,15 @@ fn runScript(self: *Agent, path: []const u8) bool {
         return false;
     };
 
-    const runtime = ScriptRuntime.init(self.allocator, self.ts.browser.app, self.ts.session, &self.ts.registry) catch |err| {
+    const runtime = self.beginScriptRuntime() catch |err| {
         self.terminal.printError("Failed to initialize script runtime: {s}", .{@errorName(err)});
         return false;
     };
-    defer runtime.deinit();
+    defer self.endScriptRuntime(runtime);
     defer if (self.trace) |*trace| trace.browser(self.ts.session, &self.ts.registry);
     const previous_actor = self.ts.session.diagnostics.active_actor;
     self.ts.session.diagnostics.active_actor = "native-script";
     defer self.ts.session.diagnostics.active_actor = previous_actor;
-    self.script_runtime_mutex.lockUncancelable(lp.io);
-    self.active_script_runtime = runtime;
-    self.script_runtime_mutex.unlock(lp.io);
-    defer {
-        self.script_runtime_mutex.lockUncancelable(lp.io);
-        self.active_script_runtime = null;
-        self.script_runtime_mutex.unlock(lp.io);
-        runtime.cancelTerminate();
-        self.ts.browser.env.cancelTerminate();
-        self.cancel_requested.store(false, .release);
-    }
 
     var output: ScriptOutput = .{ .terminal = &self.terminal };
     runtime.console_observer = .{ .context = @ptrCast(&output), .notify = ScriptOutput.observe };
@@ -1711,13 +2013,31 @@ fn runScript(self: *Agent, path: []const u8) bool {
     return true;
 }
 
+/// A script runtime on the agent's session, registered so Ctrl-C cancels it.
+fn beginScriptRuntime(self: *Agent) !*ScriptRuntime {
+    const runtime = try ScriptRuntime.init(self.allocator, self.ts.browser.app, self.ts.session, &self.ts.registry);
+    self.script_runtime_mutex.lockUncancelable(lp.io);
+    self.active_script_runtime = runtime;
+    self.script_runtime_mutex.unlock(lp.io);
+    return runtime;
+}
+
+fn endScriptRuntime(self: *Agent, runtime: *ScriptRuntime) void {
+    self.script_runtime_mutex.lockUncancelable(lp.io);
+    self.active_script_runtime = null;
+    self.script_runtime_mutex.unlock(lp.io);
+    self.ts.browser.env.cancelTerminate();
+    self.cancel_requested.store(false, .release);
+    runtime.deinit();
+}
+
 fn readScriptSource(allocator: std.mem.Allocator, path: []const u8, from_stdin: bool) ![]u8 {
     if (!from_stdin) {
-        return std.Io.Dir.cwd().readFileAlloc(lp.io, path, allocator, .limited(max_script_bytes));
+        return lp.script_file.read(allocator, path);
     }
     var buf: [64 * 1024]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(lp.io, &buf);
-    return stdin.interface.allocRemaining(allocator, .limited(max_script_bytes));
+    return stdin.interface.allocRemaining(allocator, .limited(lp.script_file.max_bytes));
 }
 
 /// Mirror a user-typed slash command into `self.conversation.messages` as if the
@@ -1742,7 +2062,7 @@ fn recordSlashToolCall(
     tool_calls[0] = .{
         .id = try ma.print("lp-slash-{d}", .{self.synthetic_tool_call_id}),
         .name = try ma.dupe(u8, tool_name),
-        .arguments = if (args) |v| try zenai.json.dupeValue(ma, v) else null,
+        .arguments = if (args) |v| try zenai.json.valueToString(ma, v) else "{}",
     };
 
     // capToolOutput returns its input unchanged under the cap; dupe so content
@@ -1780,6 +2100,7 @@ fn recordSlashToolCall(
 /// Format the client's last failure into `api_error_buf`: HTTP status+message,
 /// or the raw error name when there's no status (transport/parse failures).
 fn formatApiError(self: *Agent, client: zenai.provider.Client, err: anyerror) []const u8 {
+    if (lp.Cloud.describeError(&self.api_error_buf, client.lastHeaders())) |m| return m;
     const e = client.lastError();
     const status = e.status orelse return @errorName(err);
     const owned_key = if (self.credential) |c| c.key == .owned else false;
@@ -1850,6 +2171,8 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
         ma,
         .{ .context = @ptrCast(self), .callFn = handleToolCall },
         .{
+            // The full list even in a prompt turn: a narrower one would change
+            // the cached prefix; `toolOutcome` refuses the rest.
             .tools = globalTools(),
             .before_request = .{ .context = @ptrCast(self), .callFn = beforeTurnRequest },
             .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
@@ -1860,7 +2183,8 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
             // Per-turn reasoning budget; resolved from --effort / .lp-agent.zon
             // / mode default, adjustable at runtime via /effort. Ignored by
             // non-thinking models.
-            .effort = self.effort,
+            .effort = self.effort.level(),
+            .temperature = self.temperature,
             .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
             // Suppressed turns (e.g. `--save` capture) must keep stdout clean;
             // streaming would bypass the `suppress_answer` guard in `runTurn`.
@@ -1886,26 +2210,33 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
 
     if (input.capture_for_save) {
         // When the LLM tries multiple `extract` schemas in one turn, only the
-        // last successful one is the answer; earlier probes are noise.
-        var last_extract_idx: ?usize = null;
+        // last one that found data is the answer; earlier probes are noise.
+        // With none that found data, the last successful one is kept, marked.
+        var last_extract: ?usize = null;
+        var last_with_data: ?usize = null;
         for (result.tool_calls_made, 0..) |tc, i| {
             const t = std.meta.stringToEnum(BrowserTool, tc.name) orelse continue;
-            if (!tc.is_error and t == .extract) last_extract_idx = i;
+            if (tc.is_error or t != .extract) continue;
+            last_extract = i;
+            const no_data = i < self.save_calls.items.len and self.save_calls.items[i].no_data;
+            if (!no_data) last_with_data = i;
         }
+        const answer_extract = last_with_data orelse last_extract;
 
         var recorded_any = false;
         for (result.tool_calls_made, 0..) |tc, i| {
             if (tc.is_error) continue;
             const tool = std.meta.stringToEnum(BrowserTool, tc.name) orelse continue;
-            if (last_extract_idx) |idx| {
+            if (answer_extract) |idx| {
                 if (tool == .extract and idx != i) continue;
             }
             const ca = self.conversation.arena.allocator();
-            const args = browser_tools.normalizeArgKeys(ca, tool, tc.arguments) catch tc.arguments;
+            const saved: SavedCall = if (i < self.save_calls.items.len) self.save_calls.items[i] else .{};
+            const call_args = saved.args orelse (zenai.provider.ToolCall.parseArguments(ca, tc.arguments) catch null);
+            const args = browser_tools.normalizeArgs(ca, tool, call_args) catch call_args;
             // Fall back to the navigation a read tool performed, so a
             // markdown/tree-driven turn isn't lost from `/save`.
-            const saved: SavedCall = if (i < self.save_calls.items.len) self.save_calls.items[i] else .{};
-            const replayable = withSelector(ca, args, saved.selector);
+            const replayable = replayArgs(ca, args, saved);
             const cmd = Command.fromToolCall(tool, replayable);
             const to_record = if (cmd.isRecorded())
                 cmd
@@ -1914,6 +2245,9 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
             if (!recorded_any) {
                 if (input.record_comment) |c| self.recordSaveComment(c);
                 recorded_any = true;
+            }
+            if (tool == .extract and saved.no_data) {
+                self.recordSaveComment("This extract returned no data: its selectors match nothing on the page.");
             }
             self.recordSaveCommand(to_record);
         }
@@ -1956,9 +2290,11 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
                 // .low caps thinking so reasoning models still emit an answer;
                 // `.null` and `.none` are kept as chosen.
                 .effort = switch (self.effort) {
-                    .null, .none => self.effort,
+                    .null => null,
+                    .none => .none,
                     else => .low,
                 },
+                .temperature = self.temperature,
                 .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
                 .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
                 .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
@@ -2056,15 +2392,16 @@ fn capToolOutput(allocator: std.mem.Allocator, tool_name: []const u8, output: []
     return std.mem.concat(allocator, u8, &.{ prefix, suffix }) catch prefix;
 }
 
-fn handleToolCall(ctx: *anyopaque, allocator: std.mem.Allocator, tool_name: []const u8, arguments: ?std.json.Value) zenai.provider.Client.ToolHandler.Result {
+fn handleToolCall(ctx: *anyopaque, allocator: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) zenai.provider.Client.ToolHandler.Result {
     const self: *Agent = @ptrCast(@alignCast(ctx));
     // Close any assistant text streamed this turn before the tool spinner shows.
     self.endStreamedText();
+    const arguments: ?std.json.Value = zenai.provider.ToolCall.parseArguments(allocator, args_json) catch null;
     // The spinner doesn't render args, and `agentToolDone` skips the body line
     // at low verbosity — don't pay for the stringify when nobody reads it.
     const needs_args = self.terminal.spinner.isEnabled() or self.terminal.verbosity != .low;
     // Stringify the pre-substitution args so $LP_* placeholders the model
-    // emitted stay redacted in the UI.
+    // emitted stay redacted in the UI, on one line however the model spaced them.
     const args_str: []const u8 = if (needs_args) (if (arguments) |v|
         std.json.Stringify.valueAlloc(allocator, v, .{}) catch ""
     else
@@ -2083,7 +2420,14 @@ fn handleToolCall(ctx: *anyopaque, allocator: std.mem.Allocator, tool_name: []co
         // turn that reads them; `allocator` here is zenai's per-call arena.
         const ca = self.conversation.arena.allocator();
         const kept = if (saved.selector) |sel| ca.dupe(u8, sel) catch null else null;
-        self.save_calls.append(self.allocator, .{ .selector = kept, .navigated = saved.navigated }) catch {};
+        const kept_replay = if (saved.replay_args) |json| ca.dupe(u8, json) catch null else null;
+        self.save_calls.append(self.allocator, .{
+            .selector = kept,
+            .replay_args = kept_replay,
+            .navigated = saved.navigated,
+            .args = saved.args,
+            .no_data = saved.no_data,
+        }) catch {};
     }
 
     self.terminal.agentToolDone(tool_name, args_str, !outcome.is_error);
@@ -2091,16 +2435,62 @@ fn handleToolCall(ctx: *anyopaque, allocator: std.mem.Allocator, tool_name: []co
     return outcome;
 }
 
+const ReadOnlyRefusal = enum { other_tool, navigation };
+
+/// Why `tool` can't run in a turn limited to reading the current page, as a
+/// prompt request or a `--save` repair is; null when it can.
+fn readOnlyRefusal(tool: ?BrowserTool, args: ?std.json.Value) ?ReadOnlyRefusal {
+    const t = tool orelse return .other_tool;
+    if (t.group() != .reading) return .other_tool;
+    if (t.navigatesToUrl() and urlArg(args) != null) return .navigation;
+    return null;
+}
+
 /// The text plus the rendered PNG, for backends that can show the model an image.
 fn toolOutcome(self: *Agent, allocator: std.mem.Allocator, tool_name: []const u8, arguments: ?std.json.Value, saved: *SavedCall) browser_tools.ToolError!zenai.provider.Client.ToolHandler.Result {
-    const result = try browser_tools.call(allocator, self.ts.session, &self.ts.registry, tool_name, arguments, .{
+    var args = arguments;
+    var is_target = false;
+    if (self.prompt_target) |t| {
+        if (t.done) return .{ .content = "Error: the request is already done. Reply without calling more tools.", .is_error = true };
+        const tool = std.meta.stringToEnum(BrowserTool, tool_name);
+        is_target = tool == t.cmd.tool;
+        if (is_target) {
+            if (t.cmd.args != null) {
+                args = try pinArgs(self.conversation.arena.allocator(), args, t.cmd.args);
+                saved.args = args;
+            }
+        } else if (readOnlyRefusal(tool, args)) |refusal| return switch (refusal) {
+            .other_tool => .{ .content = allocator.print("Error: only {s} and the read-only tools are available for this request.", .{@tagName(t.cmd.tool)}) catch "Error: tool not available", .is_error = true },
+            .navigation => .{ .content = "Error: read the current page; this request must not navigate.", .is_error = true },
+        };
+    }
+
+    if (self.save_repair) {
+        const tool = std.meta.stringToEnum(BrowserTool, tool_name);
+        if (tool != .extract) if (readOnlyRefusal(tool, args)) |refusal| return switch (refusal) {
+            .other_tool => .{ .content = "Error: only the read-only tools and extract are available while fixing the script.", .is_error = true },
+            .navigation => .{ .content = "Error: read the page that is open; don't navigate.", .is_error = true },
+        };
+    }
+
+    const result = try browser_tools.call(allocator, self.ts.session, &self.ts.registry, tool_name, args, .{
         .inline_image = true,
         .record = self.capturing_for_save,
         .nav_note = true,
+        .page_tools_seen = &self.ts.page_tools_seen,
+        .tree_seen = &self.ts.tree_seen,
         .source = .llm,
         .actor = "native-agent",
     });
-    saved.* = .{ .selector = result.selector, .navigated = result.navigated };
+    saved.selector = result.selector;
+    saved.replay_args = result.replay_args;
+    saved.navigated = result.navigated;
+    saved.no_data = result.no_data;
+    if (is_target and !result.is_error) {
+        const t = &self.prompt_target.?;
+        t.done = true;
+        if (t.cmd.tool.producesData()) t.data = try t.arena.dupe(u8, result.text);
+    }
     const content = capToolOutput(allocator, tool_name, result.text);
     return .{
         .content = content,
@@ -2129,17 +2519,21 @@ pub fn listModels(allocator: std.mem.Allocator, opts: Config.Agent) !void {
         });
         return error.ConflictingFlags;
     }
-    var resolved = (try settings.resolveCredentials(allocator, opts, null, false)) orelse return error.MissingProvider;
+    const app_dir = App.getAndMakeAppDir(allocator);
+    defer if (app_dir) |d| allocator.free(d);
+    var cloud = if (opts.provider == null or opts.provider == .lightpanda) try lp.Cloud.load(allocator, app_dir, null) else null;
+    defer if (cloud) |*c| c.deinit();
+    var resolved = (try settings.resolveCredentials(allocator, if (cloud) |*c| c else null, opts, null, false)) orelse return error.MissingProvider;
     defer resolved.credential.deinit(allocator);
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     // A subscription provider can't list models via the provider API; use the
     // free models.dev catalog.
-    const ids: []const []const u8 = if (auth.descriptorFor(resolved.credential.provider)) |desc|
-        models_dev.modelIds(arena.allocator(), desc.models_dev_id, auth.dataDir(arena.allocator()))
+    const ids: []const []const u8 = if (auth.descriptorFor(resolved.credential.tag())) |desc|
+        models_dev.modelIds(arena.allocator(), desc.models_dev_id, app_dir)
     else
-        zenai.provider.listChatModelIds(lp.io, allocator, arena.allocator(), resolved.credential.provider, resolved.credential.keySlice(), .{ .base_url = opts.base_url, .environ = lp.environ() }) catch |err| {
+        zenai.provider.listChatModelIds(lp.io, allocator, arena.allocator(), resolved.credential.endpoint(opts.base_url), .{}) catch |err| {
             if (resolved.credential.provider == .vertex and !settings.vertexProjectMode()) {
                 std.debug.print("Vertex express mode cannot list models (the endpoint requires OAuth); set GOOGLE_CLOUD_PROJECT for project mode.\n", .{});
             }
@@ -2205,16 +2599,15 @@ fn completionModels(context: *anyopaque, _: std.mem.Allocator) []const []const u
     const arena = self.model_completion_arena.allocator();
     // A subscription provider can't hit the provider's `/models` endpoint, so
     // list from the free, unauthenticated models.dev catalog instead.
-    const ids = if (auth.descriptorFor(cred.provider)) |desc|
+    const ids = if (auth.descriptorFor(cred.tag())) |desc|
         models_dev.modelIds(arena, desc.models_dev_id, self.app_dir)
     else
         zenai.provider.listChatModelIds(
             lp.io,
             self.allocator,
             arena,
-            cred.provider,
-            cred.keySlice(),
-            .{ .base_url = self.model_base_url, .environ = lp.environ() },
+            cred.endpoint(self.model_base_url),
+            .{},
         ) catch &.{};
     self.model_completions = .{ .provider = cred.provider, .ids = ids };
     return ids;
@@ -2293,4 +2686,66 @@ test "capToolOutput: extract is exempt from the default cap" {
 
     try std.testing.expectEqual(extract_output_max_bytes, toolOutputCap("extract"));
     try std.testing.expectEqual(tool_output_max_bytes, toolOutputCap("html"));
+}
+
+test "pinArgs: the result outlives the model's args" {
+    var dst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer dst.deinit();
+    const da = dst.allocator();
+
+    var src: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    const sa = src.allocator();
+    var model: std.json.ObjectMap = .empty;
+    try model.put(sa, try sa.dupe(u8, "selector"), .{ .string = try sa.dupe(u8, "#email") });
+    try model.put(sa, try sa.dupe(u8, "value"), .{ .string = try sa.dupe(u8, "guess") });
+
+    var pinned: std.json.ObjectMap = .empty;
+    try pinned.put(da, "value", .{ .string = "$LP_EMAIL" });
+
+    const out = (try pinArgs(da, .{ .object = model }, .{ .object = pinned })).?;
+    src.deinit();
+
+    try std.testing.expectEqualStrings("#email", out.object.get("selector").?.string);
+    try std.testing.expectEqualStrings("$LP_EMAIL", out.object.get("value").?.string);
+}
+
+test "replayArgs: the tool's own locators go over the call's args" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"password":"$LP_PASSWORD","username":"$LP_USERNAME"}
+    , .{});
+    const merged = replayArgs(aa, args, .{
+        .replay_args = "{\"passwordSelector\":\"#pass\",\"submitSelector\":\"#submit\"}",
+    }).?;
+
+    // The placeholders stay placeholders: the tool was handed the resolved
+    // secret, and a recording must not be.
+    try std.testing.expectEqualStrings("$LP_PASSWORD", merged.object.get("password").?.string);
+    try std.testing.expectEqualStrings("$LP_USERNAME", merged.object.get("username").?.string);
+    try std.testing.expectEqualStrings("#pass", merged.object.get("passwordSelector").?.string);
+    try std.testing.expectEqualStrings("#submit", merged.object.get("submitSelector").?.string);
+}
+
+test "replayArgs: a backendNodeId still becomes the resolved selector" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"backendNodeId\":7}", .{});
+    const rewritten = replayArgs(aa, args, .{ .selector = "#main" }).?;
+    try std.testing.expect(rewritten.object.get("backendNodeId") == null);
+    try std.testing.expectEqualStrings("#main", rewritten.object.get("selector").?.string);
+}
+
+test "readsOnly: scripts that act on a page are not replayed" {
+    try std.testing.expect(readsOnly(
+        \\const page = new Page();
+        \\await page.goto("https://example.com");
+        \\return page.extract({ title: "h1" });
+    ));
+    try std.testing.expect(!readsOnly("page.fill(\"#q\", \"x\");\npage.click(\"button\");"));
+    try std.testing.expect(!readsOnly("return page.evaluate(\"document.title\");"));
 }

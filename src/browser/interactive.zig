@@ -27,6 +27,7 @@ const AXNode = @import("../server/cdp/AXNode.zig");
 const Element = @import("webapi/Element.zig");
 const Node = @import("webapi/Node.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
+const popover = @import("webapi/element/popover.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,7 +39,20 @@ const InteractivityType = enum {
     focusable,
 };
 
-const InteractiveElement = struct {
+/// Whether a control sits in something drawn over the page.
+const Overlay = struct {
+    /// In a `position: fixed` box.
+    fixed: bool = false,
+    /// In an open `<dialog>`, a `role=dialog`/`alertdialog` subtree, an
+    /// `aria-modal` one, or an open popover.
+    dialog: bool = false,
+
+    pub fn any(self: Overlay) bool {
+        return self.fixed or self.dialog;
+    }
+};
+
+pub const InteractiveElement = struct {
     backendNodeId: ?u32 = null,
     node: *Node,
     tag_name: []const u8,
@@ -55,6 +69,7 @@ const InteractiveElement = struct {
     value: ?[]const u8,
     element_name: ?[]const u8,
     placeholder: ?[]const u8,
+    overlay: Overlay,
 
     pub fn jsonStringify(self: *const InteractiveElement, jw: anytype) !void {
         try jw.beginObject();
@@ -88,6 +103,11 @@ const InteractiveElement = struct {
         if (self.disabled) {
             try jw.objectField("disabled");
             try jw.write(true);
+        }
+
+        if (self.overlay.any()) {
+            try jw.objectField("overlay");
+            try jw.write(self.overlay);
         }
 
         try jw.objectField("tabIndex");
@@ -199,7 +219,8 @@ fn walkInteractive(
         }
     }
 
-    var tw = TreeWalker.Full.init(root, .{});
+    // The flat tree, as the semantic tree walks it: shadow content counts.
+    var tw = TreeWalker.Flat.init(root, .{ .frame = frame });
     while (tw.next()) |node| {
         const el = node.is(Element) orelse continue;
 
@@ -214,7 +235,7 @@ fn walkInteractive(
         }
 
         // Not just the element's own display: a slotted element inherits
-        // from its slot, which this light-tree walk never visits.
+        // from its slot.
         const owner = el.ownerFrame(frame) orelse {
             tw.skipChildren();
             continue;
@@ -274,6 +295,7 @@ fn walkInteractive(
             .value = getInputValue(el),
             .element_name = el.getName(),
             .placeholder = el.getAttributeInterned("placeholder"),
+            .overlay = overlayOf(el, owner),
         });
 
         if (filter.max) |m| {
@@ -293,7 +315,7 @@ pub fn buildListenerTargetMap(frame: *Frame, arena: Allocator) !ListenerTargetMa
     var map = ListenerTargetMap{};
 
     // Listeners, event handlers (onclick, ...) included
-    var it = frame.page.event_listeners.lookup.iterator();
+    var it = frame.page_group.event_listeners.lookup.iterator();
     while (it.next()) |entry| {
         for (entry.value_ptr.items) |*type_listeners| {
             if (type_listeners.list.first != null) {
@@ -402,7 +424,38 @@ pub fn isContentRole(role: []const u8) bool {
     return content_roles.has(lowered);
 }
 
-// ARIA `role` is a space-separated fallback list; the first token wins.
+/// The `position` half comes from the cascade, which resolves it down the
+/// tree; the dialog half walks up, since a dialog is a subtree and not a
+/// style.
+fn overlayOf(el: *Element, owner: *Frame) Overlay {
+    var out: Overlay = .{ .fixed = owner._style_manager.inFixedBox(el) };
+    var current: ?*Element = el;
+    while (current) |ancestor| : (current = ancestor.asNode().flatTreeParentElement(owner)) {
+        if (isDialog(ancestor, owner)) {
+            out.dialog = true;
+            break;
+        }
+    }
+    return out;
+}
+
+fn isDialog(el: *Element, frame: *Frame) bool {
+    if (el.is(Element.Html.Dialog)) |dialog| {
+        return dialog.getOpen();
+    }
+    if (popover.isOpen(el, frame)) {
+        return true;
+    }
+    if (explicitRole(el)) |role| {
+        if (std.ascii.eqlIgnoreCase(role, "dialog") or std.ascii.eqlIgnoreCase(role, "alertdialog")) return true;
+    }
+    const modal = el.getAttributeSafe(comptime .wrap("aria-modal")) orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, modal, &std.ascii.whitespace), "true");
+}
+
+/// The first token of the `role` fallback list that names an ARIA role, in
+/// lowercase. Like Chrome, unknown tokens are skipped and deprecated synonyms
+/// resolve to their replacement.
 pub fn explicitRole(el: *Element) ?[]const u8 {
     // ElementInternals.role is a custom element's default role.
     const attr = el.getAttributeInterned("role") orelse blk: {
@@ -410,8 +463,155 @@ pub fn explicitRole(el: *Element) ?[]const u8 {
         const internals = custom._internals orelse return null;
         break :blk internals.getAria("role") orelse return null;
     };
-    var it = std.mem.tokenizeAny(u8, attr, " \t\n\r");
-    return it.next();
+    var it = std.mem.tokenizeAny(u8, attr, &std.ascii.whitespace);
+    while (it.next()) |token| {
+        if (ariaRole(token)) |role| return role;
+    }
+    return null;
+}
+
+fn ariaRole(token: []const u8) ?[]const u8 {
+    // Non-abstract roles of Chrome's aria_properties.json5.
+    const roles = std.StaticStringMap(void).initComptime(.{
+        .{"alert"},
+        .{"alertdialog"},
+        .{"application"},
+        .{"article"},
+        .{"banner"},
+        .{"blockquote"},
+        .{"button"},
+        .{"caption"},
+        .{"cell"},
+        .{"checkbox"},
+        .{"code"},
+        .{"columnheader"},
+        .{"combobox"},
+        .{"comment"},
+        .{"complementary"},
+        .{"contentinfo"},
+        .{"definition"},
+        .{"deletion"},
+        .{"dialog"},
+        .{"doc-abstract"},
+        .{"doc-acknowledgments"},
+        .{"doc-afterword"},
+        .{"doc-appendix"},
+        .{"doc-backlink"},
+        .{"doc-biblioentry"},
+        .{"doc-bibliography"},
+        .{"doc-biblioref"},
+        .{"doc-chapter"},
+        .{"doc-colophon"},
+        .{"doc-conclusion"},
+        .{"doc-cover"},
+        .{"doc-credit"},
+        .{"doc-credits"},
+        .{"doc-dedication"},
+        .{"doc-endnote"},
+        .{"doc-endnotes"},
+        .{"doc-epigraph"},
+        .{"doc-epilogue"},
+        .{"doc-errata"},
+        .{"doc-example"},
+        .{"doc-footnote"},
+        .{"doc-foreword"},
+        .{"doc-glossary"},
+        .{"doc-glossref"},
+        .{"doc-index"},
+        .{"doc-introduction"},
+        .{"doc-noteref"},
+        .{"doc-notice"},
+        .{"doc-pagebreak"},
+        .{"doc-pagefooter"},
+        .{"doc-pageheader"},
+        .{"doc-pagelist"},
+        .{"doc-part"},
+        .{"doc-preface"},
+        .{"doc-prologue"},
+        .{"doc-pullquote"},
+        .{"doc-qna"},
+        .{"doc-subtitle"},
+        .{"doc-tip"},
+        .{"doc-toc"},
+        .{"document"},
+        .{"emphasis"},
+        .{"feed"},
+        .{"figure"},
+        .{"form"},
+        .{"generic"},
+        .{"graphics-document"},
+        .{"graphics-object"},
+        .{"graphics-symbol"},
+        .{"grid"},
+        .{"gridcell"},
+        .{"group"},
+        .{"heading"},
+        .{"image"},
+        .{"insertion"},
+        .{"link"},
+        .{"list"},
+        .{"listbox"},
+        .{"listitem"},
+        .{"log"},
+        .{"main"},
+        .{"mark"},
+        .{"marquee"},
+        .{"math"},
+        .{"menu"},
+        .{"menubar"},
+        .{"menuitem"},
+        .{"menuitemcheckbox"},
+        .{"menuitemradio"},
+        .{"meter"},
+        .{"navigation"},
+        .{"none"},
+        .{"note"},
+        .{"option"},
+        .{"paragraph"},
+        .{"progressbar"},
+        .{"radio"},
+        .{"radiogroup"},
+        .{"region"},
+        .{"row"},
+        .{"rowgroup"},
+        .{"rowheader"},
+        .{"scrollbar"},
+        .{"search"},
+        .{"searchbox"},
+        .{"sectionfooter"},
+        .{"sectionheader"},
+        .{"separator"},
+        .{"slider"},
+        .{"spinbutton"},
+        .{"status"},
+        .{"strong"},
+        .{"subscript"},
+        .{"suggestion"},
+        .{"superscript"},
+        .{"switch"},
+        .{"tab"},
+        .{"table"},
+        .{"tablist"},
+        .{"tabpanel"},
+        .{"term"},
+        .{"textbox"},
+        .{"time"},
+        .{"timer"},
+        .{"toolbar"},
+        .{"tooltip"},
+        .{"tree"},
+        .{"treegrid"},
+        .{"treeitem"},
+    });
+    const max_len = "doc-acknowledgments".len;
+    if (token.len > max_len) return null;
+    var buf: [max_len]u8 = undefined;
+    const lowered = std.ascii.lowerString(&buf, token);
+    if (roles.getIndex(lowered)) |i| return roles.keys()[i];
+    if (std.mem.eql(u8, lowered, "directory")) return "list";
+    if (std.mem.eql(u8, lowered, "img")) return "image";
+    if (std.mem.eql(u8, lowered, "presentation")) return "none";
+    return null;
 }
 
 /// Null for elements with no role (interactive only by listener or tabindex).
@@ -534,6 +734,28 @@ test "browser.interactive: a name regex filters the walk" {
     try testing.expectEqual("Cart", found_cart[0].name.?);
 }
 
+test "browser.interactive: walks the flat tree" {
+    var page = try testing.pageTest("cdp/shadow_dom.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const elements = try collectInteractiveElements(frame.window._document.asNode(), frame.call_arena, frame);
+    const expected = [_][]const u8{ "Coupon code", "Apply", "in-closed", "in-closed-link" };
+    try testing.expectEqual(expected.len, elements.len);
+    for (expected, elements) |name, el| try testing.expectEqual(name, el.name.?);
+}
+
+test "browser.interactive: a label's `for` stays in its tree" {
+    var page = try testing.pageTest("cdp/shadow_dom_refs.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const elements = try collectInteractiveElements(frame.window._document.asNode(), frame.call_arena, frame);
+    const expected = [_][]const u8{ "Document label", "shadow-btn", "light-btn", "Shadow label" };
+    try testing.expectEqual(expected.len, elements.len);
+    for (expected, elements) |name, el| try testing.expectEqual(name, el.name.?);
+}
+
 test "browser.interactive: names come from labels, like the tree" {
     const elements = try testInteractiveInBody(
         \\<label for="email">Email address</label><input id="email" type="text">
@@ -576,6 +798,34 @@ test "browser.interactive: an element with a role takes only its accessible name
     try testing.expectEqual(null, elements[2].name);
     try testing.expectEqual("button", elements[3].role.?);
     try testing.expectEqual("More", elements[3].name.?);
+}
+
+test "browser.interactive: roles match like Chrome" {
+    const elements = try testInteractive(
+        \\<div role="BUTTON" tabindex="0">Save</div>
+        \\<span role="foo Link">Docs</span>
+        \\<div role="foo" tabindex="0">Plain</div>
+    );
+    defer testing.test_session.closeAllPages();
+    try testing.expectEqual(3, elements.len);
+    try testing.expectEqual("button", elements[0].role.?);
+    try testing.expectEqual("Save", elements[0].name.?);
+    try testing.expectEqual("link", elements[1].role.?);
+    try testing.expectEqual("Docs", elements[1].name.?);
+    try testing.expectEqual(null, elements[2].role);
+    try testing.expectEqual("Plain", elements[2].name.?);
+
+    const frame = testing.test_session.currentFrame().?;
+    const div = try frame.window._document.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, div.asNode(),
+        \\<p role="IMG"></p><p role="Presentation"></p><p role="directory"></p><p role="doc-Acknowledgments"></p><p role=" "></p>
+    );
+    const expected = [_][]const u8{ "image", "none", "list", "doc-acknowledgments", "" };
+    var child = div.firstElementChild();
+    for (expected) |role| {
+        try testing.expectEqual(role, explicitRole(child.?) orelse "");
+        child = child.?.nextElementSibling();
+    }
 }
 
 test "browser.interactive: button" {
@@ -765,4 +1015,51 @@ test "browser.interactive: visibility:hidden elements are skipped" {
     try testing.expectEqual(2, elements.len);
     try testing.expectEqual("Visible again", elements[0].name.?);
     try testing.expectEqual("Transparent", elements[1].name.?);
+}
+
+test "browser.interactive: a control in a fixed box is in an overlay" {
+    defer testing.test_session.closeAllPages();
+    const elements = try testInteractive(
+        \\<div style="position: fixed"><div><button>Accept</button></div></div>
+        \\<div style="position: sticky"><button>Menu</button></div>
+        \\<div style="position: absolute"><button>Tooltip</button></div>
+        \\<div style="position: relative"><button>In the page</button></div>
+        \\<button style="position: fixed">Pinned itself</button>
+    );
+
+    try testing.expectEqual(5, elements.len);
+    try testing.expect(elements[0].overlay.fixed);
+    // Only `fixed` is pinned to the viewport. A sticky box lays out in flow and
+    // an absolute one scrolls away, so neither counts.
+    try testing.expect(!elements[1].overlay.fixed);
+    try testing.expect(!elements[2].overlay.fixed);
+    try testing.expect(!elements[3].overlay.fixed);
+    try testing.expect(elements[4].overlay.fixed);
+
+    for (elements) |el| {
+        try testing.expect(!el.overlay.dialog);
+    }
+}
+
+test "browser.interactive: a control in a dialog is in an overlay" {
+    defer testing.test_session.closeAllPages();
+    const elements = try testInteractiveInBody(
+        \\<dialog open><button>Dismiss</button></dialog>
+        \\<div role="dialog"><button>Close</button></div>
+        \\<div role="alertdialog"><button>Got it</button></div>
+        \\<div aria-modal="true"><button>OK</button></div>
+        \\<div aria-modal="false"><button>Not modal</button></div>
+        \\<dialog><button>Never shown</button></dialog>
+    );
+
+    // A closed dialog is display:none, so its button is not a candidate.
+    try testing.expectEqual(5, elements.len);
+    for (elements[0..4]) |el| {
+        try testing.expect(el.overlay.dialog);
+    }
+    try testing.expect(!elements[4].overlay.dialog);
+
+    for (elements) |el| {
+        try testing.expect(!el.overlay.fixed);
+    }
 }

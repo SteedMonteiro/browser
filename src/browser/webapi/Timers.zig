@@ -34,12 +34,15 @@ const CLAMP_NESTING = 5;
 // Once we hit this depth, tasks are scheduled with blocks_done = false. This
 // prevents, for example, a setTimeout that sets itself, from blocking the Runner
 // from considering the page "done" forever (more commonly seen with requestAnimationFrame)
+// It's also where a timer chain stops being tracked for `settled`: polling loops
+// re-arm with short delays forever.
 const BLOCKING_NESTING = 10;
 
 // Every pending timeout, interval, animation frame and idle callback. Past
 // the cap setTimeout throws, which no browser does; keep it a backstop for
-// runaway pages, not a budget (a paginated storefront listing holds ~2.7k).
-const MAX_CALLBACKS = 8192;
+// runaway pages, not a budget (a paginated storefront listing holds ~2.7k, an
+// event bus that relays through setTimeout(fn, 0) ~8.4k from one task).
+const MAX_CALLBACKS = 65536;
 
 // lower limit for repeating timers since they never clean up
 // (unless clearInterval is called)
@@ -57,6 +60,8 @@ _callbacks: CallbackHashMap = .{},
 // because they repeatedly do heavy work in endlessly looping setTimeout with
 // a short timeout (often of 0ms).
 _nesting_level: u8 = 0,
+
+_in_animation_frame: bool = false,
 
 const Key = u32;
 const CallbackHashMap = std.HashMapUnmanaged(
@@ -82,7 +87,7 @@ pub const Mode = enum {
 
 const ScheduleOpts = struct {
     repeat: bool,
-    params: []js.Value.Global,
+    params: []const js.Value.Global,
     name: []const u8,
     blocks_done: bool = true,
     mode: Mode = .normal,
@@ -143,8 +148,18 @@ pub fn schedule(
     };
     gop.value_ptr.* = callback;
 
+    const kind: js.Attribution.Kind = switch (opts.mode) {
+        .idle => .idle,
+        .animation_frame => .animation_frame,
+        .normal => if (opts.repeat) .interval else .timeout,
+    };
+
     try exec.js.scheduler.add(callback, ScheduleCallback.run, delay, .{
         .name = opts.name,
+        .kind = kind,
+        // We cut on a deep nested, or a RAF calling a RAF (which we assume is a
+        // render loop, not a polling loop)
+        .cut = (nesting > BLOCKING_NESTING) or (opts.mode == .animation_frame and self._in_animation_frame),
         .blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING,
         .finalizer = ScheduleCallback.cancelled,
         .timer = opts.mode == .normal,
@@ -243,8 +258,9 @@ const ScheduleCallback = struct {
         local.toLocal(self.cb).callReportRethrow(void, args) catch |err| {
             if (err == error.JsException or err == error.TryCatchRethrow) {
                 // Only invocation throws have already reached Env.messageCallback.
-                if (err == error.JsException) if (try_catch.exceptionValue()) |exc| {
-                    self.exec.reportError(exc) catch |report_err| {
+                if (err == error.JsException) if (try_catch.thrown()) |thrown| {
+                    // reportException also counts the error on the page.
+                    self.exec.reportException(thrown) catch |report_err| {
                         log.debug(.js, context ++ " report error", .{ .name = self.name, .err = report_err });
                     };
                 };
@@ -274,13 +290,16 @@ const ScheduleCallback = struct {
         switch (self.mode) {
             .idle => {
                 const IdleDeadline = @import("IdleDeadline.zig");
-                self.invoke(&ls.local, .{IdleDeadline{}}, "idleCallback");
+                self.invoke(&ls.local, .{js.NoIdentity(IdleDeadline).fresh}, "idleCallback");
             },
             .animation_frame => {
                 const now = switch (self.exec.js.global) {
                     .frame => |frame| frame.window._performance.now(),
                     .worker => |worker| worker._performance.now(),
                 };
+                const was_in_animation_frame = timers._in_animation_frame;
+                timers._in_animation_frame = true;
+                defer timers._in_animation_frame = was_in_animation_frame;
                 self.invoke(&ls.local, .{now}, "RAF");
             },
             .normal => self.invoke(&ls.local, self.params, "timer"),

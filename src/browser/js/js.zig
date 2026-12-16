@@ -35,6 +35,8 @@ pub const Origin = @import("Origin.zig");
 pub const Identity = @import("Identity.zig");
 pub const Context = @import("Context.zig");
 pub const Execution = @import("Execution.zig");
+pub const FrameHandle = @import("handle.zig").FrameHandle;
+pub const ExecutionHandle = @import("handle.zig").ExecutionHandle;
 pub const Local = @import("Local.zig");
 pub const TaggedOpaque = @import("TaggedOpaque.zig");
 pub const Inspector = @import("Inspector.zig");
@@ -42,6 +44,7 @@ pub const Snapshot = @import("Snapshot.zig");
 pub const Platform = @import("Platform.zig");
 pub const Isolate = @import("Isolate.zig");
 pub const HandleScope = @import("HandleScope.zig");
+pub const Attribution = @import("Attribution.zig");
 
 pub const Value = @import("Value.zig");
 pub const StructuredWriter = Value.StructuredWriter;
@@ -50,6 +53,7 @@ pub const Array = @import("Array.zig");
 pub const String = @import("String.zig");
 pub const Object = @import("Object.zig");
 pub const TryCatch = @import("TryCatch.zig");
+pub const Thrown = @import("Thrown.zig");
 pub const Function = @import("Function.zig");
 pub const Promise = @import("Promise.zig");
 pub const RegExp = @import("RegExp.zig");
@@ -144,7 +148,7 @@ pub fn newTrackedSlot(ctx: *Context, handle: anytype) !*GlobalSlot {
     var global: v8.Global = undefined;
     v8.v8__Global__New(ctx.isolate.handle, handle, &global);
     errdefer v8.v8__Global__Reset(&global);
-    return ctx.page.globals.track(global);
+    return ctx.page.group.globals.track(global);
 }
 
 // If a function returns a []i32, should that map to a plain-old
@@ -177,15 +181,27 @@ pub const ArrayBuffer = struct {
 };
 
 // An ArrayBuffer or any typed array kind or a DataView, exposed as its raw bytes.
-// But not from an underying SharedBuffer
+// But not from an underying SharedBuffer.
+//
+// The `value` is checked when it's converted, but its bytes are only read by
+// `bytes()`. Don't hold the slice across anything that can run page code!
 pub const BufferSource = struct {
-    bytes: []const u8,
+    value: Value,
+
+    pub inline fn bytes(self: BufferSource) []const u8 {
+        return Local.bufferSourceBytes(self.value);
+    }
 };
 
 // An ArrayBuffer or any typed array kind or a DataView, exposed as its raw bytes.
 // The underlaying value *can* be a SharedBuffer
+// Its bytes are read as BufferSource's are.
 pub const AllowSharedBufferSource = struct {
-    bytes: []u8,
+    value: Value,
+
+    pub fn bytes(self: AllowSharedBufferSource) []u8 {
+        return Local.bufferSourceBytes(self.value);
+    }
 };
 
 pub const ArrayType = enum(u8) {
@@ -331,6 +347,18 @@ pub fn Nullable(comptime T: type) type {
     };
 }
 
+pub fn Variadic(comptime T: type) type {
+    return struct {
+        values: []const T,
+
+        pub const js_variadic = T;
+
+        pub fn init(values: []const T) @This() {
+            return .{ .values = values };
+        }
+    };
+}
+
 // A WebIDL [EnforceRange] integer. NaN, +/i infinity and values outside of T's
 // range are a TypeError.
 pub fn EnforceRange(comptime T: type) type {
@@ -363,7 +391,8 @@ pub const Exception = struct {
 // These are simple types that we can convert to JS with only an isolate. This
 // is separated from the Caller's zigValueToJs to make it available when we
 // don't have a caller (i.e., when setting static attributes on types)
-pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool, comptime null_as_undefined: bool) if (fail) *const v8.Value else ?*const v8.Value {
+// Fails only for a string longer than V8 accepts (see Isolate.newString).
+pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool, comptime null_as_undefined: bool) error{InvalidStringLength}!(if (fail) *const v8.Value else ?*const v8.Value) {
     switch (@typeInfo(@TypeOf(value))) {
         .void => return isolate.initUndefined(),
         .null => if (comptime null_as_undefined) return isolate.initUndefined() else return isolate.initNull(),
@@ -390,12 +419,12 @@ pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool,
         .float, .comptime_float => return @ptrCast(isolate.initNumber(value).handle),
         .pointer => |ptr| {
             if (ptr.size == .slice and ptr.child == u8) {
-                return @ptrCast(isolate.initStringHandle(value));
+                return @ptrCast(try isolate.initStringHandle(value));
             }
             if (ptr.size == .one) {
                 const one_info = @typeInfo(ptr.child);
                 if (one_info == .array and one_info.array.child == u8) {
-                    return @ptrCast(isolate.initStringHandle(value));
+                    return @ptrCast(try isolate.initStringHandle(value));
                 }
             }
         },
@@ -411,8 +440,8 @@ pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool,
         },
         .@"struct" => {
             switch (@TypeOf(value)) {
-                string.String => return isolate.initStringHandle(value.str()),
-                String.OneByte => return @ptrCast(isolate.initOneByteStringHandle(value.bytes)),
+                string.String => return @ptrCast(try isolate.initStringHandle(value.str())),
+                String.OneByte => return @ptrCast(try isolate.initOneByteStringHandle(value.bytes)),
                 ArrayBuffer => {
                     const values = value.values;
                     const len = values.len;
@@ -500,6 +529,37 @@ pub fn simpleZigValueToJs(isolate: Isolate, value: anytype, comptime fail: bool,
 // marker interface
 pub const Undefined = struct {};
 
+// zig -> js without identity tracking. Should only be used with great care, as
+// correctness requires that nothing in the WebAPI depends on identity.
+// Requires that the type's JsApi.Meta be flagged with `optional_identity` just
+// as extra precaution. When enabled, the entry isn't inserted into the
+// identity_map and isn't turned into a v8.Global.
+// An `empty_with_no_proto` type has no Zig instance at all: the JS object has
+// no internal field to point at one. Return `.fresh` instead of `wrap(ptr)`.
+// A type flagged `shared_instance` may wrap the same pointer more than once,
+// each call getting its own JS object.
+pub fn NoIdentity(comptime T: type) type {
+    return struct {
+        ptr: if (@hasDecl(T.JsApi.Meta, "empty_with_no_proto")) void else *T,
+
+        pub const NoIdentityOf = T;
+
+        comptime {
+            // safety, to make sure someone doesn't return a NoIdentity
+            // thoughtlessly.
+            if (!@hasDecl(T.JsApi.Meta, "optional_identity")) {
+                @compileError(@typeName(T) ++ ": js.NoIdentity needs JsApi.Meta.optional_identity");
+            }
+        }
+
+        pub fn wrap(ptr: *T) @This() {
+            return .{ .ptr = ptr };
+        }
+
+        pub const fresh: @This() = .{ .ptr = {} };
+    };
+}
+
 // These are here, and not in Inspector.zig, because Inspector.zig isn't always
 // included (e.g. in the wpt build).
 
@@ -569,16 +629,94 @@ test "js: ArrayBuffers crossing Zig don't keep a reference to their backing stor
     _ = created.slice();
     try testing.expectEqual(1, backingStoreRefs(created.handle));
 
-    const typed = simpleZigValueToJs(local.isolate, TypedArray(u8){ .values = "abc" }, true, false);
+    const typed = try simpleZigValueToJs(local.isolate, TypedArray(u8){ .values = "abc" }, true, false);
     try testing.expectEqual(1, backingStoreRefs(typed));
 
-    const buffer = simpleZigValueToJs(local.isolate, ArrayBuffer{ .values = "abc" }, true, false);
+    const buffer = try simpleZigValueToJs(local.isolate, ArrayBuffer{ .values = "abc" }, true, false);
     try testing.expectEqual(1, backingStoreRefs(buffer));
 
     const from_js = try local.exec("new Uint8Array(8)", null);
     _ = try from_js.toStringSmart();
     _ = try from_js.toZig(TypedArray(u8));
     try testing.expectEqual(1, backingStoreRefs(from_js.handle));
+}
+
+test "js: converted buffers don't point into a backing store page code can free" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const local = &ls.local;
+
+    const value = try local.exec("globalThis.view = new Uint8Array([1, 2, 3]); view", null);
+    const source = try value.toZig(BufferSource);
+    const shared = try value.toZig(AllowSharedBufferSource);
+    const typed = try value.toZig(TypedArray(u8));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, source.bytes());
+
+    // BufferSources read their bytes when used, typed arrays are copies.
+    _ = try local.exec("view.buffer.transfer(0)", null);
+    try testing.expectEqual(0, source.bytes().len);
+    try testing.expectEqual(0, shared.bytes().len);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, typed.values);
+
+    // A view a shrunk buffer leaves out of bounds is empty too.
+    const resizable = try local.exec("globalThis.rab = new ArrayBuffer(8, {maxByteLength: 8}); new Uint8Array(rab, 4, 4)", null);
+    const tail = try resizable.toZig(BufferSource);
+    try testing.expectEqual(4, tail.bytes().len);
+    _ = try local.exec("rab.resize(2)", null);
+    try testing.expectEqual(0, tail.bytes().len);
+}
+
+// A slice claiming `len` bytes over a 1-byte buffer. Only valid for code that
+// rejects it on its length before reading any byte: V8 compares the length
+// against String::kMaxLength before touching the data, and lengths that don't
+// fit a c_int never reach V8.
+fn overlongString(len: usize) []const u8 {
+    const byte: *const [1]u8 = "a";
+    const base: [*]const u8 = byte;
+    return base[0..len];
+}
+
+test "js: a string longer than V8 accepts fails with RangeError instead of crashing" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const local = &ls.local;
+
+    const State = struct {
+        len: usize,
+
+        fn text(self: *@This()) []const u8 {
+            return overlongString(self.len);
+        }
+    };
+    const driver = try local.exec("(function(text) { try { text(); } catch (e) { return String(e); } })", null);
+    const driver_fn = Function{ .local = local, .handle = @ptrCast(driver.handle) };
+
+    // Just above v8::String::kMaxLength on 64-bit builds, then past c_int.
+    for ([_]usize{ 1 << 29, 1 << 31 }) |len| {
+        const str = overlongString(len);
+        try testing.expectError(error.InvalidStringLength, local.zigValueToJs(str, .{}));
+        try testing.expectError(error.InvalidStringLength, local.zigValueToJs(String.OneByte{ .bytes = str }, .{}));
+        try testing.expectError(error.InvalidStringLength, local.parseJSON(str));
+        try testing.expectError(error.InvalidStringLength, local.compile(str, null, .{}));
+
+        var state = State{ .len = len };
+        const res = try driver_fn.call([]const u8, .{local.newCallback(State.text, &state)});
+        try testing.expectEqual("RangeError: Invalid string length", res);
+
+        // Nothing handles the rejection.
+        testing.expectLog(&.{.page_error});
+        const promise = try local.resolvePromise(str);
+        try testing.expectEqual(.rejected, promise.state());
+        try testing.expectEqual("RangeError: Invalid string length", try promise.result().toStringSmart());
+    }
 }
 
 // References held on an ArrayBuffer's (or a view's) backing store, not
@@ -596,20 +734,20 @@ fn backingStoreRefs(handle: *const v8.Value) i64 {
 const testing = @import("../../testing.zig");
 
 // Every finalizable instance of Zig gets 1 FinalizerCallback registered in the
-// Page. This is to ensure that, if v8 doesn't finalize the value, we can
-// release on Page teardown.
+// PageGroup. This is to ensure that, if v8 doesn't finalize the value, we can
+// release on PageGroup teardown.
 pub const FinalizerCallback = struct {
-    resolved_ptr_id: usize,
+    identity_key: usize,
     finalizer_ptr_id: usize,
-    release_ref: *const fn (ptr_id: usize, page: *Page) void,
+    release_ref: *const fn (ptr_id: usize, group: *PageGroup) void,
 
     // Linked list of Identities referencing this FC.
     identities: ?*FinalizerCallback.Identity = null,
     // Count of active identities (for knowing when to clean up FC).
     identity_count: u8 = 0,
 
-    const Page = @import("../Page.zig");
     const Browser = @import("../Browser.zig");
+    const PageGroup = @import("../PageGroup.zig");
 
     // For every FinalizerCallback we'll have 1+ FinalizerCallback.Identity: one
     // for every identity that gets the instance. In most cases, that'll be 1.
@@ -617,10 +755,10 @@ pub const FinalizerCallback = struct {
     // teardowns — V8 may fire the weak callback any time before the Isolate is
     // torn down — and lets the callback safely check the done flag.
     pub const Identity = struct {
-        // The Page that owns the FinalizerCallback this Identity references.
-        // Only safe to dereference when `done == false`. When done is true,
-        // the Page may have been torn down and this pointer is stale.
-        page: *Page,
+        // The PageGroup that owns the FinalizerCallback this Identity
+        // references. Only safe to dereference when `done == false`. When done
+        // is true, the group may have been torn down and this pointer is stale.
+        group: *PageGroup,
 
         // Stable handle to the pool this struct came from. The weak callback
         // reaches the pool through here (not via page/session) so it stays
@@ -631,21 +769,21 @@ pub const FinalizerCallback = struct {
         // (see `browser` above) — its teardown already reset every Global.
         identity: *js.Identity,
         finalizer_ptr_id: usize,
-        resolved_ptr_id: usize,
+        identity_key: usize,
         next: ?*FinalizerCallback.Identity = null,
         done: bool = false,
     };
 
-    // Called during Page teardown to force cleanup regardless of identities.
-    pub fn deinit(self: *FinalizerCallback, page: *Page) void {
+    // Called during PageGroup teardown to force cleanup regardless of identities.
+    pub fn deinit(self: *FinalizerCallback, group: *PageGroup) void {
         // Mark all identities as done so stale V8 weak callbacks
-        // won't find the wrong FC if resolved_ptr_id is reused.
+        // won't find the wrong FC if identity_key is reused.
         var id = self.identities;
         while (id) |identity| {
             identity.done = true;
             id = identity.next;
         }
-        self.release_ref(self.finalizer_ptr_id, page);
+        self.release_ref(self.finalizer_ptr_id, group);
     }
 };
 

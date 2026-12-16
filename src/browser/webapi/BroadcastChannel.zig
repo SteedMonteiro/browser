@@ -32,7 +32,7 @@ const BroadcastChannel = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_exec: *Execution,
+_exec: js.ExecutionHandle,
 _name: lp.String,
 _sequence: u64,
 _closed: bool = false,
@@ -46,11 +46,11 @@ pub fn init(name: lp.String.Global, exec: *Execution) !*BroadcastChannel {
     const page = exec.page;
     const self = try exec._factory.eventTarget(BroadcastChannel{
         ._proto = undefined,
-        ._exec = exec,
+        ._exec = exec.handle(),
         ._name = name.str,
-        ._sequence = page.broadcast_sequence,
+        ._sequence = page.session.broadcast_sequence,
     });
-    page.broadcast_sequence += 1;
+    page.session.broadcast_sequence += 1;
     exec.getBroadcastChannels().append(&self._node);
     return self;
 }
@@ -69,6 +69,10 @@ pub fn getName(self: *const BroadcastChannel) lp.String {
 pub fn postMessage(self: *BroadcastChannel, message: js.Value, exec: *Execution) !void {
     if (self._closed) {
         return error.InvalidStateError;
+    }
+    // As in Chrome, a channel whose realm is gone ignores the call.
+    if (self._exec.get() == null) {
+        return;
     }
 
     // StructuredSerialize runs synchronously (per spec): clone the message once
@@ -96,7 +100,7 @@ pub fn postMessage(self: *BroadcastChannel, message: js.Value, exec: *Execution)
         .exec = exec,
         .sender = self,
         .message = snapshot,
-        .post_sequence = exec.page.broadcast_sequence,
+        .post_sequence = exec.page.session.broadcast_sequence,
     });
 
     try exec.js.scheduler.add(callback, PostMessageCallback.run, 0, .{
@@ -110,7 +114,10 @@ pub fn close(self: *BroadcastChannel) void {
         return;
     }
     self._closed = true;
-    self._exec.getBroadcastChannels().remove(&self._node);
+    // The registry goes with its `Frame` or `WorkerGlobalScope`.
+    if (self._exec.global()) |global| {
+        global.getBroadcastChannels().remove(&self._node);
+    }
 }
 
 const PostMessageCallback = struct {
@@ -160,7 +167,7 @@ const PostMessageCallback = struct {
         // Opaque origins have no string form and are unique per execution, so
         // the sender is the only same-origin context
         const executions = if (origin) |o|
-            try page.executionsForOrigin(arena.allocator(), o)
+            try page.session.executionsForOrigin(arena.allocator(), o)
         else
             (&self.exec)[0..1];
 

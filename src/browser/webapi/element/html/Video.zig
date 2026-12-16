@@ -26,12 +26,12 @@ const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
 
 const Media = @import("Media.zig");
+const media_duration = @import("../../../media_duration.zig");
 
 const Video = @This();
 
 pub const Proto = Media;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *Media else void = undefined,
 
 pub fn asElement(self: *Video) *Element {
@@ -46,20 +46,30 @@ pub fn asNode(self: *Video) *Node {
     return self.asElement().asNode();
 }
 
-fn getVideoWidth(_: *const Video) u32 {
-    return 0;
+fn getVideoWidth(self: *const Video) u32 {
+    const size = self.videoSize() orelse return 0;
+    return size.width;
 }
 
-fn getVideoHeight(_: *const Video) u32 {
-    return 0;
+fn getVideoHeight(self: *const Video) u32 {
+    const size = self.videoSize() orelse return 0;
+    return size.height;
+}
+
+// From the file's headers, once its metadata is loaded (--load-resources
+// media). None while the readyState is HAVE_NOTHING, and for a file whose
+// size isn't read.
+fn videoSize(self: *const Video) ?media_duration.Size {
+    const media = Factory.protoOf(self);
+    if (media._ready_state == .HAVE_NOTHING) {
+        return null;
+    }
+    return media._video_size;
 }
 
 fn getPoster(self: *const Video, frame: *Frame) ![]const u8 {
     const element = self.asConstElement();
     const poster = element.getAttributeSafe(comptime .wrap("poster")) orelse return "";
-    if (poster.len == 0) {
-        return "";
-    }
     return element.asConstNode().resolveURLReflect(poster, frame, .{});
 }
 

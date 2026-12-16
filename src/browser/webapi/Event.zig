@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const EventManager = @import("../EventManager.zig");
 
 const Node = @import("Node.zig");
@@ -45,6 +46,13 @@ _target: ?*EventTarget = null,
 _current_target: ?*EventTarget = null,
 _dispatch_target: ?*EventTarget = null, // Original target for composedPath()
 _dispatch_related_target: ?*EventTarget = null,
+// The dispatch target, when it is reference-counted (e.g. a WebSocket): the
+// event keeps it alive, since `target` can be read after the target's own JS
+// wrapper is collected (e.g. an error event a promise was rejected with).
+_held_target: ?*EventTarget = null,
+/// Ditto for `MouseEvent` or `FocusEvent`; kept alive the same way. Apart from
+/// the subtype's own pointer, which dispatch retargets and can reset.
+_held_related_target: ?*EventTarget = null,
 _prevent_default: bool = false,
 _stop_propagation: bool = false,
 _stop_immediate_propagation: bool = false,
@@ -85,11 +93,13 @@ pub const Type = union(enum) {
     message_event: *@import("event/MessageEvent.zig"),
     progress_event: *@import("event/ProgressEvent.zig"),
     navigation_current_entry_change_event: *@import("event/NavigationCurrentEntryChangeEvent.zig"),
+    navigate_event: *@import("event/NavigateEvent.zig"),
     page_transition_event: *@import("event/PageTransitionEvent.zig"),
     pop_state_event: *@import("event/PopStateEvent.zig"),
     hash_change_event: *@import("event/HashChangeEvent.zig"),
     media_query_list_event: *@import("event/MediaQueryListEvent.zig"),
     animation_playback_event: *@import("event/AnimationPlaybackEvent.zig"),
+    animation_event: *@import("event/AnimationEvent.zig"),
     before_unload_event: *@import("event/BeforeUnloadEvent.zig"),
     storage_event: *@import("event/StorageEvent.zig"),
     device_motion_event: *@import("event/DeviceMotionEvent.zig"),
@@ -100,13 +110,18 @@ pub const Type = union(enum) {
     extendable_event: *@import("event/ExtendableEvent.zig"),
     submit_event: *@import("event/SubmitEvent.zig"),
     form_data_event: *@import("event/FormDataEvent.zig"),
+    clipboard_event: *@import("event/ClipboardEvent.zig"),
     close_event: *@import("event/CloseEvent.zig"),
     cookie_change_event: *@import("event/CookieChangeEvent.zig"),
     idb_version_change_event: *@import("storage/idb/IDBVersionChangeEvent.zig"),
     toggle_event: *@import("event/ToggleEvent.zig"),
     task_priority_change_event: *@import("event/TaskPriorityChangeEvent.zig"),
     blob_event: *@import("event/BlobEvent.zig"),
+    security_policy_violation_event: *@import("event/SecurityPolicyViolationEvent.zig"),
     offline_audio_completion_event: *@import("webaudio/OfflineAudioCompletionEvent.zig"),
+    payment_request_update_event: *@import("payment/PaymentRequestUpdateEvent.zig"),
+    tool_activated_event: *@import("event/ToolEvent.zig").ToolActivatedEvent,
+    tool_cancel_event: *@import("event/ToolEvent.zig").ToolCancelEvent,
 };
 
 pub const Options = struct {
@@ -168,20 +183,61 @@ fn initEvent(
     self._prevent_default = false;
 }
 
+pub fn holdTarget(self: *Event, target: *EventTarget, group: *PageGroup) void {
+    hold(&self._held_target, target, group);
+}
+
+pub fn holdRelatedTarget(self: *Event, related: ?*EventTarget, group: *PageGroup) void {
+    hold(&self._held_related_target, related, group);
+}
+
+fn hold(held: *?*EventTarget, target: ?*EventTarget, group: *PageGroup) void {
+    if (held.* == target) {
+        return;
+    }
+    const retained = if (target) |t| t.retain(group) else false;
+    if (held.*) |previous| {
+        previous.releaseRetained(group);
+    }
+    held.* = if (retained) target else null;
+}
+
 pub fn acquireRef(self: *Event) void {
     self._rc.acquire();
 }
 
-pub fn deinit(self: *Event, _: *Page) void {
+pub fn deinit(self: *Event, group: *PageGroup) void {
+    if (self._held_target) |target| {
+        target.releaseRetained(group);
+    }
+    if (self._held_related_target) |related| {
+        related.releaseRetained(group);
+    }
+    deinitSubtypes(self, group);
     self._arena.release();
 }
 
-pub fn releaseRef(self: *Event, page: *Page) void {
-    // InputEvent owns ranges even when no JS wrapper retains the event.
-    if (self.is(@import("event/InputEvent.zig"))) |input| {
-        return input.releaseRef(page);
+fn deinitSubtypes(value: anytype, group: *PageGroup) void {
+    const T = @typeInfo(@TypeOf(value)).pointer.child;
+    if (T != Event and (@hasDecl(T, "acquireRef") or @hasDecl(T, "releaseRef"))) {
+        @compileError(@typeName(T) ++ " must not define acquireRef/releaseRef: the RC is Event's; put cleanup in deinit");
     }
-    self._rc.release(self, page);
+    if (@hasField(T, "_type")) {
+        switch (value._type) {
+            inline else => |child| {
+                if (@typeInfo(@TypeOf(child)) == .pointer) {
+                    deinitSubtypes(child, group);
+                }
+            },
+        }
+    }
+    if (T != Event and @hasDecl(T, "deinit")) {
+        value.deinit(group);
+    }
+}
+
+pub fn releaseRef(self: *Event, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn as(self: *Event, comptime T: type) *T {
@@ -222,11 +278,13 @@ pub fn is(self: *Event, comptime T: type) ?*T {
         .message_event => |e| return if (T == @import("event/MessageEvent.zig")) e else null,
         .progress_event => |e| return if (T == @import("event/ProgressEvent.zig")) e else null,
         .navigation_current_entry_change_event => |e| return if (T == @import("event/NavigationCurrentEntryChangeEvent.zig")) e else null,
+        .navigate_event => |e| return if (T == @import("event/NavigateEvent.zig")) e else null,
         .page_transition_event => |e| return if (T == @import("event/PageTransitionEvent.zig")) e else null,
         .pop_state_event => |e| return if (T == @import("event/PopStateEvent.zig")) e else null,
         .hash_change_event => |e| return if (T == @import("event/HashChangeEvent.zig")) e else null,
         .media_query_list_event => |e| return if (T == @import("event/MediaQueryListEvent.zig")) e else null,
         .animation_playback_event => |e| return if (T == @import("event/AnimationPlaybackEvent.zig")) e else null,
+        .animation_event => |e| return if (T == @import("event/AnimationEvent.zig")) e else null,
         .before_unload_event => |e| return if (T == @import("event/BeforeUnloadEvent.zig")) e else null,
         .storage_event => |e| return if (T == @import("event/StorageEvent.zig")) e else null,
         .device_motion_event => |e| return if (T == @import("event/DeviceMotionEvent.zig")) e else null,
@@ -236,14 +294,24 @@ pub fn is(self: *Event, comptime T: type) ?*T {
         .extendable_event => |e| return if (T == @import("event/ExtendableEvent.zig")) e else null,
         .submit_event => |e| return if (T == @import("event/SubmitEvent.zig")) e else null,
         .form_data_event => |e| return if (T == @import("event/FormDataEvent.zig")) e else null,
+        .clipboard_event => |e| return if (T == @import("event/ClipboardEvent.zig")) e else null,
         .close_event => |e| return if (T == @import("event/CloseEvent.zig")) e else null,
         .cookie_change_event => |e| return if (T == @import("event/CookieChangeEvent.zig")) e else null,
         .idb_version_change_event => |e| return if (T == @import("storage/idb/IDBVersionChangeEvent.zig")) e else null,
         .toggle_event => |e| return if (T == @import("event/ToggleEvent.zig")) e else null,
         .task_priority_change_event => |e| return if (T == @import("event/TaskPriorityChangeEvent.zig")) e else null,
+        .security_policy_violation_event => |e| return if (T == @import("event/SecurityPolicyViolationEvent.zig")) e else null,
         .offline_audio_completion_event => |e| return if (T == @import("webaudio/OfflineAudioCompletionEvent.zig")) e else null,
+        .tool_activated_event => |e| return if (T == @import("event/ToolEvent.zig").ToolActivatedEvent) e else null,
+        .tool_cancel_event => |e| return if (T == @import("event/ToolEvent.zig").ToolCancelEvent) e else null,
         .ui_event => |e| {
             if (T == @import("event/UIEvent.zig")) {
+                return e;
+            }
+            return e.is(T);
+        },
+        .payment_request_update_event => |e| {
+            if (T == @import("payment/PaymentRequestUpdateEvent.zig")) {
                 return e;
             }
             return e.is(T);
@@ -254,18 +322,6 @@ pub fn is(self: *Event, comptime T: type) ?*T {
 
 pub fn getType(self: *const Event) []const u8 {
     return self._type_string.str();
-}
-
-fn getBubbles(self: *const Event) bool {
-    return self._bubbles;
-}
-
-fn getCancelable(self: *const Event) bool {
-    return self._cancelable;
-}
-
-fn getComposed(self: *const Event) bool {
-    return self._composed;
 }
 
 pub fn getTarget(self: *const Event) ?*EventTarget {
@@ -306,10 +362,6 @@ pub fn setReturnValue(self: *Event, v: bool) void {
             self._prevent_default = true;
         }
     }
-}
-
-fn getCancelBubble(self: *const Event) bool {
-    return self._stop_propagation;
 }
 
 fn setCancelBubble(self: *Event) void {
@@ -482,14 +534,14 @@ pub const JsApi = struct {
         }
     }.wrap, .{});
     pub const @"type" = bridge.accessor(Event.getType, null, .{});
-    pub const bubbles = bridge.accessor(Event.getBubbles, null, .{});
-    pub const cancelable = bridge.accessor(Event.getCancelable, null, .{});
-    pub const composed = bridge.accessor(Event.getComposed, null, .{});
+    pub const bubbles = bridge.fastAccessor("_bubbles", null);
+    pub const cancelable = bridge.fastAccessor("_cancelable", null);
+    pub const composed = bridge.fastAccessor("_composed", null);
     pub const target = bridge.accessor(Event.getTarget, null, .{});
     pub const srcElement = bridge.accessor(Event.getTarget, null, .{});
     pub const currentTarget = bridge.accessor(Event.getCurrentTarget, null, .{});
     pub const eventPhase = bridge.accessor(Event.getEventPhase, null, .{});
-    pub const defaultPrevented = bridge.accessor(Event.getDefaultPrevented, null, .{});
+    pub const defaultPrevented = bridge.fastAccessor("_prevent_default", null);
     pub const timeStamp = bridge.accessor(Event.getTimeStamp, null, .{});
     pub const isTrusted = bridge.accessor(Event.getIsTrusted, null, .{ .unforgeable = true, .deletable = false });
     pub const preventDefault = bridge.function(Event.preventDefault, .{});
@@ -500,7 +552,7 @@ pub const JsApi = struct {
     // deprecated
     pub const returnValue = bridge.accessor(Event.getReturnValue, Event.setReturnValue, .{});
     // deprecated
-    pub const cancelBubble = bridge.accessor(Event.getCancelBubble, Event.setCancelBubble, .{});
+    pub const cancelBubble = bridge.fastAccessor("_stop_propagation", Event.setCancelBubble);
 
     // Event phase constants
     pub const NONE = bridge.property(@backingInt(EventPhase.none), .{ .template = true });
@@ -510,3 +562,21 @@ pub const JsApi = struct {
 };
 
 // tested in event_target
+
+const testing = @import("../../testing.zig");
+test "WebApi: Event subtype cleanup runs when dispatch drops the last ref" {
+    const page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // onerror gets the ErrorEvent's fields, not the event, so no JS wrapper
+    // ever holds the event: the Zig side drops the last reference.
+    _ = try ls.local.exec("window.onerror = () => true;", null);
+    const before = frame.page_group.globals.list.items.len;
+    _ = try ls.local.exec("for (let i = 0; i < 10; i++) reportError(new Error('x'));", null);
+    try testing.expectEqual(before, frame.page_group.globals.list.items.len);
+}

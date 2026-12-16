@@ -24,6 +24,7 @@ const LimitedWriter = @import("../LimitedWriter.zig");
 const Node = @import("webapi/Node.zig");
 const Slot = @import("webapi/element/html/Slot.zig");
 const IFrame = @import("webapi/element/html/IFrame.zig");
+const Link = @import("webapi/element/html/Link.zig");
 const Template = @import("webapi/element/html/Template.zig");
 
 pub const Opts = struct {
@@ -97,7 +98,7 @@ fn rootUncapped(doc: *Node.Document, opts: Opts, writer: *std.Io.Writer, frame: 
         }
 
         if (opts.with_base) {
-            const parent = if (html_doc.getHead()) |head| head.asNode() else doc.asNode();
+            const parent = if (html_doc.asDocument().getHead()) |head| head.asNode() else doc.asNode();
             const base = try doc.createElement("base", null, frame);
             try base.setAttributeSafe(comptime .wrap("href"), .wrap(frame.base()), frame);
             _ = try parent.insertBefore(base.asNode(), parent.firstChild(), frame);
@@ -133,6 +134,39 @@ pub fn render(state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame
     if (state.root.is(Node.Document)) |doc| return root(doc, o, writer, frame);
     return deep(state.root, o, writer, frame);
 }
+
+// An html or markdown dump that renders straight into a JSON reply, as a
+// string. std.json only knows WriteFailed: the real render error is saved
+// in `failure`.
+pub const JsonText = struct {
+    markdown: bool,
+    max_bytes: ?u32,
+    with_frames: bool,
+    frame: *Frame,
+    failure: *?anyerror,
+    state: RenderTree.State,
+
+    pub fn jsonStringify(self: *const JsonText, jws: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jws.beginWriteRaw();
+        try jws.writer.writeByte('"');
+        var buf: [4096]u8 = undefined;
+        var escaped = lp.JsonEscapingWriter.init(jws.writer, &buf);
+        self.write(&escaped.writer) catch |err| {
+            self.failure.* = err;
+            return error.WriteFailed;
+        };
+        try escaped.writer.flush();
+        try jws.writer.writeByte('"');
+        jws.endWriteRaw();
+    }
+
+    fn write(self: *const JsonText, writer: *std.Io.Writer) !void {
+        if (self.markdown) {
+            return lp.markdown.dump(self.state, .{ .max_bytes = self.max_bytes }, writer, self.frame);
+        }
+        return render(self.state, .{ .max_bytes = self.max_bytes, .with_frames = self.with_frames }, writer, self.frame);
+    }
+};
 
 const Error = error{ WriteFailed, OutOfMemory };
 
@@ -453,16 +487,14 @@ fn shouldSerializeShadow(shadow: *const Node.ShadowRoot, declarative: Opts.Shado
     return false;
 }
 
-fn isVoidElement(el: *Node.Element) bool {
+pub fn isVoidElement(el: *Node.Element) bool {
     if (el._namespace != .html) {
         // only html has void tags
         return false;
     }
 
     return switch (el.getTag()) {
-        .area, .base, .br, .col, .embed, .hr, .img, .input, .link, .meta, .param, .source, .track => true,
-        // <wbr> has no dedicated Tag, so it lands in Html.Unknown.
-        .unknown => el.as(Node.Element.Html.Unknown)._tag_name.eql(comptime .wrap("wbr")),
+        .area, .base, .basefont, .br, .col, .embed, .frame, .hr, .img, .input, .link, .meta, .param, .source, .track, .wbr => true,
         else => false,
     };
 }
@@ -481,14 +513,7 @@ pub fn shouldStripElement(el: *Node.Element, strip: Opts.Strip, pruned: ?*const 
 
         if (std.mem.eql(u8, tag_name, "link")) {
             if (el.getAttributeSafe(comptime .wrap("as"))) |as| {
-                if (std.mem.eql(u8, as, "script")) return true;
-            }
-            if (el.getAttributeInterned("rel")) |rel| {
-                if (std.mem.eql(u8, rel, "modulepreload") or std.mem.eql(u8, rel, "preload")) {
-                    if (el.getAttributeSafe(comptime .wrap("as"))) |as| {
-                        if (std.mem.eql(u8, as, "script")) return true;
-                    }
-                }
+                if (std.ascii.eqlIgnoreCase(as, "script")) return true;
             }
         }
     }
@@ -498,7 +523,8 @@ pub fn shouldStripElement(el: *Node.Element, strip: Opts.Strip, pruned: ?*const 
 
         if (std.mem.eql(u8, tag_name, "link")) {
             if (el.getAttributeInterned("rel")) |rel| {
-                if (std.mem.eql(u8, rel, "stylesheet")) return true;
+                // alternate style sheets are CSS too
+                if (Link.hasRelKeyword(rel, "stylesheet")) return true;
             }
         }
     }
@@ -764,6 +790,44 @@ test "dump: strip.css removes style and stylesheet links" {
         \\<!DOCTYPE html>
         \\<html><head><script>var a=1;</script></head><body><h1>Title</h1><p class="hidden">secret</p><img><svg></svg><noscript>nojs</noscript><p>visible &amp; well</p></body></html>
     );
+}
+
+test "dump: strip.css matches rel keywords without case" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const doc = frame.window._document;
+    const div = try doc.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, div.asNode(),
+        \\<link rel="preload stylesheet" as="style" href="a.css"><link rel=" STYLESHEET " href="b.css"><link rel="alternate stylesheet" href="c.css"><link rel="preload" as="style" href="d.css"><link rel="icon" href="e.ico">
+    );
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try deep(div.asNode(), .{ .strip = .{ .css = true } }, &aw.writer, frame);
+
+    try testing.expectString(
+        \\<div><link rel="preload" as="style" href="d.css"><link rel="icon" href="e.ico"></div>
+    , aw.written());
+}
+
+test "dump: strip.js matches as=script without case" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const doc = frame.window._document;
+    const div = try doc.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, div.asNode(),
+        \\<link rel="modulepreload" as="Script" href="a.js"><link rel="preload" as="style" href="b.css">
+    );
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try deep(div.asNode(), .{ .strip = .{ .js = true } }, &aw.writer, frame);
+
+    try testing.expectString(
+        \\<div><link rel="preload" as="style" href="b.css"></div>
+    , aw.written());
 }
 
 test "dump: strip.ui removes css plus visual elements" {

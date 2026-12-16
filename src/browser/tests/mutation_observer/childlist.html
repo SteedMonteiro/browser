@@ -1,11 +1,14 @@
 <!DOCTYPE html>
+
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
 <div id="parent"><div id="child1">Child 1</div></div>
 <div id="empty-parent"></div>
 <div id="remove-parent"><div id="only-child">Only</div></div>
 <div id="text-parent"></div>
 <div id="middle-parent"><div id="first">First</div><div id="middle">Middle</div><div id="last">Last</div></div>
 
-<script src="../testing.js"></script>
 <script id="childlist" type=module>
   const state = await testing.async();
   const parent = document.getElementById('parent');
@@ -265,7 +268,8 @@
 
   // Replacing a child with its immediate previous sibling: the combined
   // record's previousSibling is captured before newChild is removed from
-  // its old position, so it is newChild itself.
+  // its old position (spec "replace" step 4, before "adopt"), so it is
+  // newChild itself.
   parent.replaceChild(newChild, oldChild);
 
   await state.done((mutations) => {
@@ -285,7 +289,9 @@
     testing.expectEqual(newChild, mutations[1].addedNodes[0]);
     testing.expectEqual(1, mutations[1].removedNodes.length);
     testing.expectEqual(oldChild, mutations[1].removedNodes[0]);
-    testing.expectEqual(newChild, mutations[1].previousSibling);
+    testing.diverges("Chrome removes newChild before capturing previousSibling", () => {
+      testing.expectEqual(newChild, mutations[1].previousSibling);
+    });
     testing.expectEqual(b, mutations[1].nextSibling);
   });
 </script>
@@ -364,5 +370,30 @@
     testing.expectEqual('SPAN', mutations[0].addedNodes[0].nodeName);
     testing.expectEqual('SPAN', mutations[0].addedNodes[1].nodeName);
     testing.expectEqual('SPAN', mutations[0].addedNodes[2].nodeName);
+  });
+</script>
+
+<div id="inner-html-ready-parent"></div>
+<script id="childlist_inner_html_ready_work" type=module>
+  const state = await testing.async();
+  const parent = document.getElementById('inner-html-ready-parent');
+
+  const observer = new MutationObserver((records) => {
+    observer.disconnect();
+    state.resolve(records);
+  });
+  observer.observe(parent, { childList: true });
+
+  // The iframe's load runs during the insertion and removes the span, after
+  // innerHTML's record was queued.
+  parent.innerHTML = '<iframe onload="this.nextSibling.remove()"></iframe><span></span>';
+
+  await state.done((mutations) => {
+    testing.expectEqual(2, mutations.length);
+    testing.expectEqual(2, mutations[0].addedNodes.length);
+    testing.expectEqual('IFRAME', mutations[0].addedNodes[0].nodeName);
+    testing.expectEqual('SPAN', mutations[0].addedNodes[1].nodeName);
+    testing.expectEqual(1, mutations[1].removedNodes.length);
+    testing.expectEqual('SPAN', mutations[1].removedNodes[0].nodeName);
   });
 </script>

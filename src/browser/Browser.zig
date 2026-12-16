@@ -68,6 +68,11 @@ last_js_heap_sample_ms: u64 = 0,
 // browser context. Keys are owned by `allocator`; values are enum tags.
 permissions: std.StringHashMapUnmanaged(PermissionState) = .empty,
 
+// What navigator.clipboard.writeText last wrote, owned by `allocator`. Never
+// the system clipboard: each Browser (a CDP connection, an MCP session) has
+// its own, kept across navigations.
+clipboard: []const u8 = "",
+
 // Runtime viewport override
 viewport_override: ?Viewport = null,
 
@@ -79,6 +84,10 @@ renderer: ?*lp.screenshot.Renderer = null,
 
 // Runtime geolocation override
 geolocation_override: ?Geolocation.Override = null,
+
+// Set while Emulation.setTimezoneOverride has moved ICU's default time zone,
+// so closing the session knows to put the host's zone back.
+timezone_overridden: bool = false,
 
 // Every Document allocated in this browser session, allows nodes to refer to
 // documents by their index. (TODO: this will probably eventually be moved
@@ -180,6 +189,7 @@ pub fn deinit(self: *Browser) void {
     if (self.renderer) |r| r.deinit();
     self.clearPermissions();
     self.permissions.deinit(allocator);
+    allocator.free(self.clipboard);
     self.selector_cache.deinit();
 }
 
@@ -221,6 +231,12 @@ pub fn setPermission(self: *Browser, name: []const u8, state: PermissionState) !
     gop.value_ptr.* = state;
 }
 
+pub fn setClipboard(self: *Browser, text: []const u8) !void {
+    const copy = try self.allocator.dupe(u8, text);
+    self.allocator.free(self.clipboard);
+    self.clipboard = copy;
+}
+
 // Clear all stored permissions, freeing the keys. Used by CDP
 // Browser.resetPermissions and on teardown.
 pub fn clearPermissions(self: *Browser) void {
@@ -257,6 +273,31 @@ pub fn getViewport(self: *const Browser) Viewport {
     return self.viewport_override orelse Viewport.default;
 }
 
+// ICU has one default time zone per process, so the override reaches every
+// isolate; only this one is told to drop its cached offsets.
+pub fn setTimezoneOverride(self: *Browser, id: [:0]const u8) error{ UnknownTimeZone, AlreadyOverridden }!void {
+    const acquired = !self.timezone_overridden;
+    if (acquired and self.app.timezone_override_held.cmpxchgStrong(false, true, .acquire, .monotonic) != null) {
+        return error.AlreadyOverridden;
+    }
+    errdefer if (acquired) {
+        self.app.timezone_override_held.store(false, .release);
+    };
+
+    try js.Platform.setDefaultTimeZone(id);
+    self.timezone_overridden = true;
+    self.env.isolate.timeZoneChanged(.skip);
+}
+
+pub fn clearTimezoneOverride(self: *Browser) void {
+    if (!self.timezone_overridden) {
+        return;
+    }
+    self.timezone_overridden = false;
+    self.env.isolate.timeZoneChanged(.redetect);
+    self.app.timezone_override_held.store(false, .release);
+}
+
 pub fn newSession(self: *Browser, notification: *Notification) !*Session {
     self.closeSession();
     self.session = @as(Session, undefined);
@@ -270,7 +311,10 @@ pub fn closeSession(self: *Browser) void {
     if (self.session) |*session| {
         session.deinit();
         self.session = null;
+        self.viewport_override = null;
+        self.geolocation_override = null;
     }
+    self.clearTimezoneOverride();
     self.flushArenaMemory();
 }
 
@@ -331,6 +375,10 @@ pub fn hasMacrotasks(self: *Browser) bool {
 
 pub fn msToNextTask(self: *Browser) ?u64 {
     return self.env.msToNextTask();
+}
+
+pub fn msToNextBlockingTask(self: *Browser) ?u64 {
+    return self.env.msToNextBlockingTask();
 }
 
 pub fn runIdleTasks(self: *const Browser) void {

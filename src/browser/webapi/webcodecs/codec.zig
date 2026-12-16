@@ -26,10 +26,8 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
 
 const Event = @import("../Event.zig");
-const EventTarget = @import("../EventTarget.zig");
 const DOMException = @import("../DOMException.zig");
 
 const Execution = js.Execution;
@@ -49,7 +47,8 @@ pub fn Core(comptime Owner: type) type {
     return struct {
         const Self = @This();
 
-        exec: *Execution,
+        // A codec is closed with its realm.
+        exec: js.ExecutionHandle,
         state: State = .unconfigured,
         // [[decodeQueueSize]] / [[encodeQueueSize]]
         queue_size: u32 = 0,
@@ -66,7 +65,7 @@ pub fn Core(comptime Owner: type) type {
 
         pub fn init(callbacks: Init, exec: *Execution) Self {
             return .{
-                .exec = exec,
+                .exec = exec.handle(),
                 .output = callbacks.output,
                 .error_callback = callbacks.@"error",
             };
@@ -85,12 +84,15 @@ pub fn Core(comptime Owner: type) type {
         }
 
         pub fn getState(self: *const Self) []const u8 {
+            if (self.exec.get() == null) {
+                return @tagName(State.closed);
+            }
             return @tagName(self.state);
         }
 
         // configure(), after the config was found valid.
         pub fn configure(self: *Self, comptime is_decoder: bool) !void {
-            if (self.state == .closed) {
+            if (self.state == .closed or self.exec.get() == null) {
                 return error.InvalidStateError;
             }
             self.state = .configured;
@@ -103,7 +105,7 @@ pub fn Core(comptime Owner: type) type {
         // The checks decode()/encode() make before enqueuing. The work itself
         // never happens: the configure message ahead of it closes the codec.
         pub fn enqueue(self: *Self) !void {
-            if (self.state != .configured) {
+            if (self.state != .configured or self.exec.get() == null) {
                 return error.InvalidStateError;
             }
             self.queue_size += 1;
@@ -113,7 +115,7 @@ pub fn Core(comptime Owner: type) type {
         // the codec was created in: hence `exec`, rather than `self.exec`.
         pub fn flush(self: *Self, comptime is_decoder: bool, exec: *const Execution) !js.Promise {
             const local = exec.js.local.?;
-            if (self.state != .configured) {
+            if (self.state != .configured or self.exec.get() == null) {
                 return local.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidStateError } });
             }
             if (is_decoder) {
@@ -131,7 +133,7 @@ pub fn Core(comptime Owner: type) type {
         }
 
         pub fn close(self: *Self) !void {
-            if (self.state == .closed) {
+            if (self.state == .closed or self.exec.get() == null) {
                 return error.InvalidStateError;
             }
             self.closeWith(error.AbortError);
@@ -139,7 +141,7 @@ pub fn Core(comptime Owner: type) type {
 
         // "Reset"
         fn resetWith(self: *Self, exception: anyerror) !void {
-            if (self.state == .closed) {
+            if (self.state == .closed or self.exec.get() == null) {
                 return error.InvalidStateError;
             }
             self.state = .unconfigured;
@@ -174,8 +176,9 @@ pub fn Core(comptime Owner: type) type {
             if (self.flushes.items.len == 0) {
                 return;
             }
+            const context = self.exec.js() orelse return;
             var ls: js.Local.Scope = undefined;
-            self.exec.js.localScope(&ls);
+            context.localScope(&ls);
             defer ls.deinit();
 
             // taken first: rejecting can't re-enter, but keep it simple
@@ -188,8 +191,9 @@ pub fn Core(comptime Owner: type) type {
         }
 
         fn reportError(self: *Self, exception: anyerror) void {
+            const context = self.exec.js() orelse return;
             var ls: js.Local.Scope = undefined;
-            self.exec.js.localScope(&ls);
+            context.localScope(&ls);
             defer ls.deinit();
 
             const dom_exception = DOMException.fromError(exception) orelse return;
@@ -210,9 +214,9 @@ pub fn Core(comptime Owner: type) type {
                 const core = task.core;
                 const kind = task.kind;
                 const generation = task.generation;
-                const exec = core.exec;
-                exec._factory.destroy(task);
-                defer core.owner().releaseRef(exec.page);
+                const group = core.exec.pageGroup();
+                group.factory.destroy(task);
+                defer core.owner().releaseRef(group);
 
                 switch (kind) {
                     // "Check Configuration Support" says no.
@@ -221,6 +225,7 @@ pub fn Core(comptime Owner: type) type {
                     },
                     .dequeue => {
                         core.dequeue_event_scheduled = false;
+                        const exec = core.exec.get() orelse return null;
                         const event = try Event.initTrusted(comptime .wrap("dequeue"), .{}, exec.page);
                         try exec.dispatch(core.owner().asEventTarget(), event, .{ .context = "codec dequeue" });
                     },
@@ -231,24 +236,24 @@ pub fn Core(comptime Owner: type) type {
             fn cancelled(ctx: *anyopaque) void {
                 const task: *Task = @ptrCast(@alignCast(ctx));
                 const core = task.core;
-                const exec = core.exec;
-                exec._factory.destroy(task);
-                core.owner().releaseRef(exec.page);
+                const group = core.exec.pageGroup();
+                group.factory.destroy(task);
+                core.owner().releaseRef(group);
             }
         };
 
         fn queueTask(self: *Self, comptime kind: TaskKind) !void {
+            const exec = self.exec.get() orelse return error.InvalidStateError;
             if (kind == .dequeue) {
                 if (self.dequeue_event_scheduled) return;
                 self.dequeue_event_scheduled = true;
             }
-            const exec = self.exec;
             const task = try exec._factory.create(Task{ .core = self, .kind = kind, .generation = self.generation });
             errdefer exec._factory.destroy(task);
 
             const o = self.owner();
             o.acquireRef();
-            errdefer o.releaseRef(exec.page);
+            errdefer o.releaseRef(exec.page.group);
 
             try exec._scheduler.add(task, Task.run, 0, .{
                 .name = "webcodecs." ++ @tagName(kind),
@@ -262,19 +267,6 @@ pub fn Core(comptime Owner: type) type {
 // a valid config, but an unsupported one.
 pub fn isEmptyCodec(codec: []const u8) bool {
     return std.mem.trim(u8, codec, &std.ascii.whitespace).len == 0;
-}
-
-// The [detached] check on a config's `description`.
-pub fn isDetachedBuffer(value: js.Value) bool {
-    const buffer = if (value.isArrayBufferView())
-        (value.toObject().get("buffer") catch return false)
-    else
-        value;
-    if (buffer.isArrayBuffer() == false) {
-        return false;
-    }
-    const detached = buffer.toObject().get("detached") catch return false;
-    return detached.isTrue();
 }
 
 // isConfigSupported(): its argument is converted by hand, so that an invalid
@@ -317,7 +309,7 @@ fn cloneMember(local: *const js.Local, object: js.Object, comptime name: []const
     const T = @TypeOf(value);
     if (T == js.Value) {
         // description: an AllowSharedBufferSource
-        const bytes = (try value.toZig(js.AllowSharedBufferSource)).bytes;
+        const bytes = (try value.toZig(js.AllowSharedBufferSource)).bytes();
         _ = try object.set(name, js.ArrayBuffer{ .values = bytes }, .{});
     } else if (comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "js_enforce_range")) {
         _ = try object.set(name, value.value, .{});

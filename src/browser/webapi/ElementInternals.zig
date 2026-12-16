@@ -47,14 +47,14 @@ _states: ?*CustomStateSet = null,
 _aria: std.StringHashMapUnmanaged([]const u8) = .empty,
 
 _submission: Submission = .none,
-// Holds a ref on each File in _submission, released at frame teardown.
+// Holds a ref on each File in _submission, released at page teardown.
 _files: ?*FileList = null,
 
 _flags: ValidityFlags = .{},
 _validation_message: []const u8 = "",
 _validity: ?*ValidityState = null,
 
-pub const Submission = union(enum) {
+const Submission = union(enum) {
     none,
     string: []const u8,
     file: *File,
@@ -181,7 +181,7 @@ fn replaceFiles(self: *ElementInternals, files: []const *File, frame: *Frame) !v
             return;
         }
         const fl = try frame._factory.create(FileList{});
-        try frame.trackFileList(fl);
+        try frame.page.trackFileList(fl);
         self._files = fl;
         break :blk fl;
     };
@@ -191,14 +191,14 @@ fn replaceFiles(self: *ElementInternals, files: []const *File, frame: *Frame) !v
         file._proto.acquireRef();
     }
     for (fl._files) |old| {
-        old._proto.releaseRef(frame.page);
+        old._proto.releaseRef(frame.page_group);
     }
     fl._files = dupe;
 }
 
-fn getForm(self: *const ElementInternals, frame: *Frame) !?*Form {
+fn getForm(self: *const ElementInternals) !?*Form {
     try self.assertFormAssociated();
-    return Form.ownerOf(self.asElement(), frame);
+    return Form.ownerOf(self.asElement());
 }
 
 fn getLabels(self: *const ElementInternals, frame: *Frame) !js.Array {

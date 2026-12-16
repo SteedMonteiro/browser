@@ -40,8 +40,9 @@ pub const semantics_note =
     \\  top-level `return <value>` (objects/arrays printed as JSON) — a bare
     \\  trailing expression is NOT printed. `Page` is the only global:
     \\  `const page = new Page(); await page.goto(url);` then synchronous
-    \\  `page.extract({...})`. Only page-side `evaluate` yields the value of
-    \\  a bare trailing expression.
+    \\  `page.extract({...})`. `page.evaluate(...)` is async like `goto`:
+    \\  `await` it. Only page-side `evaluate` yields the value of a bare
+    \\  trailing expression.
 ;
 
 /// The skill body (no frontmatter). Lazily rendered once, process lifetime.
@@ -74,18 +75,18 @@ fn render(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll(prose_tail ++ "\n");
 }
 
-/// The generated primitives reference: one table row per recorded tool
+/// The generated primitives reference: one table row per scriptable tool
 /// plus an options list surfacing the per-parameter schema descriptions.
 fn writeReference(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll(table_head ++ "\n");
     for (Schema.all()) |*s| {
-        if (!s.tool.isRecorded()) continue;
+        if (!s.tool.isScriptable()) continue;
         try writeRow(w, s);
     }
 
     try w.writeAll("\nOptions (the trailing `{ … }` object; every option may be omitted):\n\n");
     for (Schema.all()) |*s| {
-        if (!s.tool.isRecorded() or s.tool == .extract) continue;
+        if (!s.tool.isScriptable() or s.tool == .extract) continue;
         if (!hasOptions(s)) continue;
         try w.print("- `{s}`:", .{s.tool_name});
         for (s.fields) |f| {
@@ -100,30 +101,8 @@ fn writeReference(w: *std.Io.Writer) std.Io.Writer.Error!void {
 
 fn writeRow(w: *std.Io.Writer, s: *const Schema) std.Io.Writer.Error!void {
     try w.writeAll("| `");
-    if (s.tool.isAsync()) try w.writeAll("await ");
-    try w.print("page.{s}(", .{s.tool_name});
-    for (s.positional, 0..) |p, i| {
-        const optional = positionalOptional(s, p);
-        // A trailing optional positional is bracketed; a leading one
-        // (press's selector) renders plain and its note explains `null`.
-        if (i > 0) try w.writeAll(if (optional) "[, " else ", ");
-        try w.writeAll(p);
-        if (i > 0 and optional) try w.writeAll("]");
-    }
-    // The script form of extract takes the schema as its only argument
-    // (`Runtime.extractArgs`); every other tool accepts the options object.
-    if (s.tool != .extract and hasOptions(s)) {
-        try w.writeAll(if (s.positional.len > 0) "[, { " else "[{ ");
-        var i: usize = 0;
-        for (s.fields) |f| {
-            if (!isOption(s, f.name)) continue;
-            if (i > 0) try w.writeAll(", ");
-            try w.writeAll(f.name);
-            i += 1;
-        }
-        try w.writeAll(" }]");
-    }
-    try w.writeAll(")` | ");
+    try writeSignature(w, s);
+    try w.writeAll("` | ");
 
     var wrote = false;
     if (s.tool.isAsync()) {
@@ -154,6 +133,35 @@ fn writeRow(w: *std.Io.Writer, s: *const Schema) std.Io.Writer.Error!void {
         wrote = true;
     }
     try w.writeAll(" |\n");
+}
+
+/// The script call `await page.tool(positional…[, { option… }])`, as the
+/// runtime marshals it.
+pub fn writeSignature(w: *std.Io.Writer, s: *const Schema) std.Io.Writer.Error!void {
+    if (s.tool.isAsync()) try w.writeAll("await ");
+    try w.print("page.{s}(", .{s.tool_name});
+    for (s.positional, 0..) |p, i| {
+        const optional = positionalOptional(s, p);
+        // A trailing optional positional is bracketed; a leading one
+        // (press's selector) renders plain and its note explains `null`.
+        if (i > 0) try w.writeAll(if (optional) "[, " else ", ");
+        try w.writeAll(p);
+        if (i > 0 and optional) try w.writeAll("]");
+    }
+    // The script form of extract takes the schema as its only argument
+    // (`Runtime.extractArgs`); every other tool accepts the options object.
+    if (s.tool != .extract and hasOptions(s)) {
+        try w.writeAll(if (s.positional.len > 0) "[, { " else "[{ ");
+        var i: usize = 0;
+        for (s.fields) |f| {
+            if (!isOption(s, f.name)) continue;
+            if (i > 0) try w.writeAll(", ");
+            try w.writeAll(f.name);
+            i += 1;
+        }
+        try w.writeAll(" }]");
+    }
+    try w.writeAll(")");
 }
 
 /// Non-positional schema fields surfacing in the script signature.
@@ -191,20 +199,26 @@ fn positionalOptional(s: *const Schema, p: []const u8) bool {
 
 /// Curated per-tool script semantics the JSON schema can't express.
 /// Exhaustive so adding or renaming a tool is a compile error until it
-/// makes an explicit choice; non-recorded tools have no script form.
+/// makes an explicit choice; non-scriptable tools have no script form.
 fn note(tool: browser_tools.Tool) []const u8 {
     return switch (tool) {
-        .goto => "Navigates the page (re-navigating reuses the same object). Waits for `load`. Rejects on navigation failure; a **timeout does NOT reject** (the page may still be usable). Default timeout 10000 ms.",
-        .evaluate => "Page-side JS escape hatch; returns text (JSON for objects/arrays).",
+        .goto => "Navigates the page (re-navigating reuses the same object). Waits for `load`. Rejects on navigation failure or timeout. Default timeout 10000 ms.",
+        .evaluate => "Page-side JS escape hatch; resolves to text (JSON for objects/arrays). Several under one `Promise.all` wait on their page-side fetches and timers at the same time. A returned page promise rejects if it is still pending after `timeout` ms (default 30000).",
         .extract => "The only primitive returning a real JS value (object/array). The schema is its only argument. See schema below.",
-        .waitForSelector => "`waitFor*` default timeout 5000 ms.",
+        .classify => "Classifies page state or candidate elements via a decision model (Gemini Decisions or TypeSafe Jev): an array of categories, or an object of presets and questions. Replay calls the model live and needs " ++ lp.App.decision_env_hint ++ ".",
+        .waitForSelector => "`waitFor*` default timeout 5000 ms, or 15000 ms for `waitForSelector`/`waitForScript` before `load`.",
         .waitForScript => "Re-evaluates page JS until truthy.",
         .waitForState => "",
         .screenshot => "`path` is required: writes a PNG of the text layout.",
+        .download => "Sends the session's cookies, so authenticated downloads work. Nothing is written unless the status is 200-203, and a failed download leaves `path` as it was.",
         .press => "Selector first! `page.press(\"Enter\")` binds \"Enter\" to `selector` and fails — use `page.press(null, \"Enter\")` or `page.press({ key: \"Enter\" })`.",
         .click, .fill, .scroll, .hover, .selectOption, .setChecked => "",
+        .acceptCookies => "Clicks the consent control the decision model picks, then re-reads the page to check the banner went. Pass the `selectors` from an earlier result to click them with no model call; otherwise needs " ++ lp.App.decision_env_hint ++ ".",
+        .login => "Fills the sign-in fields the decision model picks and submits. Credentials go in as `$LP_*` placeholders. Pass the `*Selector` fields from an earlier result to replay with no model call; otherwise needs " ++ lp.App.decision_env_hint ++ ".",
         .findElement => "`name` is a case-insensitive substring, or a JS regex literal like `/sign (in|up)/` (also case-insensitive).",
-        .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .consoleLogs, .getUrl, .getCookies, .getEnv, .diagnostics, .capabilities, .verify, .snapshot, .reportDiagnostic => "",
+        .callPageTool => "Runs a tool the page registered through WebMCP; returns its text result.",
+        .getCookies => "Returns an array of cookie objects for the page's host, HttpOnly ones included; `[]` when none match.",
+        .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .consoleLogs, .getUrl, .getEnv, .popups, .pageTools, .diagnostics, .capabilities, .verify, .snapshot, .reportDiagnostic => "",
     };
 }
 
@@ -224,7 +238,7 @@ const prose_head =
     \\- `Page` is the only global. `new Page()` makes a page and `await page.goto(url)` navigates it; every other primitive is a **method on that page**: `const page = new Page(); await page.goto(url); page.extract({...}); page.click(sel);`.
     \\- No `window`, `document`, DOM, `localStorage` — read pages with `page.extract(...)`, run page-side JS only via `page.evaluate("...")`.
     \\- No `require`, `process`, `fs`, npm. Standard ECMAScript built-ins only (`JSON`, `Map`, template literals, …).
-    \\- `page.goto(...)` is **async — always `await` it**. Page methods are **synchronous**: `const data = page.extract({...})`, never `await page.extract(...)`. The script body runs as an async function, so top-level `await` is allowed.
+    \\- `page.goto(...)` and `page.evaluate(...)` are **async — always `await` them**. The other page methods are **synchronous**: `const data = page.extract({...})`, never `await page.extract(...)`. The script body runs as an async function, so top-level `await` is allowed.
     \\- **Re-navigating reuses the same page**: `await page.goto(url2)` keeps `page` valid and points it at the new URL, discarding the old page — read it before navigating away. Independent URLs don't share a page: make a `new Page()` for each and load them in parallel (fan-out, best practice 2).
     \\- Page `evaluate("...")` cannot see script variables — interpolate values into the string. Script code cannot see page variables.
     \\- Variables persist across navigations within one run, so cross-page aggregation is plain JS.
@@ -285,9 +299,9 @@ const prose_tail =
     \\   return pages.map((p, i) => ({ ...items[i], ...p.extract({ /* schema */ }) }));
     \\   ```
     \\   - Concurrency is bounded by the HTTP connection pool: 40 total (`--http-max-concurrent`) and 6 per host (`--http-max-host-open`, the browser default — raising it much higher risks overwhelming the target server). Extra navigations queue rather than fail, so a same-site fan-out loads ~6 pages at a time. For long lists, fan out in batches and `page.close()` each page once read so its memory is reclaimed.
-    \\   - `Promise.all` rejects the whole batch if any `goto` *fails* (a timeout does not reject); use `Promise.allSettled` when partial results are fine.
+    \\   - `Promise.all` rejects the whole batch if any `goto` fails or times out; use `Promise.allSettled` when partial results are fine.
     \\   - Walk **serially** on one page (`for (const it of items) { await page.goto(it.url); … }`) only when the steps depend on each other — each page decides the next URL, or they share login/session state.
-    \\3. **`evaluate` is a last resort, not a reading tool.** A `querySelectorAll`-and-parse `page.evaluate` block is always wrong: lift the raw strings with `page.extract`, then trim/split/parse them in top-level JS. Reserve `page.evaluate` for behavior that must run inside the page and no builtin covers — and remember its state dies on every navigation/reload, while script variables persist.
+    \\3. **`evaluate` is a last resort, not a reading tool.** A `querySelectorAll`-and-parse `page.evaluate` block is always wrong: lift the raw strings with `page.extract`, then trim/split/parse them in top-level JS. Reserve `page.evaluate` for behavior that must run inside the page and no builtin covers — and remember its state dies on every navigation/reload, while script variables persist. To run several page-side requests at once, `await Promise.all([page.evaluate(a), page.evaluate(b)])`.
     \\4. **Credentials via `$LP_*` placeholders** in any string argument (`page.fill("#pw", "$LP_HN_PASSWORD")`). Never inline a real secret; placeholders resolve inside the Lightpanda process.
     \\5. **Unique selectors.** Disambiguate with attributes/position: `input[type="submit"][value="login"]`, not `input[type="submit"]`.
     \\6. **Let failures fail.** Primitives throw on error and stop the script — only `try/catch` where you have a real fallback (e.g. optional cookie banner: `try { page.click("#accept") } catch {}`).
@@ -314,8 +328,9 @@ const prose_tail =
     \\| `extract is not defined` (or click/fill/…) | These are methods on the page object, not globals → `const page = new Page(); await page.goto(url); page.extract(...)` |
     \\| `Page must be called with new` | `Page(...)` called without `new` → `const page = new Page();` |
     \\| `page is not navigated or has been closed` | A method on a fresh `new Page()` (or a closed page) → `await page.goto(url)` first |
-    \\| `page handle is no longer valid` | Used a page after a later `goto` on the **same** page replaced it → read it before navigating away. Sibling pages from other `new Page()` calls stay valid. |
+    \\| `page handle is no longer valid` | A `goto` on the **same** page closed it and has not succeeded: still in flight (not awaited), failed, or timed out → `await page.goto(...)` before using it (a successful `goto` rebinds the handle). Sibling pages from other `new Page()` calls stay valid. |
     \\| `document is not defined` | DOM API in script context → use `page.extract` or `page.evaluate` |
+    \\| `[object Promise]` where an evaluate result should be | `page.evaluate` is async → `await page.evaluate(...)` |
     \\| `require is not defined` | Not Node.js |
     \\| `no page loaded - run page.goto(url) first` | Page method before navigation |
     \\| `invalid arguments` | Wrong arity/shape, non-JSON value, or a field set both positionally and in options |
@@ -325,12 +340,12 @@ const prose_tail =
 
 const testing = @import("../testing.zig");
 
-test "skill: every recorded tool is documented, no non-recorded one is" {
+test "skill: every scriptable tool is documented, no other one is" {
     const body = text();
     inline for (comptime std.meta.tags(browser_tools.Tool)) |tool| {
         const call = "page." ++ @tagName(tool) ++ "(";
         const documented = std.mem.find(u8, body, call) != null;
-        try testing.expect(documented == tool.isRecorded());
+        try testing.expect(documented == tool.isScriptable());
     }
     try testing.expect(std.mem.find(u8, body, "await page.goto(") != null);
 }

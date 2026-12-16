@@ -34,7 +34,7 @@ const ServiceWorkerRegistration = @This();
 pub const Proto = EventTarget;
 
 _proto: *EventTarget,
-_exec: *Execution,
+_exec: js.ExecutionHandle,
 
 // Null once the scope is gone
 _scope: ?*ServiceWorkerGlobalScope,
@@ -52,7 +52,7 @@ _node: std.DoublyLinkedList.Node = .{},
 pub fn init(scope: *ServiceWorkerGlobalScope, container: ?*ServiceWorkerContainer, exec: *Execution) !*ServiceWorkerRegistration {
     const self = try exec._factory.eventTargetWithAllocator(exec.page_arena, ServiceWorkerRegistration{
         ._proto = undefined,
-        ._exec = exec,
+        ._exec = exec.handle(),
         ._scope = scope,
         ._scope_url = try exec.page_arena.dupe(u8, scope._scope_url),
         ._container = container,
@@ -81,11 +81,11 @@ pub fn asEventTarget(self: *ServiceWorkerRegistration) *EventTarget {
     return self._proto;
 }
 
-pub fn getScope(self: *const ServiceWorkerRegistration) []const u8 {
+fn getScope(self: *const ServiceWorkerRegistration) []const u8 {
     return self._scope_url;
 }
 
-pub fn getInstalling(self: *ServiceWorkerRegistration) !?*ServiceWorker {
+fn getInstalling(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     const scope = self._scope orelse return null;
     return switch (scope._state) {
         .parsed, .installing => try self.worker(scope),
@@ -93,7 +93,7 @@ pub fn getInstalling(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     };
 }
 
-pub fn getWaiting(self: *ServiceWorkerRegistration) !?*ServiceWorker {
+fn getWaiting(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     const scope = self._scope orelse return null;
     return switch (scope._state) {
         .installed => try self.worker(scope),
@@ -101,7 +101,7 @@ pub fn getWaiting(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     };
 }
 
-pub fn getActive(self: *ServiceWorkerRegistration) !?*ServiceWorker {
+fn getActive(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     const scope = self._scope orelse return null;
     return switch (scope._state) {
         .activating, .activated => try self.worker(scope),
@@ -109,7 +109,7 @@ pub fn getActive(self: *ServiceWorkerRegistration) !?*ServiceWorker {
     };
 }
 
-pub fn getUpdateViaCache(_: *const ServiceWorkerRegistration) []const u8 {
+fn getUpdateViaCache(_: *const ServiceWorkerRegistration) []const u8 {
     // this is all we implement right now, and it still goes through the HTTP
     // cache like anything else for now.
     return "imports";
@@ -133,7 +133,8 @@ pub fn worker(self: *ServiceWorkerRegistration, scope: *ServiceWorkerGlobalScope
     if (self._worker) |w| {
         return w;
     }
-    const w = try ServiceWorker.init(scope, self._exec);
+    const exec = self._exec.get() orelse return error.InvalidStateError;
+    const w = try ServiceWorker.init(scope, exec);
     self._worker = w;
     return w;
 }

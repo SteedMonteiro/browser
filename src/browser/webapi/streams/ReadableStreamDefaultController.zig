@@ -35,27 +35,24 @@ pub const Chunk = union(enum) {
 };
 
 _stream: *ReadableStream,
-_execution: *const Execution,
+/// The stream's chunks are queued, and its reads settle, in its own realm. Once
+/// that is gone, as in Chrome, the controller's methods don't throw and reads
+/// stay pending.
+_execution: js.ExecutionHandle,
 _arena: std.mem.Allocator,
-_queue: std.ArrayList(js.Value.Global),
-_pending_reads: std.ArrayList(js.PromiseResolver.Global),
+_queue: std.Deque(js.Value.Global),
+_pending_reads: std.ArrayList(ReadableStreamDefaultReader.ReadRequest),
 _high_water_mark: u32,
 
 pub fn init(stream: *ReadableStream, high_water_mark: u32, exec: *const Execution) !*ReadableStreamDefaultController {
     return exec._factory.create(ReadableStreamDefaultController{
         ._queue = .empty,
         ._stream = stream,
-        ._execution = exec,
+        ._execution = exec.handle(),
         ._arena = exec.page_arena,
         ._pending_reads = .empty,
         ._high_water_mark = high_water_mark,
     });
-}
-
-pub fn addPendingRead(self: *ReadableStreamDefaultController, local: *const js.Local) !js.Promise {
-    const resolver = local.createPromiseResolver();
-    try self._pending_reads.append(self._arena, try resolver.persist());
-    return resolver.promise();
 }
 
 /// Enqueues `chunk` to internal queue but doesn't resolve pending reads.
@@ -64,12 +61,13 @@ pub fn addPendingRead(self: *ReadableStreamDefaultController, local: *const js.L
 ///
 /// TODO: Come up with a better name.
 pub fn enqueueNoSideEffects(self: *ReadableStreamDefaultController, chunk: Chunk) !void {
+    const context = self._execution.js() orelse return error.StreamNotReadable;
     if (self._stream._state != .readable) {
         return error.StreamNotReadable;
     }
 
     var ls: js.Local.Scope = undefined;
-    self._execution.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
     try self.queueValue(try chunkToJs(&ls.local, chunk));
 }
@@ -77,7 +75,7 @@ pub fn enqueueNoSideEffects(self: *ReadableStreamDefaultController, chunk: Chunk
 /// Resolves pending reads with queued chunks. Pairs with `enqueueNoSideEffects`.
 /// Call it once the producer no longer holds state that page JS could invalidate.
 pub fn fulfillPendingReads(self: *ReadableStreamDefaultController) void {
-    const exec = self._execution;
+    const exec = self._execution.get() orelse return;
     if (comptime lp.IS_DEBUG) {
         if (exec.js.local == null) {
             log.fatal(.bug, "null context scope", .{ .src = "ReadableStreamDefaultController.fulfillPendingReads", .url = exec.url.* });
@@ -88,9 +86,9 @@ pub fn fulfillPendingReads(self: *ReadableStreamDefaultController) void {
     // Each resolve runs microtasks, so page JS can read, cancel or error the
     // stream (or re-enter the producer) between iterations; both lists are
     // re-checked every time.
-    while (self._pending_reads.items.len > 0 and self._queue.items.len > 0) {
-        const resolver = self._pending_reads.orderedRemove(0);
-        const chunk = self._queue.orderedRemove(0);
+    while (self._pending_reads.items.len > 0) {
+        const chunk = self._queue.popFront() orelse break;
+        const request = self._pending_reads.orderedRemove(0);
 
         var ls: js.Local.Scope = undefined;
         exec.js.localScope(&ls);
@@ -98,17 +96,18 @@ pub fn fulfillPendingReads(self: *ReadableStreamDefaultController) void {
 
         const value = ls.toLocal(chunk);
         chunk.release();
-        resolveRead(&ls.local, resolver, value, "stream fulfill pending read");
+        request.chunk(value, "stream fulfill pending read");
     }
 }
 
 pub fn enqueue(self: *ReadableStreamDefaultController, chunk: Chunk) !void {
+    const context = self._execution.js() orelse return;
     if (self._stream._state != .readable) {
         return error.StreamNotReadable;
     }
 
     var ls: js.Local.Scope = undefined;
-    self._execution.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
     return self.enqueueLocal(&ls.local, try chunkToJs(&ls.local, chunk), "stream enqueue");
 }
@@ -116,39 +115,44 @@ pub fn enqueue(self: *ReadableStreamDefaultController, chunk: Chunk) !void {
 /// Enqueue a raw JS value, preserving its type (number, bool, object, etc.).
 /// Used by the JS-facing API; internal Zig callers should use enqueue(Chunk).
 pub fn enqueueValue(self: *ReadableStreamDefaultController, value: js.Value) !void {
+    const context = self._execution.js() orelse return;
     if (self._stream._state != .readable) {
         return error.StreamNotReadable;
     }
 
     var ls: js.Local.Scope = undefined;
-    self._execution.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
     return self.enqueueLocal(&ls.local, value, "stream enqueue value");
 }
 
+/// Hands `value` to the oldest pending read, or queues it. Then, as in the
+/// spec, pulls again if the queue still has room.
 fn enqueueLocal(self: *ReadableStreamDefaultController, local: *const js.Local, value: js.Value, comptime source: []const u8) !void {
     if (self._pending_reads.items.len == 0) {
-        return self.queueValue(value);
+        try self.queueValue(value);
+        return self._stream.callPullIfNeeded();
     }
 
     if (comptime lp.IS_DEBUG) {
-        const exec = self._execution;
-        if (exec.js.local == null) {
-            log.fatal(.bug, "null context scope", .{ .src = "ReadableStreamDefaultController." ++ source, .url = exec.url.* });
-            std.debug.assert(exec.js.local != null);
+        const context = local.ctx;
+        if (context.local == null) {
+            log.fatal(.bug, "null context scope", .{ .src = "ReadableStreamDefaultController." ++ source, .url = context.execution.url.* });
+            std.debug.assert(context.local != null);
         }
     }
 
     // I know, this is ouch! But we expect to have very few (if any)
     // pending reads.
-    const resolver = self._pending_reads.orderedRemove(0);
-    resolveRead(local, resolver, value, source);
+    const request = self._pending_reads.orderedRemove(0);
+    request.chunk(value, source);
+    try self._stream.callPullIfNeeded();
 }
 
 fn queueValue(self: *ReadableStreamDefaultController, value: js.Value) !void {
     const persisted = try value.persist();
     errdefer persisted.release();
-    try self._queue.append(self._arena, persisted);
+    try self._queue.pushBack(self._arena, persisted);
 }
 
 fn chunkToJs(local: *const js.Local, chunk: Chunk) !js.Value {
@@ -157,57 +161,48 @@ fn chunkToJs(local: *const js.Local, chunk: Chunk) !js.Value {
     };
 }
 
-fn resolveRead(local: *const js.Local, resolver: js.PromiseResolver.Global, value: js.Value, comptime source: []const u8) void {
-    defer resolver.release();
-    const result = ReadableStreamDefaultReader.ReadResult{
-        .done = false,
-        .value = .{ .value = value },
-    };
-    local.toLocal(resolver).resolve(source, result);
-}
-
 pub fn clearQueue(self: *ReadableStreamDefaultController) void {
-    for (self._queue.items) |chunk| {
+    while (self._queue.popFront()) |chunk| {
         chunk.release();
     }
-    self._queue.clearRetainingCapacity();
 }
 
 pub fn close(self: *ReadableStreamDefaultController) !void {
+    const context = self._execution.js() orelse return;
     if (self._stream._state != .readable) {
         return error.StreamNotReadable;
     }
 
     self._stream._state = .closed;
 
-    // Resolve all pending reads with done=true
-    const result = ReadableStreamDefaultReader.ReadResult{
-        .done = true,
-        .value = .empty,
-    };
+    // As in the spec, `closed` settles before pending reads. With chunks
+    // still queued, dequeue() does it once they're read.
+    if (self._queue.len == 0) {
+        if (self._stream._reader) |reader| reader.streamClosed();
+    }
 
-    const exec = self._execution;
     if (comptime lp.IS_DEBUG) {
-        if (exec.js.local == null) {
-            log.fatal(.bug, "null context scope", .{ .src = "ReadableStreamDefaultController.close", .url = exec.url.* });
-            std.debug.assert(exec.js.local != null);
+        if (context.local == null) {
+            log.fatal(.bug, "null context scope", .{ .src = "ReadableStreamDefaultController.close", .url = context.execution.url.* });
+            std.debug.assert(context.local != null);
         }
     }
 
-    for (self._pending_reads.items) |resolver| {
+    // Settling a read runs page JS, which can reach the list too.
+    const pending_reads = self._pending_reads;
+    self._pending_reads = .empty;
+    for (pending_reads.items) |request| {
         var ls: js.Local.Scope = undefined;
-        exec.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
-        ls.toLocal(resolver).resolve("stream close", result);
-        resolver.release();
+        request.close(&ls.local, "stream close");
     }
-
-    self._pending_reads.clearRetainingCapacity();
 }
 
 pub fn doError(self: *ReadableStreamDefaultController, reason: ?js.Value) !void {
+    const context = self._execution.js() orelse return;
     var ls: js.Local.Scope = undefined;
-    self._execution.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
 
     const local = &ls.local;
@@ -215,8 +210,9 @@ pub fn doError(self: *ReadableStreamDefaultController, reason: ?js.Value) !void 
 }
 
 pub fn typeError(self: *ReadableStreamDefaultController, message: []const u8) !void {
+    const context = self._execution.js() orelse return;
     var ls: js.Local.Scope = undefined;
-    self._execution.js.localScope(&ls);
+    context.localScope(&ls);
     defer ls.deinit();
 
     const local = &ls.local;
@@ -233,22 +229,24 @@ pub fn fail(self: *ReadableStreamDefaultController, local: *const js.Local, reas
     stream._stored_error = try reason.persist();
     stream._state = .errored;
     self.clearQueue();
+    if (stream._reader) |reader| reader.streamErrored(reason);
 
     // Rejecting runs page JS, which can reach the list too.
     const pending_reads = self._pending_reads;
     self._pending_reads = .empty;
-    for (pending_reads.items) |resolver| {
-        local.toLocal(resolver).reject("stream error", reason);
-        resolver.release();
+    for (pending_reads.items) |request| {
+        request.fail(local, reason, "stream error");
     }
 }
 
 /// The caller owns the returned global and must release it.
 pub fn dequeue(self: *ReadableStreamDefaultController) ?js.Value.Global {
-    if (self._queue.items.len == 0) {
-        return null;
+    const chunk = self._queue.popFront() orelse return null;
+
+    // a closed stream is done once its last chunk is read
+    if (self._stream._state == .closed and self._queue.len == 0) {
+        if (self._stream._reader) |reader| reader.streamClosed();
     }
-    const chunk = self._queue.orderedRemove(0);
 
     // After dequeueing, we may need to pull more data
     self._stream.callPullIfNeeded() catch {};
@@ -261,7 +259,7 @@ pub fn getDesiredSize(self: *const ReadableStreamDefaultController) ?i32 {
         .errored => return null,
         .closed => return 0,
         .readable => {
-            const queue_size: i32 = @intCast(self._queue.items.len);
+            const queue_size: i32 = @intCast(self._queue.len);
             const hwm: i32 = @intCast(self._high_water_mark);
             return hwm - queue_size;
         },
@@ -291,7 +289,7 @@ test "ReadableStreamDefaultController: chunks and pending reads release their gl
     frame.js.localScope(&ls);
     defer ls.deinit();
 
-    const tracker = &frame.js.page.globals;
+    const tracker = &frame.js.page.group.globals;
     const base = tracker.list.items.len;
 
     _ = try ls.local.exec(
@@ -329,7 +327,6 @@ test "ReadableStreamDefaultController: chunks and pending reads release their gl
         \\new Response('native chunk').body.getReader().read();
     , null);
 
-    // cancel() keeps its own resolver so a repeated cancel returns the same
-    // promise, and each errored stream keeps what it errored with.
-    try testing.expectEqual(base + 3, tracker.list.items.len);
+    // each errored stream keeps what it errored with.
+    try testing.expectEqual(base + 2, tracker.list.items.len);
 }

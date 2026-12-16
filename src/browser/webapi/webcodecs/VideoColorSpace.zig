@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Execution = js.Execution;
 
@@ -79,7 +80,7 @@ pub fn create(value: Value, page: *Page) !*VideoColorSpace {
     return self;
 }
 
-pub fn deinit(self: *VideoColorSpace, _: *Page) void {
+pub fn deinit(self: *VideoColorSpace, _: *PageGroup) void {
     self._arena.release();
 }
 
@@ -87,8 +88,8 @@ pub fn acquireRef(self: *VideoColorSpace) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *VideoColorSpace, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *VideoColorSpace, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn enumName(value: anytype) ?[]const u8 {
@@ -111,19 +112,21 @@ fn getFullRange(self: *const VideoColorSpace) ?bool {
     return self._value.fullRange;
 }
 
+// A VideoColorSpaceInit: WebIDL converts dictionary members in lexicographic
+// order, and the bridge follows field order.
 const Json = struct {
+    fullRange: ?bool,
+    matrix: ?[]const u8,
     primaries: ?[]const u8,
     transfer: ?[]const u8,
-    matrix: ?[]const u8,
-    fullRange: ?bool,
 };
 
 fn toJSON(self: *const VideoColorSpace) Json {
     return .{
+        .fullRange = self.getFullRange(),
+        .matrix = self.getMatrix(),
         .primaries = self.getPrimaries(),
         .transfer = self.getTransfer(),
-        .matrix = self.getMatrix(),
-        .fullRange = self.getFullRange(),
     };
 }
 

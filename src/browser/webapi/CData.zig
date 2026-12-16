@@ -24,7 +24,7 @@ const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 
 const Node = @import("Node.zig");
-const Style = @import("element/html/Style.zig");
+const Element = @import("Element.zig");
 pub const Text = @import("cdata/Text.zig");
 pub const Comment = @import("cdata/Comment.zig");
 pub const CDATASection = @import("cdata/CDATASection.zig");
@@ -235,10 +235,13 @@ pub fn asNode(self: *CData) *Node {
 }
 
 pub fn is(self: *CData, comptime T: type) ?*T {
-    if (self._type != comptime tagOf(T)) {
-        return null;
+    if (self._type == comptime tagOf(T)) {
+        return self.subtype(T);
     }
-    return self.subtype(T);
+    if (T == Text and self._type == .cdata_section) {
+        return self.subtype(Text);
+    }
+    return null;
 }
 
 pub fn getData(self: *const CData) String {
@@ -355,13 +358,13 @@ pub fn isEqualNode(self: *const CData, other: *const CData) bool {
     return self._data.eql(other._data);
 }
 
-/// Text data can flip `:empty` but never a live collection, so only the style
-/// stamp moves.
 fn dataChanged(self: *CData, old: String, frame: *Frame) void {
+    Frame.change.textChanged(self, old, frame);
     if (self.asNode()._parent) |parent| {
-        if (parent.is(Style)) |style| style.textChanged(frame);
+        if (parent.is(Element.Html.Style)) |style| {
+            style.childrenChanged(frame);
+        }
     }
-    frame.styleChanged();
     Frame.observers.notifyCharacterDataChange(frame, self.asNode(), old);
 }
 
@@ -396,7 +399,7 @@ fn deleteData(self: *CData, offset: usize, count: usize, frame: *Frame) !void {
     self.dataChanged(old_data, frame);
 }
 
-fn insertData(self: *CData, offset: usize, data: []const u8, frame: *Frame) !void {
+pub fn insertData(self: *CData, offset: usize, data: []const u8, frame: *Frame) !void {
     const byte_offset = try utf16OffsetToUtf8(self._data.str(), offset);
 
     // Update live ranges per DOM spec replaceData steps (insertData = replaceData with count=0)
@@ -443,29 +446,29 @@ pub fn remove(self: *CData, frame: *Frame) !void {
     _ = try parent.removeChild(node, frame);
 }
 
-pub fn before(self: *CData, nodes: []const Node.NodeOrText, frame: *Frame) !void {
+pub fn before(self: *CData, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
     const node = self.asNode();
     const parent = node.parentNode() orelse return;
 
-    for (nodes) |node_or_text| {
+    for (nodes.values) |node_or_text| {
         const child = try node_or_text.toNode(node.getDocument(frame));
         _ = try parent.insertBefore(child, node, frame);
     }
 }
 
-pub fn after(self: *CData, nodes: []const Node.NodeOrText, frame: *Frame) !void {
+pub fn after(self: *CData, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
     const node = self.asNode();
     const parent = node.parentNode() orelse return;
-    const viable_next = Node.NodeOrText.viableNextSibling(node, nodes);
+    const viable_next = Node.NodeOrText.viableNextSibling(node, nodes.values);
 
-    for (nodes) |node_or_text| {
+    for (nodes.values) |node_or_text| {
         const child = try node_or_text.toNode(node.getDocument(frame));
         _ = try parent.insertBefore(child, viable_next, frame);
     }
 }
 
-pub fn replaceWith(self: *CData, nodes: []const Node.NodeOrText, frame: *Frame) !void {
-    return self.asNode().replaceWithNodes(nodes, frame);
+pub fn replaceWith(self: *CData, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
+    return self.asNode().replaceWithNodes(nodes.values, frame);
 }
 
 pub fn nextElementSibling(self: *CData) ?*Node.Element {

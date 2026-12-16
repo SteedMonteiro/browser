@@ -22,9 +22,7 @@ const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const Node = @import("../Node.zig");
 const Element = @import("../Element.zig");
-const TreeWalker = @import("../TreeWalker.zig");
 const NodeLive = @import("node_live.zig").NodeLive;
-const Execution = js.Execution;
 
 const HTMLAllCollection = @This();
 
@@ -44,8 +42,8 @@ pub fn getAtIndex(self: *HTMLAllCollection, index: usize, frame: *const Frame) ?
     return self._nodes.getAtIndex(index, frame);
 }
 
-pub fn getByName(self: *HTMLAllCollection, name: []const u8, frame: *Frame) ?*Element {
-    if (frame.getElementByIdFromNode(self._nodes._tw._root, name)) |el| {
+pub fn getByName(self: *HTMLAllCollection, name: []const u8) ?*Element {
+    if (Frame.getElementByIdFromNode(self._nodes._tw._root, name)) |el| {
         return el;
     }
 
@@ -76,7 +74,7 @@ fn isAllNamed(el: *Element) bool {
         return false;
     }
     return switch (el.getTag()) {
-        .a, .button, .embed, .form, .frameset, .iframe, .img, .input, .map, .meta, .object, .select, .textarea => true,
+        .a, .button, .embed, .form, .frame, .frameset, .iframe, .img, .input, .map, .meta, .object, .select, .textarea => true,
         else => false,
     };
 }
@@ -88,26 +86,9 @@ const CAllAsFunctionArg = union(enum) {
 pub fn callable(self: *HTMLAllCollection, arg: CAllAsFunctionArg, frame: *Frame) ?*Element {
     return switch (arg) {
         .index => |i| self.getAtIndex(i, frame),
-        .id => |id| self.getByName(id, frame),
+        .id => |id| self.getByName(id),
     };
 }
-
-pub fn iterator(self: *HTMLAllCollection, exec: *const Execution) !*Iterator {
-    return Iterator.init(.{
-        .list = self,
-        .tw = self._nodes._tw.clone(),
-    }, exec);
-}
-
-const GenericIterator = @import("iterator.zig").Entry;
-pub const Iterator = GenericIterator(struct {
-    list: *HTMLAllCollection,
-    tw: TreeWalker.FullExcludeSelf,
-
-    pub fn next(self: *@This(), _: *const Execution) ?*Element {
-        return self.list._nodes.nextTw(&self.tw);
-    }
-}, null);
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(HTMLAllCollection);
@@ -125,8 +106,8 @@ pub const JsApi = struct {
     pub const length = bridge.accessor(HTMLAllCollection.length, null, .{});
     pub const @"[int]" = bridge.indexed(HTMLAllCollection.getAtIndex, null, .{ .null_as_undefined = true });
     pub const @"[str]" = bridge.namedIndexed(HTMLAllCollection.getByName, null, null, null, struct {
-        fn wrap(self: *HTMLAllCollection, name: []const u8, frame: *Frame) !u32 {
-            if (self.getByName(name, frame) != null) {
+        fn wrap(self: *HTMLAllCollection, name: []const u8) !u32 {
+            if (self.getByName(name) != null) {
                 // Named properties are [LegacyUnenumerableNamedProperties]
                 return js.v8.DontEnum;
             }
@@ -144,9 +125,9 @@ pub const JsApi = struct {
     }.wrap, .{});
 
     pub const namedItem = bridge.function(HTMLAllCollection.getByName, .{});
-    pub const symbol_iterator = bridge.iterator(HTMLAllCollection.iterator, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
 
-    pub const callable = bridge.callable(HTMLAllCollection.callable, .{ .null_as_undefined = true });
+    pub const callable = bridge.callable(HTMLAllCollection.callable, .{});
 };
 
 const testing = @import("../../../testing.zig");

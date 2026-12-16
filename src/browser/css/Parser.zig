@@ -27,53 +27,6 @@ pub const Declaration = struct {
 
 pub const AxisPair = struct { x: []const u8, y: []const u8 };
 
-pub const AxisShorthand = struct {
-    name: []const u8,
-    x: []const u8,
-    y: []const u8,
-};
-
-// The `<x> [<y>]` shorthands whose longhands the style cascade tracks. Both the
-// CSSOM object and the cascade store these expanded: setting one sets both
-// longhands, reading or serializing it recombines them.
-pub const axis_shorthands = [_]AxisShorthand{
-    .{ .name = "overflow", .x = "overflow-x", .y = "overflow-y" },
-    .{ .name = "overscroll-behavior", .x = "overscroll-behavior-x", .y = "overscroll-behavior-y" },
-};
-
-/// The axis shorthand `name` names, if it names one.
-pub fn axisShorthand(name: []const u8) ?AxisShorthand {
-    for (axis_shorthands) |shorthand| {
-        if (std.ascii.eqlIgnoreCase(name, shorthand.name)) {
-            return shorthand;
-        }
-    }
-    return null;
-}
-
-pub const AxisLonghand = struct {
-    shorthand: AxisShorthand,
-    is_x: bool,
-
-    /// The longhand on the other axis.
-    pub fn partner(self: AxisLonghand) []const u8 {
-        return if (self.is_x) self.shorthand.y else self.shorthand.x;
-    }
-};
-
-/// The axis shorthand `name` is a longhand of, if it is one.
-pub fn axisLonghand(name: []const u8) ?AxisLonghand {
-    for (axis_shorthands) |shorthand| {
-        if (std.ascii.eqlIgnoreCase(name, shorthand.x)) {
-            return .{ .shorthand = shorthand, .is_x = true };
-        }
-        if (std.ascii.eqlIgnoreCase(name, shorthand.y)) {
-            return .{ .shorthand = shorthand, .is_x = false };
-        }
-    }
-    return null;
-}
-
 /// An `<x> [<y>]` axis shorthand such as `overflow` or `overscroll-behavior`;
 /// a single value applies to both axes. More than two values is invalid and
 /// null, as is an empty declaration.
@@ -85,6 +38,43 @@ pub fn splitAxisPair(value: []const u8) ?AxisPair {
         return null;
     }
     return .{ .x = x, .y = y };
+}
+
+/// One to four values for top, right, bottom and left, filled in the CSS way:
+/// a missing left takes right, a missing bottom takes top, a missing right
+/// takes top. Values split at the top level, so `rgb(1, 2, 3)` stays one value.
+/// More than four values is invalid and null, as is an empty declaration.
+pub fn splitBoxSides(value: []const u8) ?[4][]const u8 {
+    var parts: [4][]const u8 = undefined;
+    var count: usize = 0;
+    var stream = TokenStream.init(value);
+    var depth: usize = 0;
+    var start: ?usize = null;
+    while (stream.next()) |span| {
+        if (depth == 0 and isWhitespaceOrComment(span.token)) {
+            if (start) |s| {
+                if (count == parts.len) return null;
+                parts[count] = value[s..span.start];
+                count += 1;
+                start = null;
+            }
+            continue;
+        }
+        if (start == null) start = span.start;
+        updateDepth(span.token, &depth);
+    }
+    if (start) |s| {
+        if (count == parts.len) return null;
+        parts[count] = value[s..];
+        count += 1;
+    }
+    return switch (count) {
+        1 => .{ parts[0], parts[0], parts[0], parts[0] },
+        2 => .{ parts[0], parts[1], parts[0], parts[1] },
+        3 => .{ parts[0], parts[1], parts[2], parts[1] },
+        4 => parts,
+        else => null,
+    };
 }
 
 const TokenSpan = struct {
@@ -202,9 +192,9 @@ pub const DeclarationsIterator = struct {
             return null;
         }
 
-        // Only a custom property's value may hold a `{}` block. Anywhere
-        // else, the block makes this a nested rule or, without nesting, an
-        // invalid declaration.
+        // Only a custom property's value may hold a `{}` block, or nothing.
+        // Anywhere else, the block makes this a nested rule or, without
+        // nesting, an invalid declaration.
         const value = self.consumeValue(std.mem.startsWith(u8, name, "--")) orelse return null;
         return .{
             .name = name,
@@ -218,7 +208,12 @@ pub const DeclarationsIterator = struct {
         important: bool,
     };
 
-    fn consumeValue(self: *DeclarationsIterator, allow_block: bool) ?ValueResult {
+    // An empty value removes a declaration everywhere a Declaration goes, so
+    // a custom property's empty one (`--tw-pan-x: ;`, which var() substitutes
+    // as nothing) is the whitespace it's written with.
+    const empty_custom = " ";
+
+    fn consumeValue(self: *DeclarationsIterator, custom: bool) ?ValueResult {
         self.skipTrivia();
 
         var depth: usize = 0;
@@ -232,7 +227,7 @@ pub const DeclarationsIterator = struct {
                 _ = self.stream.next();
                 break;
             }
-            if (!allow_block and depth == 0 and peeked.token == .curly_bracket_block) {
+            if (!custom and depth == 0 and peeked.token == .curly_bracket_block) {
                 return null;
             }
 
@@ -247,7 +242,7 @@ pub const DeclarationsIterator = struct {
             updateDepth(span.token, &depth);
         }
 
-        const value_start = start orelse return null;
+        const value_start = start orelse return if (custom) .{ .value = empty_custom, .important = false } else null;
         const last = last_sig orelse return null;
 
         var important = false;
@@ -256,13 +251,17 @@ pub const DeclarationsIterator = struct {
         if (isImportantPair(prev_sig, last)) {
             important = true;
             const bang = prev_sig orelse return null;
-            if (value_start >= bang.start) return null;
+            if (value_start >= bang.start) {
+                return if (custom) .{ .value = empty_custom, .important = true } else null;
+            }
             end_pos = bang.start;
         }
 
         var value_slice = self.input[value_start..end_pos];
         value_slice = std.mem.trim(u8, value_slice, &std.ascii.whitespace);
-        if (value_slice.len == 0) return null;
+        if (value_slice.len == 0) {
+            return if (custom) .{ .value = empty_custom, .important = important } else null;
+        }
 
         return .{ .value = value_slice, .important = important };
     }
@@ -365,7 +364,7 @@ const StyleRule = struct {
 /// `cssRules` after `insertRule` -- if the rule is missing they fall back to
 /// per-render `<style>` element injection, which leaks unboundedly. See
 /// lightpanda-io/browser#2459.
-const AtRule = struct {
+pub const AtRule = struct {
     /// At-keyword without the leading `@` (e.g., `"keyframes"`, `"media"`,
     /// `"-webkit-keyframes"`). Borrowed from the input slice; copy if you
     /// need to outlive the input.
@@ -374,17 +373,35 @@ const AtRule = struct {
     /// brace (block at-rules) or semicolon (statement at-rules). Borrowed
     /// from the input slice.
     text: []const u8,
+    /// Between the keyword and the block (or the `;`), trimmed.
+    prelude: []const u8,
+    /// Inside the braces; null for a statement at-rule. An unclosed block
+    /// runs to the end of the input.
+    block: ?[]const u8,
 };
 
-const Rule = union(enum) {
+pub const Rule = union(enum) {
     style: StyleRule,
     at_rule: AtRule,
 };
 
+/// What follows an at-rule's name, trimmed: the `<query>` of `@media <query>`.
+/// For the prelude of an entry's stored text; a parsed AtRule has `prelude`.
+pub fn atRulePrelude(text: []const u8) []const u8 {
+    var i: usize = 1; // the `@`
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
+            else => break,
+        }
+    }
+    return std.mem.trim(u8, text[@min(i, text.len)..], &std.ascii.whitespace);
+}
+
 /// An item of a style rule's block. With CSS Nesting, a block holds style
 /// rules and at-rules next to its declarations. A nested style rule's
-/// selector is its raw source (`&.active`, `> li`), not yet resolved against
-/// the enclosing rule's selector.
+/// selector is its raw source (`&.active`, `> li`); `resolveNestedSelector`
+/// resolves it against the enclosing rule's selector.
 pub const BlockItem = union(enum) {
     declaration: Declaration,
     rule: StyleRule,
@@ -464,8 +481,8 @@ pub const RulesIterator = struct {
     }
 };
 
-/// Consume a full at-rule (statement or block form) and return its keyword
-/// (without `@`) and full source span. The caller peeked the `at_keyword`.
+/// Consume a full at-rule (statement or block form). The caller peeked the
+/// `at_keyword`.
 fn consumeAtRule(stream: *TokenStream, input: []const u8) AtRule {
     const at_span = stream.next() orelse unreachable; // caller peeked an at_keyword
     const start = at_span.start;
@@ -473,37 +490,32 @@ fn consumeAtRule(stream: *TokenStream, input: []const u8) AtRule {
         .at_keyword => |name| name,
         else => "",
     };
-    var end = at_span.end;
-    var depth: usize = 0;
-    var saw_block = false;
 
-    while (true) {
-        const peeked = stream.peek() orelse break;
-        if (!saw_block and isSemicolon(peeked.token) and depth == 0) {
-            const semi = stream.next() orelse break;
-            end = semi.end;
+    // The prelude ends at the first `{` or `;`
+    var end = input.len;
+    var prelude_end = input.len;
+    var block: ?[]const u8 = null;
+    while (stream.next()) |span| {
+        if (isSemicolon(span.token)) {
+            prelude_end = span.start;
+            end = span.end;
             break;
         }
-
-        const span = stream.next() orelse break;
-        if (isWhitespaceOrComment(span.token)) {
-            end = span.end;
-            continue;
-        }
-
-        end = span.end;
         if (span.token == .curly_bracket_block) {
-            depth += 1;
-            saw_block = true;
-        } else if (span.token == .close_curly_bracket) {
-            if (depth > 0) depth -= 1;
-            if (saw_block and depth == 0) break;
+            prelude_end = span.start;
+            const body = consumeBlockBody(stream, input, span.end);
+            block = body;
+            // Past the `}`, unless it was unclosed
+            end = @min(span.end + body.len + 1, input.len);
+            break;
         }
     }
 
     return .{
         .keyword = keyword,
         .text = input[start..end],
+        .prelude = std.mem.trim(u8, input[at_span.end..prelude_end], &std.ascii.whitespace),
+        .block = block,
     };
 }
 
@@ -566,7 +578,135 @@ fn consumeNestedRule(stream: *TokenStream, input: []const u8) ?StyleRule {
     return null;
 }
 
+/// Upper bound on a resolved nested selector, in bytes. Each `&` copies the
+/// whole parent, so `& &` nested N deep doubles the text N times: a hostile
+/// stylesheet would reach gigabytes well within MAX_AT_RULE_NESTING. A rule
+/// whose selector would outgrow this is dropped instead.
+const MAX_NESTED_SELECTOR_LEN: usize = 64 * 1024;
+
+/// Resolve the selector list of a style rule nested in `parent` (CSS Nesting
+/// §3): each `&` becomes `:is(<parent>)`, and a relative selector (one that
+/// starts with a combinator, or has no `&`) is prefixed with `:is(<parent>) `.
+/// Using `:is()` keeps the spec's specificity (the most specific parent
+/// selector) and lets a parent selector list stand in for a single `&`.
+/// Selectors are split on the commas outside parentheses and brackets; tokens
+/// are copied verbatim. Returns null when the result would exceed
+/// MAX_NESTED_SELECTOR_LEN.
+pub fn resolveNestedSelector(allocator: std.mem.Allocator, parent: []const u8, nested: []const u8) !?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var stream = TokenStream.init(nested);
+
+    // Start of the current complex selector in `out`, whether it holds an `&`
+    // yet, and whether it starts with a combinator. Each selector is written
+    // as it streams by, and the parent is inserted at `selector_start` when it
+    // turns out to be relative.
+    var selector_start: usize = 0;
+    var has_nesting = false;
+    var starts_with_combinator = false;
+    var pending_space = false;
+    // A comment with no whitespace on either side separates tokens without
+    // being a descendant combinator: it is kept rather than turned into one.
+    var pending_comment: ?[]const u8 = null;
+    var depth: usize = 0;
+
+    while (true) {
+        if (out.items.len > MAX_NESTED_SELECTOR_LEN) {
+            out.deinit(allocator);
+            return null;
+        }
+        const span = stream.next();
+        const at_comma = if (span) |sp| depth == 0 and sp.token == .comma else true;
+        if (at_comma) {
+            if (out.items.len > selector_start and (starts_with_combinator or !has_nesting)) {
+                // Inserted back to front, to read `:is(<parent>) <selector>`.
+                try out.insertSlice(allocator, selector_start, ") ");
+                try out.insertSlice(allocator, selector_start, parent);
+                try out.insertSlice(allocator, selector_start, ":is(");
+            }
+            if (span == null) {
+                break;
+            }
+            if (out.items.len > selector_start) {
+                try out.appendSlice(allocator, ", ");
+            }
+            selector_start = out.items.len;
+            has_nesting = false;
+            starts_with_combinator = false;
+            pending_space = false;
+            pending_comment = null;
+            continue;
+        }
+
+        const sp = span.?;
+        switch (sp.token) {
+            .white_space => {
+                pending_space = out.items.len > selector_start;
+                pending_comment = null;
+                continue;
+            },
+            .comment => {
+                if (!pending_space and out.items.len > selector_start) {
+                    pending_comment = nested[sp.start..sp.end];
+                }
+                continue;
+            },
+            else => {},
+        }
+        if (pending_space) {
+            try out.append(allocator, ' ');
+        } else if (pending_comment) |comment| {
+            try out.appendSlice(allocator, comment);
+        }
+        pending_space = false;
+        pending_comment = null;
+        if (out.items.len == selector_start) {
+            starts_with_combinator = switch (sp.token) {
+                .delim => |c| c == '>' or c == '+' or c == '~',
+                else => false,
+            };
+        }
+        updateDepth(sp.token, &depth);
+        switch (sp.token) {
+            .delim => |c| if (c == '&') {
+                try out.appendSlice(allocator, ":is(");
+                try out.appendSlice(allocator, parent);
+                try out.append(allocator, ')');
+                has_nesting = true;
+                continue;
+            },
+            else => {},
+        }
+        try out.appendSlice(allocator, nested[sp.start..sp.end]);
+    }
+
+    if (out.items.len > MAX_NESTED_SELECTOR_LEN) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 const testing = std.testing;
+
+test "splitBoxSides" {
+    const expectSides = struct {
+        fn check(expected: [4][]const u8, value: []const u8) !void {
+            const sides = splitBoxSides(value) orelse return error.TestUnexpectedResult;
+            for (expected, sides) |e, side| {
+                try std.testing.expectEqualStrings(e, side);
+            }
+        }
+    }.check;
+    try expectSides(.{ "1px", "1px", "1px", "1px" }, "1px");
+    try expectSides(.{ "1px", "2px", "1px", "2px" }, " 1px  2px ");
+    try expectSides(.{ "1px", "2px", "3px", "2px" }, "1px 2px 3px");
+    try expectSides(.{ "1px", "2px", "3px", "4px" }, "1px 2px/* c */3px 4px");
+    try expectSides(.{ "rgb(1, 2, 3)", "red", "rgb(1, 2, 3)", "red" }, "rgb(1, 2, 3) red");
+    try expectSides(.{ "calc(1px + (2px * 3))", "0", "calc(1px + (2px * 3))", "0" }, "calc(1px + (2px * 3)) 0");
+    try std.testing.expect(splitBoxSides("1px 2px 3px 4px 5px") == null);
+    try std.testing.expect(splitBoxSides("  ") == null);
+}
 
 test "RulesIterator: single rule" {
     var it = RulesIterator.init(".test { color: red; }");
@@ -614,6 +754,55 @@ test "RulesIterator: surfaces block at-rules" {
     try testing.expectEqualStrings(".test2", rule.style.selector);
     try testing.expectEqualStrings(" color: green; ", rule.style.block);
     try testing.expectEqual(@as(?Rule, null), it.next());
+}
+
+test "RulesIterator: at-rule prelude and block" {
+    var it = RulesIterator.init(
+        \\@media(min-width:1px){.a{color:red}}
+        \\@supports (content: "{") { .b { color: red } }
+        \\@media screen /* { */ { .c {} }
+        \\@layer a, b;
+        \\@layer { }
+        \\@media print { .d { color: red }
+    );
+
+    var at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("(min-width:1px)", at.prelude);
+    try testing.expectEqualStrings(".a{color:red}", at.block.?);
+    try testing.expectEqualStrings("@media(min-width:1px){.a{color:red}}", at.text);
+
+    // A `{` in a string or a comment doesn't open the block
+    at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("(content: \"{\")", at.prelude);
+    try testing.expectEqualStrings(" .b { color: red } ", at.block.?);
+
+    at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("screen /* { */", at.prelude);
+    try testing.expectEqualStrings(" .c {} ", at.block.?);
+
+    at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("a, b", at.prelude);
+    try testing.expectEqual(null, at.block);
+    try testing.expectEqualStrings("@layer a, b;", at.text);
+
+    at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("", at.prelude);
+    try testing.expectEqualStrings(" ", at.block.?);
+
+    // Unclosed: the block runs to the end
+    at = (it.next() orelse return error.MissingRule).at_rule;
+    try testing.expectEqualStrings("print", at.prelude);
+    try testing.expectEqualStrings(" .d { color: red }", at.block.?);
+    try testing.expectEqualStrings("@media print { .d { color: red }", at.text);
+
+    try testing.expectEqual(null, it.next());
+}
+
+test "atRulePrelude" {
+    try testing.expectEqualStrings("(min-width: 1px)", atRulePrelude("@media (min-width: 1px)"));
+    try testing.expectEqualStrings("(x)", atRulePrelude("@media(x)"));
+    try testing.expectEqualStrings("a, b;", atRulePrelude("@layer a, b;"));
+    try testing.expectEqualStrings("", atRulePrelude("@layer"));
 }
 
 test "RulesIterator: surfaces vendor-prefixed at-rules" {
@@ -693,6 +882,24 @@ test "DeclarationsIterator: next skips nested rules" {
     try testing.expectEqual(null, it.next());
 }
 
+test "DeclarationsIterator: a custom property's empty value" {
+    var it = parseDeclarationsList("--a: ; --b:; color: ; --c: !important; width: 1px; --d:");
+    const expected = [_]struct { []const u8, []const u8, bool }{
+        .{ "--a", " ", false },
+        .{ "--b", " ", false },
+        .{ "--c", " ", true },
+        .{ "width", "1px", false },
+        .{ "--d", " ", false },
+    };
+    for (expected) |case| {
+        const declaration = it.next().?;
+        try testing.expectEqualStrings(case[0], declaration.name);
+        try testing.expectEqualStrings(case[1], declaration.value);
+        try testing.expectEqual(case[2], declaration.important);
+    }
+    try testing.expectEqual(null, it.next());
+}
+
 test "DeclarationsIterator: a declarations list has no nested rules" {
     // `style=` and cssText: a nested rule is an invalid declaration, skipped
     // through the next top-level `;`, so `display: none` goes with it.
@@ -709,4 +916,50 @@ test "DeclarationsIterator: a declarations list has no nested rules" {
     try testing.expectEqualStrings("margin", item.declaration.name);
 
     try testing.expectEqual(null, it.nextItem());
+}
+
+test "resolveNestedSelector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const cases = [_]struct { parent: []const u8, nested: []const u8, want: []const u8 }{
+        .{ .parent = ".a", .nested = "&.b", .want = ":is(.a).b" },
+        .{ .parent = ".a", .nested = ".b", .want = ":is(.a) .b" },
+        .{ .parent = ".a", .nested = "> li", .want = ":is(.a) > li" },
+        .{ .parent = ".a", .nested = "& + &", .want = ":is(.a) + :is(.a)" },
+        .{ .parent = ".a", .nested = ".x &", .want = ".x :is(.a)" },
+        .{ .parent = ".a", .nested = ":not(&) .b", .want = ":not(:is(.a)) .b" },
+        .{ .parent = ".a, .b", .nested = "&:hover", .want = ":is(.a, .b):hover" },
+        .{ .parent = ".a", .nested = "&.b, .c ,  :is(.d, .e)", .want = ":is(.a).b, :is(.a) .c, :is(.a) :is(.d, .e)" },
+        .{ .parent = ".a", .nested = "[data-x='&']", .want = ":is(.a) [data-x='&']" },
+        .{ .parent = ".a", .nested = "  /* c */ &  .b  ", .want = ":is(.a) .b" },
+        // A selector starting with a combinator is relative even with an `&`.
+        .{ .parent = ".a", .nested = "> .x &", .want = ":is(.a) > .x :is(.a)" },
+        // A comment between two tokens is not a descendant combinator.
+        .{ .parent = ".a", .nested = "&/* c */.b", .want = ":is(.a)/* c */.b" },
+        .{ .parent = ".a", .nested = "& /* c */.b", .want = ":is(.a) .b" },
+    };
+    for (cases) |c| {
+        const got = try resolveNestedSelector(allocator, c.parent, c.nested) orelse return error.TooLong;
+        try testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "resolveNestedSelector: `& &` stops doubling at the cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Each level doubles the selector: without the cap, 32 levels would be
+    // tens of gigabytes.
+    var selector: []const u8 = ".a";
+    var levels: usize = 0;
+    while (try resolveNestedSelector(allocator, selector, "& &")) |resolved| {
+        try testing.expect(resolved.len <= MAX_NESTED_SELECTOR_LEN);
+        selector = resolved;
+        levels += 1;
+        try testing.expect(levels < 32);
+    }
+    try testing.expect(levels > 0);
 }

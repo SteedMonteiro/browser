@@ -113,6 +113,8 @@ context: ?*Element = null,
 fragment: bool = false,
 
 xml_error: bool = false,
+// An XML entity that xml5ever doesn't know is only an error without a DTD.
+seen_doctype: bool = false,
 terminated: bool = false,
 appends_until_terminate_check: u16 = TERMINATE_CHECK_INTERVAL,
 inserted_since_checkpoint: u16 = 0,
@@ -154,6 +156,11 @@ pub fn flushPendingText(self: *Parser) !void {
         self.buf.items,
         .{ .dupe = true },
     );
+    // The node grew since its insert: what read its first chunk is stale
+    const node = pt.text_node.asNode();
+    if (node._parent) |parent| {
+        Frame.change.parserInserted(parent, node, self.frame);
+    }
 }
 
 fn appendTextChunk(self: *Parser, parent: *Node, txt: []const u8) !void {
@@ -173,7 +180,7 @@ fn appendTextChunk(self: *Parser, parent: *Node, txt: []const u8) !void {
     }
 
     if (parent.lastChild()) |sibling| {
-        if (sibling.is(CData.Text)) |tn| {
+        if (sibling.exclusiveText()) |tn| {
             // Existing text sibling without a matching pending_text. Seed the
             // buf from its _data and register pending so subsequent chunks
             // accumulate cheaply.
@@ -207,6 +214,7 @@ const Error = struct {
         append,
         create_element,
         create_comment,
+        create_cdata,
         create_processing_instruction,
         append_doctype_to_document,
         add_attrs_if_missing,
@@ -297,6 +305,7 @@ pub fn parseXML(self: *Parser, xml: []const u8) void {
         xmlParseErrorCallback,
         popCallback,
         createCommentCallback,
+        createCDATASectionCallback,
         createProcessingInstruction,
         appendDoctypeToDocument,
         addAttrsIfMissingCallback,
@@ -484,26 +493,29 @@ fn parseErrorCallback(ctx: *anyopaque, err: h5e.StringSlice) callconv(.c) void {
 // xml5ever xml error callback indicating a well-formedness violating.
 fn xmlParseErrorCallback(ctx: *anyopaque, err: h5e.StringSlice) callconv(.c) void {
     const self: *Parser = @ptrCast(@alignCast(ctx));
-    if (isWellFormednessError(err.slice())) {
+    // Without a DTD to declare it, an unknown entity breaks the "Entity
+    // Declared" well-formedness constraint.
+    if (isWellFormednessError(err.slice(), self.seen_doctype == false)) {
         self.xml_error = true;
     }
 }
 
 fn validateErrorCallback(ctx: *anyopaque, err: h5e.StringSlice) callconv(.c) void {
     const has_error: *bool = @ptrCast(@alignCast(ctx));
-    if (isWellFormednessError(err.slice())) {
+    // Lenient: a page that fails this goes through the HTML parser instead.
+    if (isWellFormednessError(err.slice(), false)) {
         has_error.* = true;
     }
 }
 
-fn isWellFormednessError(msg: []const u8) bool {
+fn isWellFormednessError(msg: []const u8, unknown_entity_is_error: bool) bool {
     if (std.mem.startsWith(u8, msg, "Bad character") and msg.len > "Bad character".len) {
         // discouraged by legal code point
         return false;
     }
     if (std.mem.startsWith(u8, msg, "Invalid character reference")) {
-        // xml5ever doesn't know about this entity, but it could be valid
-        return false;
+        // xml5ever doesn't know about this entity, but a DTD could declare it
+        return unknown_entity_is_error;
     }
     return true;
 }
@@ -515,15 +527,27 @@ fn popCallback(ctx: *anyopaque, node_ref: *anyopaque) callconv(.c) void {
     }
     const cp = self.frame._ce_reactions.push();
     defer self.frame._ce_reactions.popAndInvoke(cp, self.frame);
-    self._popCallback(getNode(node_ref)) catch |err| {
+    self._popCallback(getParsed(node_ref)) catch |err| {
         self.err = .{ .err = err, .source = .pop };
     };
 }
 
-fn _popCallback(self: *Parser, node: *Node) !void {
+fn _popCallback(self: *Parser, pn: *ParsedNode) !void {
+    const node = pn.node;
     // Flush before any nodeComplete so Build.complete (and any custom-element
     // callbacks reachable from it) observe the final text data.
     try self.flushPendingText();
+    if (node.is(Element.Html.Script)) |script| {
+        // Not at creation: settleDocument may have rebuilt the element since.
+        if (pn.data) |data| {
+            if (h5e.html5ever_script_text_position(data).unwrap()) |position| {
+                script._text_position = .{ .line = position.line, .column = position.column };
+            }
+        }
+        // https://html.spec.whatwg.org/#scriptEndTag: a MutationObserver sees
+        // the script, and can stop it from running, before it's prepared.
+        self.checkpoint();
+    }
     try self.frame.nodeComplete(node);
 }
 
@@ -592,8 +616,8 @@ fn _createElementCallback(self: *Parser, data: *anyopaque, qname: h5e.QualName, 
     if (namespace == .unknown and namespace_string.len > 0) {
         // Same as Document.createElementNS: keep the URI so namespaceURI and
         // lookupNamespaceURI can return it.
-        const page = self.document._page;
-        try page.element_namespace_uris.put(page.arena, node.as(Element), try frame.dupeString(namespace_string));
+        const group = self.document._page_group;
+        try group.element_namespace_uris.put(group.arena, node.as(Element), try frame.dupeString(namespace_string));
     }
 
     const pn = try self.arena.create(ParsedNode);
@@ -615,6 +639,25 @@ fn createCommentCallback(ctx: *anyopaque, str: h5e.StringSlice) callconv(.c) ?*a
 }
 fn _createCommentCallback(self: *Parser, str: []const u8) !*anyopaque {
     const node = try Frame.node_factory.createComment(self.creation_document, str);
+    const pn = try self.arena.create(ParsedNode);
+    pn.* = .{
+        .data = null,
+        .node = node,
+    };
+    return pn;
+}
+
+fn createCDATASectionCallback(ctx: *anyopaque, str: h5e.StringSlice) callconv(.c) ?*anyopaque {
+    const self: *Parser = @ptrCast(@alignCast(ctx));
+    const cp = self.frame._ce_reactions.push();
+    defer self.frame._ce_reactions.popAndInvoke(cp, self.frame);
+    return self._createCDATASectionCallback(str.slice()) catch |err| {
+        self.err = .{ .err = err, .source = .create_cdata };
+        return null;
+    };
+}
+fn _createCDATASectionCallback(self: *Parser, str: []const u8) !*anyopaque {
+    const node = try Frame.node_factory.createCDATASection(self.creation_document, str);
     const pn = try self.arena.create(ParsedNode);
     pn.* = .{
         .data = null,
@@ -647,6 +690,7 @@ fn appendDoctypeToDocument(ctx: *anyopaque, name: h5e.StringSlice, public_id: h5
     if (self.terminated) {
         return;
     }
+    self.seen_doctype = true;
     const cp = self.frame._ce_reactions.push();
     defer self.frame._ce_reactions.popAndInvoke(cp, self.frame);
     self._appendDoctypeToDocument(name.slice(), public_id.slice(), system_id.slice()) catch |err| {
@@ -690,6 +734,9 @@ fn _addAttrsIfMissingCallback(self: *Parser, node: *Node, attributes: h5e.Attrib
         const value = attr.value.slice();
         if (try attr_list.putNew(name, value, frame)) {
             // attribute didn't previously exist
+            if (std.mem.eql(u8, name, "id") and node.isConnected()) {
+                try frame.addElementId(node._parent.?, element, element.getId().?);
+            }
             if (element.is(Element.Html)) |html| {
                 try html.eventHandlerAttributeChanged(name, element.getAttributeSafe(.wrap(name)), frame);
             }
@@ -808,7 +855,7 @@ fn _appendCallback(self: *Parser, parent_pn: *ParsedNode, node_or_text: h5e.Node
 // new node, the root node of existing nodes doesn't change and we don't bump
 // dom_version, so we can cache this.
 fn rootOf(self: *Parser, pn: *ParsedNode) *Node {
-    const version = self.frame.page.dom_version;
+    const version = self.frame.page_group.dom_version;
     if (pn.root) |root| {
         if (pn.root_version == version) {
             return root;
@@ -857,9 +904,9 @@ fn rebuildIn(self: *Parser, node: *Node, document: *Node.Document) !*Node {
     const copy = try Frame.node_factory.createElementNS(document, element._namespace, element.getTagNameDump(), RebuiltAttributes{ .list = &element._attributes });
     if (element._namespace == .unknown) {
         // The URI lives in a side table, see _createElementCallback.
-        const page = self.document._page;
-        if (page.element_namespace_uris.fetchRemove(element)) |entry| {
-            try page.element_namespace_uris.put(page.arena, copy.as(Element), entry.value);
+        const group = self.document._page_group;
+        if (group.element_namespace_uris.fetchRemove(element)) |entry| {
+            try group.element_namespace_uris.put(group.arena, copy.as(Element), entry.value);
         }
     }
     return copy;
@@ -915,6 +962,18 @@ fn _reparentChildrenCallback(self: *Parser, node_pn: *ParsedNode, new_parent_pn:
         }
         new_parent_pn.placed = true;
     }
+
+    // A custom element reaction on new_parent can have moved it under one of
+    // node's children. When this is detected, it is removed and left out.
+    // https://bugzilla.mozilla.org/show_bug.cgi?id=2055869
+    var ancestor = new_parent;
+    while (ancestor._parent) |parent| : (ancestor = parent) {
+        if (parent == node) {
+            self.frame.removeNode(node, ancestor, .{ .reconnect_to = null });
+            break;
+        }
+    }
+
     try self.frame.appendAllChildren(node, new_parent);
 }
 
@@ -1035,7 +1094,10 @@ fn maybeCheckpoint(self: *Parser) void {
     if (self.inserted_since_checkpoint < CHECKPOINT_INTERVAL) {
         return;
     }
+    self.checkpoint();
+}
 
+fn checkpoint(self: *Parser) void {
     // only the navigation parse, and only at an empty JS stack: a fragment
     // parse, document.write or a parse run by a script must not drain the
     // queue mid-task.
@@ -1072,11 +1134,44 @@ fn pollTerminate(self: *Parser) bool {
 }
 
 const testing = @import("../../testing.zig");
+const TreeWalker = @import("../webapi/TreeWalker.zig");
 test "Parser: isWellFormedXML" {
+    try testing.expectEqual(true, isWellFormedXML("<r xmlns=\"urn:a\"><![CDATA[x<y]]><![CDATA[]]></r>"));
+    try testing.expectEqual(false, isWellFormedXML("<![CDATA[]]><r/>"));
+    try testing.expectEqual(false, isWellFormedXML("<r/><![CDATA[ ]]>"));
+    try testing.expectEqual(false, isWellFormedXML("<r><![CDATA[unclosed</r>"));
     try testing.expectEqual(true, isWellFormedXML("<?xml version=\"1.0\"?><a><b/>&nbsp;&amp;</a>"));
     try testing.expectEqual(true, isWellFormedXML("<!DOCTYPE svg [ <!ENTITY x \"y\"> ]><svg/>"));
     try testing.expectEqual(false, isWellFormedXML("<a><b></a>"));
     try testing.expectEqual(false, isWellFormedXML("<a>unclosed"));
     try testing.expectEqual(false, isWellFormedXML("<a x=1/>"));
     try testing.expectEqual(false, isWellFormedXML("<?xml version=\"2.0\"?><a/>"));
+}
+
+test "Parser: where a document's scripts have their text" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const html = "\u{FEFF}<script>a</script><script>b</script>\r\n" ++
+        "<p>lone\rcr</p><script>c</script>\n" ++
+        "<p>é😀</p><script>d</script><script\n" ++
+        " data-x>e</script>\n" ++
+        "<template><b>t</b></template><script>f</script>";
+    const doc = try Frame.parse.htmlDocument(frame, html, .{});
+
+    var positions: std.ArrayList(js.Local.SourcePosition) = .empty;
+    var it = TreeWalker.Full.ElementsOf(Element.Html.Script).init(doc.asNode(), .{});
+    while (it.next()) |script| {
+        try positions.append(testing.arena_allocator, script._text_position);
+    }
+    // 0-based, the columns in UTF-16 code units. As in Chrome, a BOM takes no
+    // column and a lone \r doesn't end a line.
+    try testing.expectEqualSlices(js.Local.SourcePosition, &.{
+        .{ .line = 0, .column = 8 },
+        .{ .line = 0, .column = 26 },
+        .{ .line = 1, .column = 22 },
+        .{ .line = 2, .column = 18 },
+        .{ .line = 3, .column = 8 },
+        .{ .line = 4, .column = 37 },
+    }, positions.items);
 }

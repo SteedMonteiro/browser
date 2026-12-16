@@ -24,8 +24,12 @@ const TaggedOpaque = @import("TaggedOpaque.zig");
 
 const Allocator = std.mem.Allocator;
 
-const CONTEXT_GROUP_ID = 1;
 const CLIENT_TRUST_LEVEL = 1;
+
+// A context group is the set of contexts a Session sees. CDP uses one group
+// per page target (see BrowserContext.next_group_id), so a session attached
+// to one page doesn't see the other pages' contexts. Must not be 0.
+pub const GroupId = c_int;
 
 // Inspector exists for the lifetime of the Isolate/Env. 1 Isolate = 1 Inspector.
 // It combines the v8.Inspector and the v8.InspectorClientImpl. The v8.InspectorClientImpl
@@ -40,7 +44,8 @@ unique_id: i64,
 isolate: *v8.Isolate,
 handle: *v8.Inspector,
 client: *v8.InspectorClientImpl,
-default_context: ?v8.Global,
+allocator: Allocator,
+default_contexts: std.AutoHashMapUnmanaged(GroupId, v8.Global) = .empty,
 paused: bool = false,
 in_pause_loop: bool = false,
 pause_context: ?*anyopaque = null,
@@ -55,7 +60,7 @@ pub fn init(allocator: Allocator, isolate: *v8.Isolate) !*Inspector {
         .isolate = isolate,
         .client = undefined,
         .handle = undefined,
-        .default_context = null,
+        .allocator = allocator,
     };
 
     self.client = v8.v8_inspector__Client__IMPL__CREATE();
@@ -68,13 +73,16 @@ pub fn init(allocator: Allocator, isolate: *v8.Isolate) !*Inspector {
     return self;
 }
 
-pub fn deinit(self: *const Inspector, allocator: Allocator) void {
+pub fn deinit(self: *Inspector) void {
+    const allocator = self.allocator;
+
     var hs: v8.HandleScope = undefined;
     v8.v8__HandleScope__CONSTRUCT(&hs, self.isolate);
     defer v8.v8__HandleScope__DESTRUCT(&hs);
 
     v8.v8_inspector__Client__IMPL__DELETE(self.client);
     v8.v8_inspector__Inspector__DELETE(self.handle);
+    self.default_contexts.deinit(allocator);
     allocator.destroy(self);
 }
 
@@ -88,12 +96,17 @@ pub fn deinit(self: *const Inspector, allocator: Allocator) void {
 // - is_default_context: Whether the execution context is default, should match the auxData
 pub fn contextCreated(
     self: *Inspector,
+    group_id: GroupId,
     local: *const js.Local,
     name: []const u8,
     origin: []const u8,
     aux_data: []const u8,
     is_default_context: bool,
-) void {
+) !void {
+    if (is_default_context) {
+        try self.default_contexts.put(self.allocator, group_id, local.ctx.handle);
+    }
+
     v8.v8_inspector__Inspector__ContextCreated(
         self.handle,
         name.ptr,
@@ -102,13 +115,9 @@ pub fn contextCreated(
         origin.len,
         aux_data.ptr,
         aux_data.len,
-        CONTEXT_GROUP_ID,
+        group_id,
         local.handle,
     );
-
-    if (is_default_context) {
-        self.default_context = local.ctx.handle;
-    }
 }
 
 pub fn getContextId(_: *const Inspector, local: *const js.Local) i32 {
@@ -118,19 +127,21 @@ pub fn getContextId(_: *const Inspector, local: *const js.Local) i32 {
 pub fn contextDestroyed(self: *Inspector, context: *const v8.Context) void {
     v8.v8_inspector__Inspector__ContextDestroyed(self.handle, context);
 
-    if (self.default_context) |*dc| {
-        if (v8.v8__Global__IsEqual(dc, context)) {
-            self.default_context = null;
+    var it = self.default_contexts.iterator();
+    while (it.next()) |kv| {
+        if (v8.v8__Global__IsEqual(kv.value_ptr, context)) {
+            self.default_contexts.removeByPtr(kv.key_ptr);
+            break;
         }
     }
 }
 
-pub fn resetContextGroup(self: *const Inspector) void {
+pub fn resetContextGroup(self: *const Inspector, group_id: GroupId) void {
     var hs: v8.HandleScope = undefined;
     v8.v8__HandleScope__CONSTRUCT(&hs, self.isolate);
     defer v8.v8__HandleScope__DESTRUCT(&hs);
 
-    v8.v8_inspector__Inspector__ResetContextGroup(self.handle, CONTEXT_GROUP_ID);
+    v8.v8_inspector__Inspector__ResetContextGroup(self.handle, group_id);
 }
 
 const RemoteObject = struct {
@@ -184,12 +195,13 @@ const RemoteObject = struct {
 // Channel is for v8 -> zig, getting events from the Inspector (that we'll pass
 // back to some opaque context, i.e the CDP AttachedSession).
 // The channel keeps the Session's address, so the owner must not move it
-// between init and deinit. Every Session connects to the same
-// CONTEXT_GROUP_ID and so sees every context.
+// between init and deinit. A Session sees the contexts of the group it
+// connects to.
 // The channel callbacks are defined below, as:
 //   pub export fn v8_inspector__Channel__IMPL__XYZ
 pub const Session = struct {
     inspector: *Inspector,
+    group_id: GroupId,
     handle: *v8.InspectorSession,
     channel: *v8.InspectorChannelImpl,
 
@@ -198,13 +210,13 @@ pub const Session = struct {
     onNotif: *const fn (ctx: *anyopaque, msg: []const u8) void,
     onResp: *const fn (ctx: *anyopaque, call_id: u32, msg: []const u8) void,
 
-    pub fn init(self: *Session, inspector: *Inspector, ctx: anytype) void {
+    pub fn init(self: *Session, inspector: *Inspector, group_id: GroupId, ctx: anytype) void {
         const Container = @typeInfo(@TypeOf(ctx)).pointer.child;
 
         const channel = v8.v8_inspector__Channel__IMPL__CREATE(inspector.isolate);
         const handle = v8.v8_inspector__Inspector__Connect(
             inspector.handle,
-            CONTEXT_GROUP_ID,
+            group_id,
             channel,
             CLIENT_TRUST_LEVEL,
         ).?;
@@ -215,6 +227,7 @@ pub const Session = struct {
             .handle = handle,
             .channel = channel,
             .inspector = inspector,
+            .group_id = group_id,
             .onResp = Container.onInspectorResponse,
             .onNotif = Container.onInspectorEvent,
         };
@@ -258,9 +271,6 @@ pub const Session = struct {
     // is used when we're calling a function to turn the Div into a Node, which is
     // what TaggedOpaque.fromJS does.
     pub fn getNodePtr(self: *const Session, allocator: Allocator, object_id: []const u8, local: *js.Local) !*anyopaque {
-        // just to indicate that the caller is responsible for ensuring there's a local environment
-        _ = local;
-
         const unwrapped = try self.unwrapObject(allocator, object_id);
         // The values context and groupId are not used here
         const js_val = unwrapped.value;
@@ -270,7 +280,7 @@ pub const Session = struct {
 
         const Node = @import("../webapi/Node.zig");
         // Cast to *const v8.Object for typeTaggedAnyOpaque
-        return TaggedOpaque.fromJS(*Node, @ptrCast(js_val)) catch return error.ObjectIdIsNotANode;
+        return TaggedOpaque.fromJS(*Node, local.isolate.handle, @ptrCast(js_val)) catch return error.ObjectIdIsNotANode;
     }
 
     pub fn getEventTarget(self: *const Session, allocator: Allocator, object_id: []const u8) !struct {
@@ -285,7 +295,7 @@ pub const Session = struct {
         const context = js.Context.fromC(unwrapped.context) orelse return error.ContextDestroyed;
         const EventTarget = @import("../webapi/EventTarget.zig");
         const target: ?*EventTarget = if (v8.v8__Value__IsObject(unwrapped.value)) blk: {
-            if (TaggedOpaque.fromJS(*EventTarget, @ptrCast(unwrapped.value))) |target| break :blk target else |_| {}
+            if (TaggedOpaque.fromJS(*EventTarget, self.inspector.isolate, @ptrCast(unwrapped.value))) |target| break :blk target else |_| {}
             const global = v8.v8__Context__Global(unwrapped.context).?;
             if (v8.v8__Value__StrictEquals(unwrapped.value, @ptrCast(global))) {
                 switch (context.global) {
@@ -390,7 +400,7 @@ pub fn getTaggedOpaque(value: *const v8.Value) ?TaggedOpaque {
     if (!v8.v8__Value__IsObject(value)) {
         return null;
     }
-    return TaggedOpaque.fromObject(@ptrCast(value));
+    return TaggedOpaque.fromObjectNoIsolate(@ptrCast(value));
 }
 
 fn cZigStringToString(s: v8.CZigString) ?[]const u8 {
@@ -454,10 +464,11 @@ pub export fn v8_inspector__Client__IMPL__consoleAPIMessage(
 pub export fn v8_inspector__Client__IMPL__ensureDefaultContextInGroup(
     _: *v8.InspectorClientImpl,
     data: *anyopaque,
+    group_id: c_int,
 ) callconv(.c) ?*const v8.Context {
     const inspector: *Inspector = @ptrCast(@alignCast(data));
-    const global_handle = inspector.default_context orelse return null;
-    return v8.v8__Global__Get(&global_handle, inspector.isolate);
+    const global_handle = inspector.default_contexts.getPtr(group_id) orelse return null;
+    return v8.v8__Global__Get(global_handle, inspector.isolate);
 }
 
 pub export fn v8_inspector__Channel__IMPL__sendResponse(

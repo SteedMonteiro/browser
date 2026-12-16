@@ -30,6 +30,9 @@ const Viewport = @import("../../browser/Viewport.zig");
 const NodeRegistry = @import("../../NodeRegistry.zig");
 
 const Method = @import("../http.zig").Connection.Method;
+const json_input = @import("../json_input.zig");
+
+const AXNode = @import("../cdp/AXNode.zig");
 
 const BiDi = @import("BiDi.zig");
 const input = @import("input.zig");
@@ -43,6 +46,8 @@ const Allocator = std.mem.Allocator;
 
 // The key of a WebDriver element reference: {"element-6066-…": "<sharedId>"}
 pub const element_key = "element-6066-11e4-a52e-4f735466cecf";
+// And of a shadow root reference: {"shadow-6066-…": "<sharedId>"}
+pub const shadow_key = "shadow-6066-11e4-a52e-4f735466cecf";
 
 pub const Command = union(enum) {
     navigate_to: NavigateTo,
@@ -53,6 +58,7 @@ pub const Command = union(enum) {
     get_title,
     get_window_handle,
     get_window_handles,
+    switch_to_window: SwitchToWindow,
     close_window,
     get_window_rect,
     set_window_rect: SetWindowRect,
@@ -67,6 +73,9 @@ pub const Command = union(enum) {
     find_elements: Find,
     find_element_from_element: FindFrom,
     find_elements_from_element: FindFrom,
+    find_element_from_shadow_root: FindFrom,
+    find_elements_from_shadow_root: FindFrom,
+    get_element_shadow_root: ElementId,
     get_active_element,
     get_element_text: ElementId,
     get_element_tag_name: ElementId,
@@ -76,6 +85,9 @@ pub const Command = union(enum) {
     get_element_rect: ElementId,
     is_element_enabled: ElementId,
     is_element_selected: ElementId,
+    is_element_displayed: ElementId,
+    get_computed_role: ElementId,
+    get_computed_label: ElementId,
     element_click: ElementId,
     element_clear: ElementId,
     element_send_keys: SendKeys,
@@ -88,15 +100,23 @@ pub const Command = union(enum) {
     add_cookie: AddCookie,
     delete_cookie: CookieName,
     delete_all_cookies,
+    dismiss_alert,
+    accept_alert,
+    get_alert_text,
+    send_alert_text: AlertText,
 };
 
 // A command's path parameters are its leading fields (see `parse`); the rest
 // come from the body.
-pub const ElementId = struct {
+const ElementId = struct {
     id: []const u8,
 };
 
-pub const ElementName = struct {
+const SwitchToWindow = struct {
+    handle: []const u8,
+};
+
+const ElementName = struct {
     id: []const u8,
     name: []const u8,
 };
@@ -106,7 +126,7 @@ pub const Find = struct {
     value: []const u8,
 };
 
-pub const FindFrom = struct {
+const FindFrom = struct {
     id: []const u8,
     using: Using,
     value: []const u8,
@@ -231,6 +251,7 @@ const routes = [_]Route{
     .init(.GET, "/title", .get_title),
     .init(.GET, "/window", .get_window_handle),
     .init(.GET, "/window/handles", .get_window_handles),
+    .init(.POST, "/window", .switch_to_window),
     .init(.DELETE, "/window", .close_window),
     .init(.GET, "/window/rect", .get_window_rect),
     .init(.POST, "/window/rect", .set_window_rect),
@@ -246,11 +267,17 @@ const routes = [_]Route{
     .init(.GET, "/element/active", .get_active_element),
     .init(.POST, "/element/{id}/element", .find_element_from_element),
     .init(.POST, "/element/{id}/elements", .find_elements_from_element),
+    .init(.GET, "/element/{id}/shadow", .get_element_shadow_root),
+    .init(.POST, "/shadow/{id}/element", .find_element_from_shadow_root),
+    .init(.POST, "/shadow/{id}/elements", .find_elements_from_shadow_root),
     .init(.GET, "/element/{id}/text", .get_element_text),
     .init(.GET, "/element/{id}/name", .get_element_tag_name),
     .init(.GET, "/element/{id}/rect", .get_element_rect),
     .init(.GET, "/element/{id}/enabled", .is_element_enabled),
     .init(.GET, "/element/{id}/selected", .is_element_selected),
+    .init(.GET, "/element/{id}/displayed", .is_element_displayed),
+    .init(.GET, "/element/{id}/computedrole", .get_computed_role),
+    .init(.GET, "/element/{id}/computedlabel", .get_computed_label),
     .init(.POST, "/element/{id}/click", .element_click),
     .init(.POST, "/element/{id}/clear", .element_clear),
     .init(.POST, "/element/{id}/value", .element_send_keys),
@@ -266,6 +293,10 @@ const routes = [_]Route{
     .init(.DELETE, "/cookie", .delete_all_cookies),
     .init(.GET, "/cookie/{name}", .get_named_cookie),
     .init(.DELETE, "/cookie/{name}", .delete_cookie),
+    .init(.POST, "/alert/dismiss", .dismiss_alert),
+    .init(.POST, "/alert/accept", .accept_alert),
+    .init(.GET, "/alert/text", .get_alert_text),
+    .init(.POST, "/alert/text", .send_alert_text),
 };
 
 pub const ParseError = error{
@@ -316,7 +347,8 @@ fn parseBody(comptime T: type, arena: Allocator, body: []const u8) ParseError!T 
         // everything the command takes came from the path
         return .{};
     }
-    return std.json.parseFromSliceLeaky(T, arena, body, .{
+    var json = body;
+    return json_input.parseLeaky(T, arena, &json, .{
         .ignore_unknown_fields = true,
         // body is the connection's read buffer, if we park the connection, that
         // buffer will be re-used. Our result cannot point into it.
@@ -338,6 +370,7 @@ pub fn process(cmd: *BiDi.Command) !void {
         .get_title => return getTitle(cmd),
         .get_window_handle => return getWindowHandle(cmd),
         .get_window_handles => return getWindowHandles(cmd),
+        .switch_to_window => |p| return switchToWindow(cmd, p),
         .close_window => return closeWindow(cmd),
         .get_window_rect, .maximize_window, .minimize_window, .fullscreen_window => return getWindowRect(cmd),
         .set_window_rect => |p| return setWindowRect(cmd, p),
@@ -345,10 +378,13 @@ pub fn process(cmd: *BiDi.Command) !void {
         .take_screenshot => return takeScreenshot(cmd),
         .perform_actions => |p| return performActions(cmd, p),
         .release_actions => return releaseActions(cmd),
-        .find_element => |p| return findElement(cmd, p.using, p.value, null),
-        .find_elements => |p| return findElements(cmd, p.using, p.value, null),
-        .find_element_from_element => |p| return findElement(cmd, p.using, p.value, p.id),
-        .find_elements_from_element => |p| return findElements(cmd, p.using, p.value, p.id),
+        .find_element => |p| return findElement(cmd, p.using, p.value, .document),
+        .find_elements => |p| return findElements(cmd, p.using, p.value, .document),
+        .find_element_from_element => |p| return findElement(cmd, p.using, p.value, .{ .element = p.id }),
+        .find_elements_from_element => |p| return findElements(cmd, p.using, p.value, .{ .element = p.id }),
+        .find_element_from_shadow_root => |p| return findElement(cmd, p.using, p.value, .{ .shadow_root = p.id }),
+        .find_elements_from_shadow_root => |p| return findElements(cmd, p.using, p.value, .{ .shadow_root = p.id }),
+        .get_element_shadow_root => |p| return getElementShadowRoot(cmd, p),
         .get_active_element => return getActiveElement(cmd),
         .get_element_text => |p| return getElementText(cmd, p),
         .get_element_tag_name => |p| return getElementTagName(cmd, p),
@@ -358,6 +394,9 @@ pub fn process(cmd: *BiDi.Command) !void {
         .get_element_rect => |p| return getElementRect(cmd, p),
         .is_element_enabled => |p| return isElementEnabled(cmd, p),
         .is_element_selected => |p| return isElementSelected(cmd, p),
+        .is_element_displayed => |p| return isElementDisplayed(cmd, p),
+        .get_computed_role => |p| return getComputedRole(cmd, p),
+        .get_computed_label => |p| return getComputedLabel(cmd, p),
         .element_click => |p| return elementClick(cmd, p),
         .element_clear => |p| return elementClear(cmd, p),
         .element_send_keys => |p| return elementSendKeys(cmd, p),
@@ -370,11 +409,12 @@ pub fn process(cmd: *BiDi.Command) !void {
         .add_cookie => |p| return addCookie(cmd, p),
         .delete_cookie => |p| return deleteCookies(cmd, p.name),
         .delete_all_cookies => return deleteCookies(cmd, null),
+        .dismiss_alert, .accept_alert, .get_alert_text, .send_alert_text => return noSuchAlert(cmd),
     }
 }
 
 // POST /session/{id}/url.
-pub const NavigateTo = struct {
+const NavigateTo = struct {
     url: [:0]const u8,
 };
 fn navigateTo(cmd: *BiDi.Command, p: NavigateTo) !void {
@@ -423,6 +463,17 @@ fn getWindowHandles(cmd: *BiDi.Command) !void {
     return cmd.sendResult(&[_][]const u8{&ctx.id});
 }
 
+// POST /session/{id}/window. Only the current top-level context is
+// supported; selecting it is a no-op, other handles are not valid.
+fn switchToWindow(cmd: *BiDi.Command, p: SwitchToWindow) !void {
+    const ctx = &(cmd.bidi.browsing_context orelse
+        return cmd.sendError("no such window", "unknown window handle"));
+    if (!std.mem.eql(u8, &ctx.id, p.handle)) {
+        return cmd.sendError("no such window", "unknown window handle");
+    }
+    return cmd.sendDone();
+}
+
 // DELETE /session/{id}/window
 fn closeWindow(cmd: *BiDi.Command) !void {
     if (cmd.bidi.browsing_context) |*ctx| {
@@ -442,7 +493,7 @@ fn windowRect(viewport: Viewport) struct { x: i32, y: i32, width: u32, height: u
 }
 
 // POST /session/{id}/window/rect.
-pub const SetWindowRect = struct {
+const SetWindowRect = struct {
     x: ?i32 = null,
     y: ?i32 = null,
     width: ?u31 = null,
@@ -473,13 +524,13 @@ fn getPageSource(cmd: *BiDi.Command) !void {
 // GET /session/{id}/screenshot.
 fn takeScreenshot(cmd: *BiDi.Command) !void {
     const frame = (try currentFrame(cmd)) orelse return;
-    const opts: lp.screenshot.Opts = .fromViewport(frame.getViewport(), false);
+    const opts: lp.screenshot.Opts = .fromViewport(frame.getViewport(), false, .layout);
     const shot = try lp.screenshot.preparePng(cmd.arena, .{ .root = frame.window._document.asNode() }, opts, frame);
     return cmd.sendResult(shot);
 }
 
 // POST /session/{id}/actions.
-pub const PerformActions = struct {
+const PerformActions = struct {
     actions: []const std.json.Value,
 };
 fn performActions(cmd: *BiDi.Command, p: PerformActions) !void {
@@ -493,8 +544,16 @@ fn releaseActions(cmd: *BiDi.Command) !void {
     return input.release(cmd);
 }
 
-// POST /session/{id}/element, POST /session/{id}/element/{id}/element
-fn findElement(cmd: *BiDi.Command, using: Using, value: []const u8, from: ?[]const u8) !void {
+// Where a search starts
+const From = union(enum) {
+    document,
+    element: []const u8,
+    shadow_root: []const u8,
+};
+
+// POST /session/{id}/element, POST /session/{id}/element/{id}/element,
+// POST /session/{id}/shadow/{id}/element
+fn findElement(cmd: *BiDi.Command, using: Using, value: []const u8, from: From) !void {
     const frame = (try currentFrame(cmd)) orelse return;
     const root = (try findRoot(cmd, frame, from)) orelse return;
     const nodes = (try locate(cmd, root, using, value, 1, frame)) orelse return;
@@ -504,8 +563,9 @@ fn findElement(cmd: *BiDi.Command, using: Using, value: []const u8, from: ?[]con
     return cmd.sendResult(try Reference.initFromCommand(cmd, nodes[0]));
 }
 
-// POST /session/{id}/elements, POST /session/{id}/element/{id}/elements
-fn findElements(cmd: *BiDi.Command, using: Using, value: []const u8, from: ?[]const u8) !void {
+// POST /session/{id}/elements, POST /session/{id}/element/{id}/elements,
+// POST /session/{id}/shadow/{id}/elements
+fn findElements(cmd: *BiDi.Command, using: Using, value: []const u8, from: From) !void {
     const frame = (try currentFrame(cmd)) orelse return;
     const root = (try findRoot(cmd, frame, from)) orelse return;
     const nodes = (try locate(cmd, root, using, value, std.math.maxInt(u32), frame)) orelse return;
@@ -517,11 +577,29 @@ fn findElements(cmd: *BiDi.Command, using: Using, value: []const u8, from: ?[]co
     return cmd.sendResult(references);
 }
 
-// The document, or the element a "from element" search starts at.
-fn findRoot(cmd: *BiDi.Command, frame: *Frame, from: ?[]const u8) !?*Node {
-    const id = from orelse return frame.window._document.asNode();
-    const element = (try requireElement(cmd, id, frame)) orelse return null;
-    return element.asNode();
+fn findRoot(cmd: *BiDi.Command, frame: *Frame, from: From) !?*Node {
+    switch (from) {
+        .document => return frame.window._document.asNode(),
+        .element => |id| {
+            const element = (try requireElement(cmd, id, frame)) orelse return null;
+            return element.asNode();
+        },
+        .shadow_root => |id| {
+            const shadow_root = (try requireShadowRoot(cmd, id, frame)) orelse return null;
+            return shadow_root.asNode();
+        },
+    }
+}
+
+// GET /session/{id}/element/{id}/shadow. Closed roots included: the spec
+// asks for the element's shadow root, not what script's shadowRoot exposes.
+fn getElementShadowRoot(cmd: *BiDi.Command, p: ElementId) !void {
+    const frame = (try currentFrame(cmd)) orelse return;
+    const element = (try requireElement(cmd, p.id, frame)) orelse return;
+    const shadow_root = element.hostedShadowRoot(frame) orelse {
+        return cmd.sendError("no such shadow root", "element has no shadow root");
+    };
+    return cmd.sendResult(try Reference.initFromCommand(cmd, shadow_root.asNode()));
 }
 
 fn locate(cmd: *BiDi.Command, root: *Node, using: Using, value: []const u8, max: u32, frame: *Frame) !?[]const *Node {
@@ -557,10 +635,11 @@ fn getElementText(cmd: *BiDi.Command, p: ElementId) !void {
     }
 
     var aw: std.Io.Writer.Allocating = .init(cmd.arena);
-    element.getInnerText(&aw.writer, frame) catch |err| switch (err) {
-        error.NotHtmlElement => try element.asNode().getTextContent(&aw.writer),
-        else => return err,
-    };
+    if (element.is(Html)) |html| {
+        try html.getRenderedText(&aw.writer, frame, .webdriver);
+    } else {
+        try element.asNode().getTextContent(&aw.writer);
+    }
     return cmd.sendResult(aw.written());
 }
 
@@ -628,13 +707,13 @@ fn getElementCssValue(cmd: *BiDi.Command, p: ElementName) !void {
 fn getElementRect(cmd: *BiDi.Command, p: ElementId) !void {
     const frame = (try currentFrame(cmd)) orelse return;
     const element = (try requireElement(cmd, p.id, frame)) orelse return;
-    const rect = try element.getBoundingClientRect(frame);
+    const rect = element.boundingClientRectValues(frame);
     const window = frame.window;
     return cmd.sendResult(.{
-        .x = rect.getX() + @as(f64, @floatFromInt(window.getScrollX())),
-        .y = rect.getY() + @as(f64, @floatFromInt(window.getScrollY())),
-        .width = rect.getWidth(),
-        .height = rect.getHeight(),
+        .x = rect.x + @as(f64, @floatFromInt(window.getScrollX())),
+        .y = rect.y + @as(f64, @floatFromInt(window.getScrollY())),
+        .width = rect.width,
+        .height = rect.height,
     });
 }
 
@@ -660,6 +739,43 @@ fn isElementSelected(cmd: *BiDi.Command, p: ElementId) !void {
         return cmd.sendResult(option.getSelected());
     }
     return cmd.sendResult(false);
+}
+
+// GET /session/{id}/element/{id}/displayed.
+fn isElementDisplayed(cmd: *BiDi.Command, p: ElementId) !void {
+    const frame = (try currentFrame(cmd)) orelse return;
+    var element = (try requireElement(cmd, p.id, frame)) orelse return;
+
+    const list_start: ?*Node = if (element.is(Html.Option) != null)
+        element.asNode().parentNode()
+    else if (element.is(Html.OptGroup) != null)
+        element.asNode()
+    else
+        null;
+    if (list_start) |start| {
+        if (Html.Select.listPosition(start)) |pos| {
+            element = pos.select.asElement();
+        }
+    }
+    return cmd.sendResult(element.checkVisibility(.{ .checkOpacity = true, .visibilityProperty = true }, frame));
+}
+
+// GET /session/{id}/element/{id}/computedrole
+fn getComputedRole(cmd: *BiDi.Command, p: ElementId) !void {
+    const frame = (try currentFrame(cmd)) orelse return;
+    const element = (try requireElement(cmd, p.id, frame)) orelse return;
+    return cmd.sendResult(try AXNode.fromNode(element.asNode()).getRole());
+}
+
+// GET /session/{id}/element/{id}/computedlabel
+fn getComputedLabel(cmd: *BiDi.Command, p: ElementId) !void {
+    const frame = (try currentFrame(cmd)) orelse return;
+    const element = (try requireElement(cmd, p.id, frame)) orelse return;
+
+    var labels: Html.Label.LabelByForIndex = .{};
+    var aw: std.Io.Writer.Allocating = .init(cmd.arena);
+    const name = try AXNode.fromNode(element.asNode()).writeNameInto(&aw, frame, &labels);
+    return cmd.sendResult(name orelse "");
 }
 
 // POST /session/{id}/element/{id}/click.
@@ -712,8 +828,10 @@ fn elementClear(cmd: *BiDi.Command, p: ElementId) !void {
     }
 
     if (element.is(Html.Input)) |input_element| {
+        if (input_element.getValue().len == 0) return cmd.sendDone();
         try clearControl(input_element, frame);
     } else if (element.is(Html.TextArea)) |textarea| {
+        if ((try textarea.getValue(frame.local_arena)).len == 0) return cmd.sendDone();
         try clearControl(textarea, frame);
     } else {
         try element.asNode().setTextContent("", frame);
@@ -722,10 +840,6 @@ fn elementClear(cmd: *BiDi.Command, p: ElementId) !void {
 }
 
 fn clearControl(ctl: anytype, frame: *Frame) !void {
-    if (ctl.getValue().len == 0) {
-        return;
-    }
-
     const element = ctl.asElement();
     // give it focus
     try element.focus(frame);
@@ -743,13 +857,13 @@ fn isEditable(element: *Node.Element) bool {
             else => {},
         }
     } else if (element.is(Html.TextArea) == null) {
-        return element.isEditingHost();
+        return element.isEditable();
     }
     return element.isDisabled() == false and element.getAttributeSafe(comptime .wrap("readonly")) == null;
 }
 
 // POST /session/{id}/element/{id}/value.
-pub const SendKeys = struct {
+const SendKeys = struct {
     id: []const u8,
     text: []const u8,
 };
@@ -765,10 +879,11 @@ fn elementSendKeys(cmd: *BiDi.Command, p: SendKeys) !void {
     }
     element.scrollIntoView(null, frame);
 
+    // the focused element itself: activeElement gives a shadow tree's host
     const document = frame.window._document;
-    if (document.getActiveElement() != element) {
+    if (document.getFocusedElement() != element) {
         try element.focus(frame);
-        if (document.getActiveElement() != element) {
+        if (document.getFocusedElement() != element) {
             return cmd.sendError("element not interactable", "element can't be focused");
         }
         if (element.is(Html.Input)) |input_element| {
@@ -806,7 +921,7 @@ fn getTimeouts(cmd: *BiDi.Command) !void {
 }
 
 // POST /session/{id}/timeouts
-pub const SetTimeouts = struct {
+const SetTimeouts = struct {
     script: ScriptTimeout = .absent,
     pageLoad: ?u32 = null,
     implicit: ?u32 = null,
@@ -847,7 +962,7 @@ fn getAllCookies(cmd: *BiDi.Command) !void {
 
     const associated: storage.Associated = .init(frame.url, null);
     var cookies: std.ArrayList(storage.HttpCookie) = .empty;
-    for (jar.cookies.items) |*cookie| {
+    for (jar.siteCookies(associated.url.host)) |*cookie| {
         if (associated.has(cookie)) {
             try cookies.append(cmd.arena, .{ .cookie = cookie });
         }
@@ -856,7 +971,7 @@ fn getAllCookies(cmd: *BiDi.Command) !void {
 }
 
 // GET /session/{id}/cookie/{name}
-pub const CookieName = struct {
+const CookieName = struct {
     name: []const u8,
 };
 fn getNamedCookie(cmd: *BiDi.Command, p: CookieName) !void {
@@ -865,7 +980,7 @@ fn getNamedCookie(cmd: *BiDi.Command, p: CookieName) !void {
     jar.removeExpired(null);
 
     const associated: storage.Associated = .init(frame.url, p.name);
-    for (jar.cookies.items) |*cookie| {
+    for (jar.siteCookies(associated.url.host)) |*cookie| {
         if (associated.has(cookie)) {
             return cmd.sendResult(storage.HttpCookie{ .cookie = cookie });
         }
@@ -874,7 +989,7 @@ fn getNamedCookie(cmd: *BiDi.Command, p: CookieName) !void {
 }
 
 // POST /session/{id}/cookie
-pub const AddCookie = struct {
+const AddCookie = struct {
     cookie: struct {
         name: []const u8,
         value: []const u8,
@@ -918,18 +1033,35 @@ fn addCookie(cmd: *BiDi.Command, p: AddCookie) !void {
 fn deleteCookies(cmd: *BiDi.Command, name: ?[]const u8) !void {
     const frame = (try currentFrame(cmd)) orelse return;
     const associated: storage.Associated = .init(frame.url, name);
-    storage.remove(&cmd.bidi.user_context.session.cookie_jar, &associated, storage.Associated.has);
+    cmd.bidi.user_context.session.cookie_jar.removeWhere(&associated, storage.Associated.has);
     return cmd.sendDone();
 }
 
-// {"element-6066-…": "<sharedId>"}: a WebDriver element reference is the
-// node registry's id, the same one BiDi hands out.
+// POST /session/{id}/alert/text
+const AlertText = struct {
+    text: []const u8,
+};
+
+// POST /session/{id}/alert/dismiss, /alert/accept, GET and POST /alert/text.
+// alert(), confirm() and prompt() never block: they return as soon as they're
+// called. So there's never a prompt open to act on.
+fn noSuchAlert(cmd: *BiDi.Command) !void {
+    return cmd.sendError("no such alert", "no user prompt is open");
+}
+
+// {"element-6066-…": "<sharedId>"}, or {"shadow-6066-…": "<sharedId>"} for a
+// shadow root: a WebDriver reference is the node registry's id, the same one
+// BiDi hands out.
 pub const Reference = struct {
+    key: []const u8,
     shared_id: []const u8,
 
     pub fn init(arena: Allocator, registry: *NodeRegistry, node: *Node) !Reference {
         const registered = try registry.register(node);
-        return .{ .shared_id = try arena.print("{d}", .{registered.id}) };
+        return .{
+            .key = if (node.is(Node.ShadowRoot) != null) shadow_key else element_key,
+            .shared_id = try arena.print("{d}", .{registered.id}),
+        };
     }
 
     fn initFromCommand(cmd: *BiDi.Command, node: *Node) !Reference {
@@ -938,7 +1070,7 @@ pub const Reference = struct {
 
     pub fn jsonStringify(self: Reference, jws: anytype) !void {
         try jws.beginObject();
-        try jws.objectField(element_key);
+        try jws.objectField(self.key);
         try jws.write(self.shared_id);
         try jws.endObject();
     }
@@ -950,6 +1082,34 @@ pub const ReferenceError = error{
     // the element is no longer in a document
     StaleElement,
 };
+
+pub const ShadowRootReferenceError = error{
+    NoSuchShadowRoot,
+    DetachedShadowRoot,
+};
+
+pub fn shadowRootFromReference(registry: *const NodeRegistry, id: []const u8, frame: *const Frame) ShadowRootReferenceError!*Node.ShadowRoot {
+    const node = remote_value.nodeFromSharedId(registry, .{ .string = id }) catch return error.NoSuchShadowRoot;
+    const shadow_root = node.is(Node.ShadowRoot) orelse return error.NoSuchShadowRoot;
+    const host = shadow_root.getHost().asNode();
+    if (host.isConnected() == false or host.getDocument(frame) != frame.window._document) {
+        return error.DetachedShadowRoot;
+    }
+    return shadow_root;
+}
+
+fn requireShadowRoot(cmd: *BiDi.Command, id: []const u8, frame: *const Frame) !?*Node.ShadowRoot {
+    return shadowRootFromReference(&cmd.bidi.node_registry, id, frame) catch |err| switch (err) {
+        error.NoSuchShadowRoot => {
+            try cmd.sendError("no such shadow root", "unknown shadow root reference");
+            return null;
+        },
+        error.DetachedShadowRoot => {
+            try cmd.sendError("detached shadow root", "shadow root's host is not in the current document");
+            return null;
+        },
+    };
+}
 
 pub fn elementFromReference(registry: *const NodeRegistry, id: []const u8, frame: *const Frame) ReferenceError!*Node.Element {
     // ids are dropped on navigation
@@ -1052,6 +1212,12 @@ test "bidi.http_command: parse" {
     }
 
     {
+        const command = try parse(arena, .POST, "/shadow/9/element", "{\"using\":\"css selector\",\"value\":\"b\"}");
+        try testing.expectEqual("9", command.find_element_from_shadow_root.id);
+        try testing.expectEqual(.css, command.find_element_from_shadow_root.using);
+    }
+
+    {
         // two path parameters, no body
         const command = try parse(arena, .GET, "/element/7/attribute/data-x", "");
         try testing.expectEqual("7", command.get_element_attribute.id);
@@ -1089,6 +1255,11 @@ test "bidi.http_command: parse" {
         const command = try parse(arena, .POST, "/element/7/value", "{\"text\":\"ab\",\"value\":[\"a\",\"b\"]}");
         try testing.expectEqual("7", command.element_send_keys.id);
         try testing.expectEqual("ab", command.element_send_keys.text);
+    }
+    {
+        // a lone surrogate escape (e.g. a string cut mid-emoji) becomes U+FFFD
+        const command = try parse(arena, .POST, "/element/7/value", "{\"text\":\"a\\ud83d\"}");
+        try testing.expectEqual("a\u{FFFD}", command.element_send_keys.text);
     }
     try testing.expectEqual("7", (try parse(arena, .POST, "/element/7/click", "{}")).element_click.id);
     try testing.expectEqual("7", (try parse(arena, .POST, "/element/7/clear", "{}")).element_clear.id);
@@ -1128,8 +1299,17 @@ test "bidi.http_command: parse" {
     try testing.expect(try parse(arena, .POST, "/back", "{}") == .back);
     try testing.expect(try parse(arena, .POST, "/forward", "{}") == .forward);
     try testing.expect(try parse(arena, .GET, "/window/handles", "") == .get_window_handles);
+    try testing.expectEqual("abc", (try parse(arena, .POST, "/window", "{\"handle\":\"abc\"}")).switch_to_window.handle);
+    try testing.expectError(error.InvalidArgument, parse(arena, .POST, "/window", "{}"));
+    try testing.expectError(error.InvalidArgument, parse(arena, .POST, "/window", "{\"handle\":17}"));
     try testing.expect(try parse(arena, .DELETE, "/window", "") == .close_window);
     try testing.expect(try parse(arena, .DELETE, "/actions", "") == .release_actions);
+
+    try testing.expect(try parse(arena, .POST, "/alert/dismiss", "{}") == .dismiss_alert);
+    try testing.expect(try parse(arena, .POST, "/alert/accept", "{}") == .accept_alert);
+    try testing.expect(try parse(arena, .GET, "/alert/text", "") == .get_alert_text);
+    try testing.expectEqual("hi", (try parse(arena, .POST, "/alert/text", "{\"text\":\"hi\"}")).send_alert_text.text);
+    try testing.expectError(error.InvalidArgument, parse(arena, .POST, "/alert/text", "{}"));
 
     // a known path with the wrong method is an unknown command too
     try testing.expectError(error.UnknownCommand, parse(arena, .PUT, "/url", ""));

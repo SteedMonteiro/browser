@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 <div id=d1>hello <em>world</em></div>
 <div id=d2>
@@ -199,6 +200,58 @@
   d1.innerHTML = '<span style="visibility:hidden">X</span>Y';
   testing.expectEqual("Y", d1.innerText);
 
+  // A closed <details> shows only its summary, loose text included.
+  d1.innerHTML = '<details><summary>Q</summary>answer<p>more</p></details>';
+  testing.expectEqual("Q", d1.innerText);
+  d1.firstChild.open = true;
+  testing.expectEqual("Q\nanswer\n\nmore", d1.innerText);
+
+  // Rows are separated by a newline across <thead>, <tbody> and <tfoot>, and
+  // a nested table keeps its own rows.
+  d1.innerHTML = '<table><thead><tr><th>h</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>';
+  testing.expectEqual("h\na\tb\nc\nf", d1.innerText);
+  d1.innerHTML = '<table><caption>cap</caption><tbody><tr><td>1</td></tr></tbody><tbody><tr><td>2</td></tr></tbody></table>';
+  testing.expectEqual("cap\n1\n2", d1.innerText);
+  d1.innerHTML = '<table><tr><td><div>x</div></td></tr><tr><td>y</td></tr></table>';
+  testing.expectEqual("x\n\ny", d1.innerText);
+  d1.innerHTML = '<table><tr><td>o<table><tr><td>i1</td></tr><tr><td>i2</td></tr></table></td><td>z</td></tr><tr><td>last</td></tr></table>';
+  testing.expectEqual("o\ni1\ni2\n\tz\nlast", d1.innerText);
+
+  // A row outside a table (only possible through the DOM) doesn't carry over
+  // to a row in a sibling element.
+  d1.innerHTML = '';
+  for (const t of ['a', 'b']) {
+    const d = document.createElement('div');
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.textContent = t;
+    tr.appendChild(td);
+    d.appendChild(tr);
+    d1.appendChild(d);
+  }
+  testing.expectEqual("a\nb", d1.innerText);
+
+  // CSS white-space that keeps spaces is honored, not only <pre>.
+  d1.innerHTML = 'x<span style="white-space:pre">  a   b  </span>y';
+  testing.expectEqual("x  a   b  y", d1.innerText);
+  d1.innerHTML = '<div style="white-space:pre">  k\n l</div>';
+  testing.expectEqual("  k\n l", d1.innerText);
+  testing.expectEqual("  k\n l", d1.firstChild.innerText);
+  d1.innerHTML = '<span style="white-space:break-spaces"> m  n </span>';
+  testing.expectEqual(" m  n ", d1.innerText);
+  {
+    const style = document.createElement('style');
+    style.textContent = '.cw { white-space: pre-wrap } .nm { white-space: normal }';
+    document.head.appendChild(style);
+    d1.innerHTML = '<div class="cw">  c   d  </div>';
+    testing.expectEqual("  c   d  ", d1.innerText);
+    d1.innerHTML = '<pre>  e\n  f</pre>';
+    testing.expectEqual("  e\n  f", d1.innerText);
+    d1.innerHTML = '<pre>  g <span class="nm">  h   i  </span> j</pre>';
+    testing.expectEqual("  g  h i  j", d1.innerText);
+    style.remove();
+  }
+
   {
     const div = document.createElement('div');
     div.innerHTML = 'abc <span style=display:none> 123 </span> xyz';
@@ -208,6 +261,116 @@
     document.documentElement.appendChild(div);
     testing.expectEqual('abc xyz', div.innerText);
     testing.expectEqual(' 123 ', div.querySelector('span')?.innerText);
+  }
+</script>
+
+<script id=innerTextPreLine>
+{
+  // white-space: pre-line keeps newlines, collapses spaces and tabs, and drops
+  // the spaces around a newline (values from Chrome 158).
+  const style = document.createElement('style');
+  style.textContent = '.pl { white-space: pre-line }';
+  document.head.appendChild(style);
+  const cases = [
+    ["a\n  b", "a\nb"],
+    ["  a   b  \n  c  ", "a b\nc"],
+    ["\na", "\na"],
+    ["a\n", "a\n"],
+    ["a\n\n\nb", "a\n\n\nb"],
+    ["a\r\nb", "a\nb"],
+    ["a\t\t\n\tb", "a\nb"],
+  ];
+  for (const [text, expected] of cases) {
+    const d = document.createElement('div');
+    d.className = 'pl';
+    d.textContent = text;
+    document.body.appendChild(d);
+    testing.expectEqual(expected, d.innerText);
+    d.remove();
+  }
+
+  // It inherits, and a descendant can set it back
+  const d = document.createElement('div');
+  d.className = 'pl';
+  document.body.appendChild(d);
+  d.innerHTML = "<span>one\ntwo</span> <b>three</b>\nfour";
+  testing.expectEqual("one\ntwo three\nfour", d.innerText);
+  d.innerHTML = "<span style='white-space: normal'>x\ny</span>\nz";
+  testing.expectEqual("x y\nz", d.innerText);
+  d.remove();
+  style.remove();
+}
+</script>
+
+<script id=innerTextDisplay>
+  // Line breaks follow the element's used display, not its tag. Values from
+  // Chrome 157.
+  {
+    const style = document.createElement('style');
+    style.textContent = '.blk { display: block }';
+    document.head.appendChild(style);
+    const cases = [
+      ['x<span style="display:block">a</span>y', 'x\na\ny'],
+      ['x<span class=blk>a</span>y', 'x\na\ny'],
+      ['x<div style="display:inline">a</div>y', 'xay'],
+      ['x<li style="display:inline">a</li>y', 'xay'],
+      ['x<center style="display:inline">a</center>y', 'xay'],
+      ['x<summary>s</summary>y', 'x\ns\ny'],
+      ['x<details style="display:inline"><summary style="display:inline">s</summary>b</details>y', 'xsy'],
+      ['x<custom-el style="display:block">a</custom-el>y', 'x\na\ny'],
+      ['x<div style="display:contents">a</div>y', 'xay'],
+      ['x<span style="display:list-item">a</span>y', 'x\na\ny'],
+      ['x<span style="display:flow-root">a</span>y', 'x\na\ny'],
+      ['x<span style="display:table">a</span>y', 'x\na\ny'],
+      ['x<span style="display:table-caption">a</span>y', 'x\na\ny'],
+      ['x<span style="display:inline-table">a</span>y', 'xay'],
+      ['x<span style="display:inline-block">a</span>y', 'xay'],
+      ['x<span style="display:inline-block"><div>a</div></span>y', 'x\na\ny'],
+      ['x<span style="display:table-cell">a</span><span style="display:table-cell">b</span>y', 'xa\tby'],
+      ['x<span style="display:table-row">a</span><span style="display:table-row">b</span>y', 'xa\nby'],
+      ['x<span style="display:table-row-group">a</span>y', 'xay'],
+      // <p> keeps its two breaks whatever its display
+      ['x<p style="display:inline">a</p>y', 'x\n\na\n\ny'],
+      // Table parts follow their display too
+      ['<table><caption style="display:inline">c</caption><tr><td>a</td></tr></table>', 'ca'],
+      ['<table><tr><td style="display:inline">a</td><td style="display:inline">b</td></tr></table>', 'ab'],
+      ['<table><tbody style="display:block"><tr><td>a</td></tr></tbody><tbody><tr><td>b</td></tr></tbody></table>', 'a\nb'],
+      // Floats, out-of-flow boxes and flex/grid items are blockified
+      ['x<span style="float:left">a</span>y', 'x\na\ny'],
+      ['x<span style="display:inline-block;float:left">a</span>y', 'x\na\ny'],
+      ['x<span style="float:left;display:table-cell">a</span>y', 'x\na\ny'],
+      ['x<span style="position:absolute">a</span>y', 'x\na\ny'],
+      ['x<span style="position:fixed">a</span>y', 'x\na\ny'],
+      ['<span style="display:flex"><i>a</i><i>b</i></span>', 'a\nb'],
+      ['<div style="display:flex">a<i>b</i>c</div>', 'a\nb\nc'],
+      ['<div style="display:grid"><i>a</i><i>b</i></div>', 'a\nb'],
+      ['<div style="display:grid">x<span style="display:inline">a</span>y</div>', 'x\na\ny'],
+      ['<div style="display:flex">x<span style="display:table-cell">a</span>y</div>', 'x\na\ny'],
+      ['<div style="display:flex">x<span style="display:contents"><i>a</i><i>b</i></span>y</div>', 'x\na\nb\ny'],
+      ['x<span style="display:inline-flex"><i>a</i><i>b</i></span>y', 'x\na\nb\ny'],
+      // Replaced elements have no text, but a block one still breaks the line
+      ['x<img style="display:block">y', 'x\ny'],
+      ['x<input style="display:block" value=v>y', 'x\ny'],
+      ['x<textarea style="display:block">t</textarea>y', 'x\ny'],
+      ['x<button style="display:block">b</button>y', 'x\nb\ny'],
+      ['x<button>b</button>y', 'xby'],
+      // UA display:none elements are shown by an author display
+      ['x<style style="display:block">.q{}</style>y', 'x\n.q{}\ny'],
+      ['x<script style="display:inline">var q<\/script>y', 'xvar qy'],
+      ['x<div hidden style="display:block">a</div>y', 'x\na\ny'],
+      // <select> lays out its options itself
+      ['x<select style="display:block"><option style="display:inline">a</option><option>b</option></select>y', 'x\na\nb\ny'],
+    ];
+    // Every mismatch in one message
+    const wrong = [];
+    for (const [html, expected] of cases) {
+      d1.innerHTML = html;
+      if (d1.innerText !== expected) {
+        wrong.push(`${html} => ${JSON.stringify(d1.innerText)}, expected ${JSON.stringify(expected)}`);
+      }
+    }
+    testing.expectEqual('', wrong.join('\n'));
+    style.remove();
   }
 </script>
 
@@ -250,6 +413,18 @@
   testing.expectEqual('B', d1.lastChild.tagName);
 </script>
 
+<script id=emptyString>
+  const div = document.createElement('div');
+  div.innerHTML = '<b>x</b>';
+  div.innerHTML = '';
+  testing.expectEqual(0, div.childNodes.length);
+
+  // In an <html> context the parser still creates <head> and <body>.
+  const html = document.createElement('html');
+  html.innerHTML = '';
+  testing.expectEqual('<head></head><body></body>', html.innerHTML);
+</script>
+
 <script id=leadingBOM>
   // A leading U+FEFF (BOM / ZWNBSP) is only stripped from a document's input
   // stream, never from a parsed fragment. innerHTML must preserve it, otherwise
@@ -265,4 +440,37 @@
   // An interior BOM is likewise preserved.
   el.innerHTML = 'x\uFEFFy';
   testing.expectEqual('x\uFEFFy', el.textContent);
+</script>
+
+<div id=slots><div id=no_slot><p>no slot</p>loose</div><div id=hidden_slot><p>slot in display:none</p></div><div id=shown_slot><p>slotted</p>text</div><div id=named_slot><p slot=missing>no such slot</p><p slot=here>named</p></div></div>
+<script id=innerTextShadowHost>
+{
+  const shadow = (id, html) => {
+    const root = document.getElementById(id).attachShadow({ mode: 'open' });
+    root.innerHTML = html;
+    return root;
+  };
+  shadow('no_slot', 'shadow only');
+  shadow('hidden_slot', "<div style='display: none'><slot></slot></div>");
+  shadow('shown_slot', '<slot></slot>');
+  shadow('named_slot', "<slot name=here></slot>");
+  // Only what a rendered slot takes; the shadow tree's own text isn't included
+  testing.expectEqual('slotted\n\ntext\n\nnamed', $('#slots').innerText);
+  testing.expectEqual('', $('#no_slot').innerText);
+}
+</script>
+
+<div id=fallback_host><b>assigned</b></div>
+<div id=fallback_empty_host></div>
+<script id=innerTextSlotFallback>
+{
+  // innerText inside the shadow tree walks the slot's own children, not what
+  // is assigned to it: its fallback, which renders only when nothing is
+  const used = $('#fallback_host').attachShadow({ mode: 'open' });
+  used.innerHTML = '<div><slot>fallback</slot></div>';
+  testing.expectEqual('', used.firstElementChild.innerText);
+  const unused = $('#fallback_empty_host').attachShadow({ mode: 'open' });
+  unused.innerHTML = '<div><slot>fallback</slot></div>';
+  testing.expectEqual('fallback', unused.firstElementChild.innerText);
+}
 </script>

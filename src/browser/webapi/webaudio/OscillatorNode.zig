@@ -21,7 +21,7 @@
 const std = @import("std");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Factory = @import("../../Factory.zig");
 
 const EventTarget = @import("../EventTarget.zig");
@@ -48,12 +48,12 @@ _proto: *AudioScheduledSourceNode,
 _frequency: *AudioParam,
 _detune: *AudioParam,
 _type: OscillatorType = .sine,
-_table: *const Wavetable,
+_table: *Wavetable,
 // holds a ref while set
 _custom: ?*PeriodicWave = null,
 _virtual_read_index: f64 = 0,
 
-pub const OscillatorType = enum {
+const OscillatorType = enum {
     sine,
     square,
     sawtooth,
@@ -138,28 +138,28 @@ fn setBasicType(self: *OscillatorNode, typ: OscillatorType) !void {
         .custom => unreachable,
     };
     self._table = try self.audioContext().basicWave(shape);
-    self.releaseCustom(self.audioContext()._page);
+    self.releaseCustom(self.audioContext()._page_group);
     self._type = typ;
 }
 
 fn setPeriodicWave(self: *OscillatorNode, wave: *PeriodicWave) void {
     wave.acquireRef();
-    self.releaseCustom(self.audioContext()._page);
+    self.releaseCustom(self.audioContext()._page_group);
     self._custom = wave;
     self._table = &wave._table;
     self._type = .custom;
 }
 
-fn releaseCustom(self: *OscillatorNode, page: *Page) void {
+fn releaseCustom(self: *OscillatorNode, group: *PageGroup) void {
     if (self._custom) |wave| {
         self._custom = null;
-        wave.releaseRef(page);
+        wave.releaseRef(group);
     }
 }
 
 // The context releases what its nodes hold when it goes away.
-pub fn deinit(self: *OscillatorNode, page: *Page) void {
-    self.releaseCustom(page);
+pub fn deinit(self: *OscillatorNode, group: *PageGroup) void {
+    self.releaseCustom(group);
 }
 
 fn getFrequency(self: *const OscillatorNode) *AudioParam {
@@ -203,9 +203,9 @@ pub fn process(self: *OscillatorNode, r: *render.Quantum, output: *Bus) !void {
     if (sample_accurate) {
         // Chrome reads the increments from the quantum's first frame even
         // when the source starts part way in.
-        index = oscillator.processARate(table, destination, index, increments[0..n]);
+        index = try oscillator.processARate(table, destination, index, increments[0..n]);
     } else {
-        index = oscillator.processKRate(table, destination, index, frequency);
+        index = try oscillator.processKRate(table, destination, index, frequency);
     }
     self._virtual_read_index = index;
 }

@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Number = @This();
 
@@ -37,7 +37,7 @@ pub fn detached(frame: *Frame) !*Number {
     return self;
 }
 
-pub fn deinit(self: *Number, _: *Page) void {
+pub fn deinit(self: *Number, _: *PageGroup) void {
     self._arena.release();
 }
 
@@ -45,12 +45,8 @@ pub fn acquireRef(self: *Number) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *Number, page: *Page) void {
-    self._rc.release(self, page);
-}
-
-pub fn getValue(self: *const Number) f32 {
-    return self._value;
+pub fn releaseRef(self: *Number, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn setValue(self: *Number, value: f32) !void {
@@ -69,5 +65,5 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const value = bridge.accessor(Number.getValue, Number.setValue, .{});
+    pub const value = bridge.fastAccessor("_value", Number.setValue);
 };

@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <script id=xhr type=module>
@@ -59,6 +60,14 @@
       testing.expectEqual('OK', req2.statusText);
       testing.expectEqual(true, req2.response instanceof Document);
       testing.expectEqual(true, req2.responseXML instanceof Document);
+
+      // a text/html response is parsed into an HTML document
+      const doc = req2.response;
+      testing.expectEqual(true, doc instanceof HTMLDocument);
+      testing.expectEqual('text/html', doc.contentType);
+      testing.expectEqual('http://127.0.0.1:9582/xhr', doc.URL);
+      testing.expectEqual('', doc.title);
+      testing.expectEqual('1234567890'.repeat(10), doc.body.textContent);
     });
   }
 </script>
@@ -77,6 +86,45 @@
       testing.expectEqual(200, req3.status);
       testing.expectEqual('OK', req3.statusText);
       testing.expectEqual({over: '9000!!!', updated_at:1765867200000}, req3.response);
+    });
+  }
+</script>
+
+<script id=xhr_invalid_content_type type=module>
+  {
+    // A malformed Content-Type does not fail the request.
+    const state = await testing.async();
+
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.onerror = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/invalid_content_type');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(4, req.readyState);
+      testing.expectEqual(200, req.status);
+      testing.expectEqual('{"over":"9000!!!"}', req.responseText);
+      testing.expectEqual('application/json, charset=utf-8', req.getResponseHeader('Content-Type'));
+    });
+  }
+</script>
+
+<script id=xhr_invalid_content_type_first_value type=module>
+  {
+    // The MIME type comes from the first of comma-joined values.
+    const state = await testing.async();
+
+    const req = new XMLHttpRequest();
+    req.responseType = 'blob';
+    req.onload = () => { state.resolve() };
+    req.onerror = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/invalid_content_type');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(200, req.status);
+      testing.expectEqual('application/json', req.response.type);
     });
   }
 </script>
@@ -162,6 +210,55 @@
   }
 </script>
 
+<script id=xhr_redirect_a_b_a type=module>
+  {
+    // A -> B -> A: the chain leaves and returns to the requesting origin, but
+    // the cross-origin hop through B must leave the response permanently
+    // CORS-tainted, so non-safelisted/non-exposed response headers (e.g.
+    // Access-Control-Allow-Origin itself, and X-Hidden) stay stripped even
+    // though the final URL matches the requesting origin, while a header
+    // listed in Access-Control-Expose-Headers (X-Secret) stays visible.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/redirect_a_b_a');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(200, req.status);
+      testing.expectEqual('http://127.0.0.1:9582/cors_expose_headers_listed', req.responseURL);
+      testing.expectEqual('s3cr3t', req.getResponseHeader('X-Secret'));
+      testing.expectEqual(null, req.getResponseHeader('X-Hidden'));
+      testing.expectEqual(null, req.getResponseHeader('Access-Control-Allow-Origin'));
+      testing.expectEqual(false, req.getAllResponseHeaders().toLowerCase().includes('access-control-allow-origin'));
+    });
+  }
+</script>
+
+<script id=xhr_cors_expose_headers type=module>
+  {
+    // Cross-origin response headers are hidden unless CORS-safelisted or
+    // listed in Access-Control-Expose-Headers.
+    const state = await testing.async();
+    const listed = new XMLHttpRequest();
+    const unlisted = new XMLHttpRequest();
+    let pending = 2;
+    const onload = () => { if (--pending === 0) state.resolve() };
+    listed.onload = onload;
+    unlisted.onload = onload;
+    listed.open('GET', 'http://localhost:9582/cors_expose_headers_listed');
+    unlisted.open('GET', 'http://localhost:9582/cors_expose_headers_unlisted');
+    listed.send();
+    unlisted.send();
+
+    await state.done(() => {
+      testing.expectEqual('s3cr3t', listed.getResponseHeader('X-Secret'));
+      testing.expectEqual(null, listed.getResponseHeader('Access-Control-Allow-Origin'));
+      testing.expectEqual(null, unlisted.getResponseHeader('X-Secret'));
+    });
+  }
+</script>
+
 <script id=xhr_404 type=module>
   {
     const state = await testing.async();
@@ -222,14 +319,22 @@
 <script id=xhr_401_challenge type=module>
   {
     const state = await testing.async();
-    const req = new XMLHttpRequest();
-    req.onload = () => { state.resolve() };
-    req.open('GET', 'http://127.0.0.1:9582/xhr/401');
-    req.send();
+    // Chrome answers the Basic challenge with a login prompt, which nothing
+    // dismisses when it's driven by puppeteer: the request never ends.
+    if (testing.IS_TEST_RUNNER) {
+      const req = new XMLHttpRequest();
+      req.onload = () => { state.resolve(req) };
+      req.open('GET', 'http://127.0.0.1:9582/xhr/401');
+      req.send();
+    } else {
+      state.resolve(null);
+    }
 
-    await state.done(() => {
-      testing.expectEqual(401, req.status);
-      testing.expectEqual('Unauthorized', req.statusText);
+    await state.done((req) => {
+      if (req) {
+        testing.expectEqual(401, req.status);
+        testing.expectEqual('Unauthorized', req.statusText);
+      }
     });
   }
 </script>
@@ -322,6 +427,153 @@
   }
 </script>
 
+<script id=xhr_abort_in_progress type=module>
+  {
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    let abortFired = false;
+    let loadFired = false;
+    let loadEndCount = 0;
+
+    req.onabort = () => { abortFired = true; };
+    req.onload = () => { loadFired = true; };
+    req.onloadend = () => {
+      loadEndCount += 1;
+      // let a (wrong) load/loadend still queue up before checking
+      setTimeout(() => state.resolve(), 10);
+    };
+    req.onprogress = () => { req.abort(); };
+
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(true, abortFired);
+      testing.expectEqual(false, loadFired);
+      testing.expectEqual(1, loadEndCount);
+      testing.expectEqual(XMLHttpRequest.UNSENT, req.readyState);
+    });
+  }
+</script>
+
+<script id=xhr_reopen_in_progress type=module>
+  {
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    let progressCount = 0;
+    let loadCount = 0;
+
+    req.onprogress = () => {
+      progressCount += 1;
+      if (progressCount === 1) {
+        // restart from inside the first request's progress
+        req.open('GET', 'http://127.0.0.1:9582/xhr');
+        req.send();
+      }
+    };
+    req.onload = () => {
+      loadCount += 1;
+      setTimeout(() => state.resolve(), 10);
+    };
+
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(2, progressCount);
+      testing.expectEqual(1, loadCount);
+      testing.expectEqual(XMLHttpRequest.DONE, req.readyState);
+      testing.expectEqual(200, req.status);
+    });
+  }
+</script>
+
+<script id=xhr_abort_events type=module>
+  {
+    // https://xhr.spec.whatwg.org/#the-abort()-method: the events of an
+    // aborted request see readyState DONE and a network error response,
+    // then readyState is UNSENT.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const events = [];
+    for (const type of ['readystatechange', 'abort', 'error', 'load', 'loadend']) {
+      req.addEventListener(type, () => events.push(`${type}${req.readyState}/${req.status}`));
+    }
+    req.onloadend = () => state.resolve();
+
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+    req.abort();
+
+    await state.done(() => {
+      testing.expectEqual('readystatechange1/0,readystatechange4/0,abort4/0,loadend4/0', events.join(','));
+      testing.expectEqual(XMLHttpRequest.UNSENT, req.readyState);
+    });
+  }
+</script>
+
+<script id=xhr_abort_not_sent>
+  {
+    // Nothing to abort: no events, and an opened request stays OPENED.
+    const req = new XMLHttpRequest();
+    const events = [];
+    for (const type of ['readystatechange', 'abort', 'loadend']) {
+      req.addEventListener(type, () => events.push(type));
+    }
+    req.abort();
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.abort();
+    testing.expectEqual('readystatechange', events.join(','));
+    testing.expectEqual(XMLHttpRequest.OPENED, req.readyState);
+  }
+</script>
+
+<script id=xhr_abort_done type=module>
+  {
+    // Aborting a finished request fires nothing and clears the response.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => state.resolve();
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+
+    await state.done(() => {
+      const events = [];
+      for (const type of ['readystatechange', 'abort', 'loadend']) {
+        req.addEventListener(type, () => events.push(type));
+      }
+      req.abort();
+      testing.expectEqual('', events.join(','));
+      testing.expectEqual(XMLHttpRequest.UNSENT, req.readyState);
+      testing.expectEqual(0, req.status);
+      testing.expectEqual('', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_abort_headers_received type=module>
+  {
+    // abort() from a HEADERS_RECEIVED listener ends the request there.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const events = [];
+    for (const type of ['readystatechange', 'abort', 'load', 'loadend']) {
+      req.addEventListener(type, () => events.push(`${type}${req.readyState}`));
+    }
+    req.addEventListener('readystatechange', () => {
+      if (req.readyState === XMLHttpRequest.HEADERS_RECEIVED) req.abort();
+    });
+    req.onloadend = () => setTimeout(() => state.resolve(), 0);
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('readystatechange1,readystatechange2,readystatechange4,abort4,loadend4', events.join(','));
+      testing.expectEqual(XMLHttpRequest.UNSENT, req.readyState);
+    });
+  }
+</script>
+
 <script id=xhr_blob_url type=module>
   {
     const state = await testing.async();
@@ -342,6 +594,296 @@
 
       // Clean up
       URL.revokeObjectURL(blobUrl);
+    });
+  }
+</script>
+
+<script id=xhr_response_text_strips_utf8_bom type=module>
+  {
+    // Decoding drops a leading UTF-8 BOM, so JSON.parse(responseText) works
+    // the same as responseType = 'json' (jQuery and axios read responseText).
+    const state = await testing.async();
+
+    const json = new TextEncoder().encode('{"ok":true}');
+    const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), json], { type: 'application/json' });
+    const blobUrl = URL.createObjectURL(blob);
+
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', blobUrl);
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('{"ok":true}', req.responseText);
+      testing.expectEqual('{"ok":true}', req.response);
+      testing.expectEqual(true, JSON.parse(req.responseText).ok);
+      URL.revokeObjectURL(blobUrl);
+    });
+  }
+</script>
+
+<script id=xhr_text_charset type=module>
+  {
+    // https://xhr.spec.whatwg.org/#text-response: the bytes are decoded with
+    // the charset of the response's Content-Type, not read as UTF-8.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.responseText);
+      testing.expectEqual('caf\u00e9', req.response);
+    });
+  }
+</script>
+
+<script id=xhr_text_shift_jis type=module>
+  {
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/shift_jis');
+    req.responseType = 'text';
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('\u3042\u65e5', req.response);
+    });
+  }
+</script>
+
+<script id=xhr_text_utf16_bom type=module>
+  {
+    // A BOM wins over the declared charset, and is not part of the text.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/utf16le_bom');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('hi', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_text_override_charset type=module>
+  {
+    // The x-user-defined charset maps bytes 0x80-0xFF to U+F780-U+F7FF, which
+    // scripts use to read binary data through responseText.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1');
+    req.overrideMimeType('text/plain; charset=x-user-defined');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\uf7e9', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_text_override_without_charset type=module>
+  {
+    // https://xhr.spec.whatwg.org/#final-charset: an override MIME type with
+    // no charset keeps the response's charset.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1');
+    req.overrideMimeType('text/plain');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_text_charset_loading type=module>
+  {
+    // Read while loading, then again once done.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const loading = [];
+    req.onreadystatechange = () => {
+      if (req.readyState === 3) loading.push(req.responseText);
+    };
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/shift_jis');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual(true, loading.length > 0);
+      for (const text of loading) {
+        testing.expectEqual(true, '\u3042\u65e5'.startsWith(text));
+      }
+      testing.expectEqual('\u3042\u65e5', req.responseText);
+      testing.expectEqual('\u3042\u65e5', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_text_charset_resend type=module>
+  {
+    // The text decoded for the first response isn't kept for the second.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    let first = null;
+    req.onload = () => {
+      if (first !== null) {
+        state.resolve();
+        return;
+      }
+      first = req.responseText;
+      req.open('GET', 'http://127.0.0.1:9582/xhr/shift_jis');
+      req.send();
+    };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', first);
+      testing.expectEqual('\u3042\u65e5', req.responseText);
+    });
+  }
+</script>
+
+<script id=xhr_document_charset type=module>
+  {
+    // https://xhr.spec.whatwg.org/#document-response: an HTML response is
+    // decoded with its Content-Type charset, not read as UTF-8.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1.html');
+    req.responseType = 'document';
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.response.querySelector('p').textContent);
+      testing.expectEqual('windows-1252', req.response.characterSet);
+    });
+  }
+</script>
+
+<script id=xhr_document_meta_charset type=module>
+  {
+    // Without a Content-Type charset, a <meta> charset decides.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1_meta.html');
+    req.responseType = 'document';
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.response.querySelector('p').textContent);
+      testing.expectEqual('windows-1252', req.response.characterSet);
+    });
+  }
+</script>
+
+<script id=xhr_response_xml_declaration type=module>
+  {
+    // An XML response is decoded with the encoding its XML declaration names.
+    // Read as UTF-8 it is not well-formed, and responseXML was null.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1.xml');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.responseXML.documentElement.textContent);
+    });
+  }
+</script>
+
+<script id=xhr_response_xml_charset type=module>
+  {
+    // The Content-Type charset wins for XML too.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1_header.xml');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.responseXML.documentElement.textContent);
+    });
+  }
+</script>
+
+<script id=xhr_document_bom type=module>
+  {
+    // A BOM wins over the Content-Type charset, and the document reports
+    // the encoding it names.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/utf8_bom.html');
+    req.responseType = 'document';
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.response.querySelector('p').textContent);
+      testing.expectEqual('UTF-8', req.response.characterSet);
+    });
+  }
+</script>
+
+<script id=xhr_document_override_keeps_charset type=module>
+  {
+    // https://xhr.spec.whatwg.org/#final-charset: an override MIME type
+    // without a charset keeps the response's charset.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1.html');
+    req.overrideMimeType('text/html');
+    req.responseType = 'document';
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.response.querySelector('p').textContent);
+      testing.expectEqual('windows-1252', req.response.characterSet);
+    });
+  }
+</script>
+
+<script id=xhr_response_xml_override_keeps_charset type=module>
+  {
+    // Same for responseXML: the Content-Type charset still decodes it.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1_header.xml');
+    req.overrideMimeType('application/xml');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('caf\u00e9', req.responseXML.documentElement.textContent);
+    });
+  }
+</script>
+
+<script id=xhr_response_text_override_bogus_charset type=module>
+  {
+    // An override charset that names no encoding still replaces the
+    // response's: the final charset is null and the body reads as UTF-8.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    req.onload = () => { state.resolve() };
+    req.open('GET', 'http://127.0.0.1:9582/xhr/latin1.html');
+    req.overrideMimeType('text/plain;charset=342');
+    req.send();
+
+    await state.done(() => {
+      testing.expectEqual('<p>caf\ufffd</p>', req.responseText);
     });
   }
 </script>
@@ -577,6 +1119,263 @@
   }
 </script>
 
+<script>
+  // Records every upload event, plus the XHR's own readyState changes and
+  // terminal events, into one ordered log.
+  function recordUploadEvents(req, log) {
+    for (const type of ['loadstart', 'progress', 'load', 'error', 'abort', 'timeout', 'loadend']) {
+      req.upload.addEventListener(type, (e) => {
+        log.push(`upload.${type} ${e.loaded}/${e.total} ${e.lengthComputable}`);
+      });
+    }
+    req.onreadystatechange = () => log.push(`readystatechange ${req.readyState}`);
+    for (const type of ['load', 'error', 'abort']) {
+      req.addEventListener(type, () => log.push(type));
+    }
+  }
+</script>
+
+<script id=xhr_upload_events type=module>
+  {
+    // https://xhr.spec.whatwg.org/#the-send()-method: loadstart is fired on
+    // the upload object from send() itself; progress, load and loadend once
+    // the request body has been transmitted, before the response headers.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const log = [];
+    recordUploadEvents(req, log);
+    // The response isn't processed yet.
+    req.upload.addEventListener('load', () => log.push(`status ${req.status}`));
+    req.addEventListener('loadend', () => state.resolve());
+
+    req.open('POST', 'http://127.0.0.1:9582/xhr');
+    req.send('x'.repeat(1000));
+    log.push('send returned');
+
+    await state.done(() => {
+      testing.expectEqual([
+        'readystatechange 1',
+        'upload.loadstart 0/1000 true',
+        'send returned',
+        'upload.progress 1000/1000 true',
+        'upload.load 1000/1000 true',
+        'status 0',
+        'upload.loadend 1000/1000 true',
+        'readystatechange 2',
+        'readystatechange 3',
+        'readystatechange 4',
+        'load',
+      ], log);
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_blob type=module>
+  {
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const log = [];
+    req.upload.onprogress = (e) => log.push(`${e.loaded}/${e.total}`);
+    req.upload.onload = () => log.push('load');
+    req.onloadend = () => state.resolve();
+
+    req.open('PUT', 'http://127.0.0.1:9582/xhr');
+    req.send(new Blob(['x'.repeat(1000)]));
+
+    await state.done(() => {
+      testing.expectEqual(['1000/1000', 'load'], log);
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_not_fired type=module>
+  {
+    // No upload events without a request body (GET, or no body), for a
+    // listener added after send() (the "upload listener flag" is computed at
+    // send() time), or for a synchronous request.
+    const state = await testing.async();
+    const fired = [];
+    const listen = (req, name) => {
+      for (const type of ['loadstart', 'progress', 'load', 'loadend']) {
+        req.upload.addEventListener(type, () => fired.push(`${name}: ${type}`));
+      }
+    };
+    let pending = 3;
+    const async_req = () => {
+      const req = new XMLHttpRequest();
+      req.onloadend = () => { if (--pending === 0) state.resolve(); };
+      return req;
+    };
+
+    const get = async_req();
+    listen(get, 'get');
+    get.open('GET', 'http://127.0.0.1:9582/xhr');
+    get.send('ignored');
+
+    const no_body = async_req();
+    listen(no_body, 'no body');
+    no_body.open('POST', 'http://127.0.0.1:9582/xhr');
+    no_body.send();
+
+    const late = async_req();
+    late.open('POST', 'http://127.0.0.1:9582/xhr');
+    late.send('foo');
+    listen(late, 'late');
+
+    const sync = new XMLHttpRequest();
+    listen(sync, 'sync');
+    sync.open('POST', 'http://127.0.0.1:9582/xhr', false);
+    sync.send('foo');
+
+    await state.done(() => {
+      testing.expectEqual([], fired);
+      testing.expectEqual(200, sync.status);
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_abort type=module>
+  {
+    // https://xhr.spec.whatwg.org/#request-error-steps: an unfinished upload
+    // gets abort and loadend (0/0) before the XHR itself does.
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const log = [];
+    recordUploadEvents(req, log);
+    req.addEventListener('loadend', () => state.resolve());
+
+    req.open('POST', 'http://127.0.0.1:9582/xhr');
+    req.send('foo');
+    req.abort();
+
+    await state.done(() => {
+      testing.expectEqual([
+        'upload.loadstart 0/3 true',
+        'upload.abort 0/0 false',
+        'upload.loadend 0/0 false',
+        'abort',
+      ], log.filter((l) => !l.startsWith('readystatechange')));
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_abort_in_handler type=module>
+  {
+    // abort() from an upload handler: from loadstart, the request is never
+    // made; from load, the response is never processed.
+    const state = await testing.async();
+    let pending = 2;
+    const run = (abort_on) => {
+      const req = new XMLHttpRequest();
+      const log = [];
+      recordUploadEvents(req, log);
+      req.upload.addEventListener(abort_on, () => req.abort());
+      // Long enough for an un-cancelled request to deliver its response.
+      req.addEventListener('loadend', () => setTimeout(() => {
+        if (--pending === 0) state.resolve();
+      }, 50));
+      req.open('POST', 'http://127.0.0.1:9582/xhr');
+      req.send('foo');
+      return log;
+    };
+    const from_loadstart = run('loadstart');
+    const from_load = run('load');
+
+    await state.done(() => {
+      testing.expectEqual([
+        'upload.loadstart 0/3 true',
+        'upload.abort 0/0 false',
+        'upload.loadend 0/0 false',
+        'abort',
+      ], from_loadstart.filter((l) => !l.startsWith('readystatechange')));
+      testing.expectEqual([
+        'upload.loadstart 0/3 true',
+        'upload.progress 3/3 true',
+        'upload.load 3/3 true',
+        'abort',
+        'upload.loadend 3/3 true',
+      ], from_load.filter((l) => !l.startsWith('readystatechange')));
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_resend_in_handler type=module>
+  {
+    // open() + send() from the upload loadstart handler: the inner send()
+    // makes the request, so the outer one must not make a second. Two
+    // transfers would deliver two responses (two 'load'), and abort() could
+    // only ever reach the last one.
+    const state = await testing.async();
+    let pending = 2;
+    const run = (abort_after_send) => {
+      const req = new XMLHttpRequest();
+      const log = [];
+      recordUploadEvents(req, log);
+      let resent = false;
+      req.upload.addEventListener('loadstart', () => {
+        if (resent) return;
+        resent = true;
+        req.open('POST', 'http://127.0.0.1:9582/xhr');
+        req.send('bar!');
+      });
+      // Long enough for a second transfer to deliver its response.
+      req.addEventListener('loadend', () => setTimeout(() => {
+        if (--pending === 0) state.resolve();
+      }, 50));
+      req.open('POST', 'http://127.0.0.1:9582/xhr');
+      req.send('foo');
+      if (abort_after_send) req.abort();
+      return log;
+    };
+    const completed = run(false);
+    const aborted = run(true);
+
+    await state.done(() => {
+      testing.expectEqual([
+        'upload.loadstart 0/3 true',
+        'upload.loadstart 0/4 true',
+        'upload.progress 4/4 true',
+        'upload.load 4/4 true',
+        'upload.loadend 4/4 true',
+        'load',
+      ], completed.filter((l) => !l.startsWith('readystatechange')));
+      // abort() reaches the only request there is: nothing completes later.
+      testing.expectEqual([
+        'upload.loadstart 0/3 true',
+        'upload.loadstart 0/4 true',
+        'upload.abort 0/0 false',
+        'upload.loadend 0/0 false',
+        'abort',
+      ], aborted.filter((l) => !l.startsWith('readystatechange')));
+    });
+  }
+</script>
+
+<script id=xhr_upload_events_network_error type=module>
+  {
+    const state = await testing.async();
+    const req = new XMLHttpRequest();
+    const log = [];
+    recordUploadEvents(req, log);
+    req.addEventListener('loadend', () => state.resolve());
+
+    // Nothing listens on port 65534: a network error, not an HTTP one.
+    req.open('POST', 'http://127.0.0.1:65534/');
+    req.send('foo');
+
+    await state.done(() => {
+      testing.expectEqual([
+        'readystatechange 1',
+        'upload.loadstart 0/3 true',
+        'readystatechange 4',
+        'upload.error 0/0 false',
+        'upload.loadend 0/0 false',
+        'error',
+      ], log);
+    });
+  }
+</script>
+
 <script id=xhr_send_flag type=module>
   {
     // Per spec, calling send() while a request is already in flight throws
@@ -635,10 +1434,13 @@
       }
       testing.expectEqual('fr', got['accept-language']);
       testing.expectEqual('a, b', got['x-multi']);
-      testing.expectEqual(true, got['user-agent'].includes('Lightpanda'));
-      testing.expectEqual(false, got['user-agent'].includes('Mozilla'));
-      testing.expectEqual(true, got['sec-ch-ua'].includes('Lightpanda'));
-      testing.expectEqual(false, got['sec-ch-ua'].includes('Chromium'));
+      if (testing.IS_TEST_RUNNER) {
+        // our own User-Agent and Sec-Ch-Ua win over the authored ones
+        testing.expectEqual(true, got['user-agent'].includes('Lightpanda'));
+        testing.expectEqual(false, got['user-agent'].includes('Mozilla'));
+        testing.expectEqual(true, got['sec-ch-ua'].includes('Lightpanda'));
+        testing.expectEqual(false, got['sec-ch-ua'].includes('Chromium'));
+      }
       testing.expectEqual(false, (got['cookie'] ?? '').includes('injected'));
       testing.expectEqual(undefined, got['proxy-test']);
       testing.expectEqual(undefined, got['sec-test']);
@@ -684,8 +1486,8 @@ handler runs, abort() cancels the re-send and no load is delivered.
       }, 0);
     };
 
-    // Nothing listens on port 1: a network error, not an HTTP one.
-    req.open('GET', 'http://127.0.0.1:1/');
+    // Nothing listens on port 65534: a network error, not an HTTP one.
+    req.open('GET', 'http://127.0.0.1:65534/');
     req.send();
 
     await state.done(() => {
@@ -724,8 +1526,7 @@ handler runs, abort() cancels the re-send and no load is delivered.
 <script id=xhr_blob_type type=module>
   {
     // The blob's type is the final MIME type with its parameters, not the
-    // essence Mime.zig keeps. The spec re-serializes it ("text/html;charset=utf-8");
-    // we report the header text as-is, lowercased by Blob.
+    // essence Mime.zig keeps, re-serialized ("text/html;charset=utf-8").
     const state = await testing.async();
 
     const blobType = (path, override) => new Promise((resolve) => {
@@ -748,11 +1549,13 @@ handler runs, abort() cancels the re-send and no load is delivered.
     ]).then((t) => { types = t; state.resolve() });
 
     await state.done(() => {
-      testing.expectEqual('text/html; charset=utf-8', types[0]);
+      testing.diverges('Chrome drops the MIME type parameters', () => {
+        testing.expectEqual('text/html;charset=utf-8', types[0]);
+        // overrideMimeType() wins over the response's own Content-Type.
+        testing.expectEqual('text/plain;charset=iso-8859-1', types[2]);
+      });
       // Absent a Content-Type, "get a response MIME type" yields text/xml.
       testing.expectEqual('text/xml', types[1]);
-      // overrideMimeType() wins over the response's own Content-Type.
-      testing.expectEqual('text/plain;charset=iso-8859-1', types[2]);
       // An unparseable override is application/octet-stream.
       testing.expectEqual('application/octet-stream', types[3]);
     });
@@ -860,5 +1663,199 @@ handler runs, abort() cancels the re-send and no load is delivered.
     testing.expectEqual(200, req.status);
     testing.expectEqual('text/html; charset=utf-8', req.getResponseHeader('Content-Type'));
     testing.expectEqual('content-length: 100\r\ncontent-type: text/html; charset=utf-8\r\n', req.getAllResponseHeaders());
+  }
+</script>
+
+<script id=abort_while_preflighting>
+  {
+    // A cross-origin XHR with an authored header waits on its CORS preflight.
+    // abort() fires `abort` synchronously, and a sync XHR in that handler
+    // pumps the network, resolving the preflight.
+    const a = new XMLHttpRequest();
+    a.open('GET', 'http://localhost:9582/echo_headers');
+    a.setRequestHeader('x-hop', '1');
+    a.send();
+
+    let sync_status = 0;
+    a.onabort = () => {
+      const s = new XMLHttpRequest();
+      s.open('GET', 'http://127.0.0.1:9582/xhr/slow', false);
+      s.send();
+      sync_status = s.status;
+    };
+    a.abort();
+    testing.expectEqual(200, sync_status);
+  }
+</script>
+
+<script id=reopen_while_preflighting>
+  {
+    // open() terminates the in-flight request without firing any event.
+    const a = new XMLHttpRequest();
+    a.open('GET', 'http://localhost:9582/echo_headers');
+    a.setRequestHeader('x-hop', '1');
+    a.send();
+
+    const events = [];
+    for (const type of ['abort', 'error', 'loadend']) {
+      a.addEventListener(type, () => events.push(type));
+    }
+    a.onreadystatechange = () => events.push('readystatechange ' + a.readyState);
+    a.open('GET', 'http://127.0.0.1:9582/xhr');
+    testing.expectEqual([], events);
+    testing.expectEqual(1, a.readyState);
+  }
+</script>
+
+<script id=xhr_status_999 type=module>
+  {
+    // Any three-digit status reaches the page, as in Chrome and Firefox.
+    const state = await testing.async();
+    const result = await new Promise((resolve) => {
+      const req = new XMLHttpRequest();
+      req.onloadend = () => resolve(req.status + '|' + req.statusText + '|' + req.responseText);
+      req.open('GET', 'http://127.0.0.1:9582/raw/status_999');
+      req.send();
+    });
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('999|Request denied|denied', result);
+    });
+  }
+</script>
+
+<script id=xhr_bad_chunk type=module>
+  {
+    // A malformed chunked body is a network error, not a load.
+    const state = await testing.async();
+    const result = await new Promise((resolve) => {
+      const req = new XMLHttpRequest();
+      const events = [];
+      req.onload = () => events.push('load');
+      req.onerror = () => events.push('error');
+      req.onloadend = () => resolve(events.join(',') + '|' + req.status + '|' + req.responseText);
+      req.open('GET', 'http://127.0.0.1:9582/raw/bad_chunk');
+      req.send();
+    });
+
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('error|0|', result);
+    });
+  }
+</script>
+
+<script id=xhr_loadstart_from_send type=module>
+  {
+    // https://xhr.spec.whatwg.org/#the-send()-method: an async request fires
+    // loadstart from send() itself, before anything is fetched. So a request
+    // aborted right after send() has had its loadstart, and one left to
+    // finish fires it before readystatechange 2.
+    const state = await testing.async();
+    const watch = (req, log) => {
+      for (const type of ['loadstart', 'abort', 'error', 'load', 'loadend']) {
+        req.addEventListener(type, (e) => log.push(type === 'loadstart' ? `loadstart ${e.loaded}/${e.total} ${e.lengthComputable}` : type));
+      }
+      req.onreadystatechange = () => log.push(`readystatechange ${req.readyState}`);
+    };
+
+    const aborted = [];
+    const a = new XMLHttpRequest();
+    watch(a, aborted);
+    a.open('GET', 'http://127.0.0.1:9582/xhr');
+    a.send();
+    aborted.push('send returned');
+    a.abort();
+
+    const finished = [];
+    const b = new XMLHttpRequest();
+    watch(b, finished);
+    b.addEventListener('loadend', () => state.resolve());
+    b.open('GET', 'http://127.0.0.1:9582/xhr');
+    b.send();
+    finished.push('send returned');
+
+    await state.done(() => {
+      testing.expectEqual([
+        'readystatechange 1',
+        'loadstart 0/0 false',
+        'send returned',
+        'readystatechange 4',
+        'abort',
+        'loadend',
+      ], aborted);
+      testing.expectEqual([
+        'readystatechange 1',
+        'loadstart 0/0 false',
+        'send returned',
+        'readystatechange 2',
+        'readystatechange 3',
+        'readystatechange 4',
+        'load',
+        'loadend',
+      ], finished);
+    });
+  }
+</script>
+
+<script id=xhr_loadstart_abort_from_handler type=module>
+  {
+    // abort() from the loadstart handler: nothing is fetched, and the
+    // request ends with abort and loadend.
+    const state = await testing.async();
+    const log = [];
+    const req = new XMLHttpRequest();
+    req.onloadstart = () => { log.push('loadstart'); req.abort(); };
+    req.onabort = () => log.push('abort');
+    req.onload = () => log.push('load');
+    req.onloadend = () => log.push('loadend');
+    req.open('GET', 'http://127.0.0.1:9582/xhr');
+    req.send();
+    log.push(`send returned ${req.readyState}`);
+    setTimeout(() => state.resolve(), 100);
+
+    await state.done(() => {
+      testing.expectEqual(['loadstart', 'abort', 'loadend', 'send returned 0'], log);
+    });
+  }
+</script>
+
+<script id=xhr_loadstart_ends_the_send type=module>
+  {
+    // A loadstart listener that calls abort() or open() ends that send(): the
+    // upload's loadstart isn't fired for it. One that calls open() and send()
+    // again leaves the events to the new send(). As in Chrome.
+    const run = (action) => new Promise((resolve) => {
+      const log = [];
+      const req = new XMLHttpRequest();
+      req.upload.addEventListener('loadstart', () => log.push('upload.loadstart'));
+      req.addEventListener('loadend', () => log.push('loadend'));
+      let first = true;
+      req.addEventListener('loadstart', () => {
+        log.push('loadstart');
+        if (!first) return;
+        first = false;
+        if (action === 'abort') req.abort();
+        if (action === 'open') req.open('POST', 'http://127.0.0.1:9582/xhr');
+        if (action === 'open+send') {
+          req.open('POST', 'http://127.0.0.1:9582/xhr');
+          req.send('again');
+        }
+      });
+      req.open('POST', 'http://127.0.0.1:9582/xhr');
+      req.send('body');
+      log.push(`send returned ${req.readyState}`);
+      setTimeout(() => resolve(log), 200);
+    });
+    const state = await testing.async();
+    const results = { abort: await run('abort'), open: await run('open'), open_send: await run('open+send') };
+    state.resolve();
+
+    await state.done(() => {
+      testing.expectEqual(['loadstart', 'loadend', 'send returned 0'], results.abort);
+      testing.expectEqual(['loadstart', 'send returned 1'], results.open);
+      testing.expectEqual(['loadstart', 'loadstart', 'upload.loadstart', 'send returned 1', 'loadend'], results.open_send);
+    });
   }
 </script>

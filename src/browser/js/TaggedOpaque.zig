@@ -22,6 +22,8 @@ const js = @import("js.zig");
 
 const reflect = @import("../reflect.zig");
 const Factory = @import("../Factory.zig");
+const Node = @import("../webapi/Node.zig");
+const EventTarget = @import("../webapi/EventTarget.zig");
 
 const v8 = js.v8;
 const bridge = js.bridge;
@@ -84,13 +86,13 @@ const Allocator = std.mem.Allocator;
 // That answers the "is it a T" question. But we need to actually turn it into
 // T (e.g. the HTMLElement into a Node). This is simple pointer math since our
 // Factory allocates the whole chain in one block. We store the base address
-// (e.g. the address of the EventTarget) and know the offset between that and
-// the target (e.g. the Node). Factory.chainOffsetOf is used throughout the code
+// (e.g. the address of the Node) and know the offset between that and the
+// target (e.g. the Element). Factory.chainOffsetOf is used throughout the code
 // for this purpose.
 const TaggedOpaque = @This();
 
-// Address of the start of the instance's prototype chain allocation (where
-// the root prototype lives), e.g. the address of EventTarget for an Anchor.
+// Address of the start of the instance's prototype chain allocation, e.g. the
+// address of the Node for an Anchor.
 base: usize,
 
 // The instance's most specific type, as a rank (see above).
@@ -108,7 +110,7 @@ pub fn init(comptime T: type, value: *T) TaggedOpaque {
 
 // Reverses the mapZigInstanceToJs, making sure that our TaggedOpaque
 // contains a ptr to the correct type.
-pub fn fromJS(comptime R: type, js_obj_handle: *const v8.Object) !R {
+pub fn fromJS(comptime R: type, isolate: *v8.Isolate, js_obj_handle: *const v8.Object) !R {
     const ti = @typeInfo(R);
     if (ti != .pointer) {
         @compileError("non-pointer Zig parameter type: " ++ @typeName(R));
@@ -124,7 +126,7 @@ pub fn fromJS(comptime R: type, js_obj_handle: *const v8.Object) !R {
         return @constCast(@as(*const T, &.{}));
     }
 
-    const tao = fromObject(js_obj_handle) orelse return error.InvalidArgument;
+    const tao = fromObject(isolate, js_obj_handle) orelse return error.InvalidArgument;
     return tao.as(T) orelse error.InvalidArgument;
 }
 
@@ -169,7 +171,16 @@ pub fn store(self: TaggedOpaque, js_obj_handle: *const v8.Object, arena: Allocat
 }
 
 // Read the tag back from a JS object. Null if it isn't one of ours.
-pub fn fromObject(js_obj_handle: *const v8.Object) ?TaggedOpaque {
+pub fn fromObject(isolate: *v8.Isolate, js_obj_handle: *const v8.Object) ?TaggedOpaque {
+    if (v8.v8__Object__InternalFieldCount(js_obj_handle) == 0) {
+        return null;
+    }
+    const ptr = v8.v8__Object__GetAlignedPointerFromInternalField__Isolate(js_obj_handle, isolate, 0) orelse return null;
+    return decode(@intFromPtr(ptr));
+}
+
+// fromObject for the few callers that have no isolate at hand.
+pub fn fromObjectNoIsolate(js_obj_handle: *const v8.Object) ?TaggedOpaque {
     if (v8.v8__Object__InternalFieldCount(js_obj_handle) == 0) {
         return null;
     }
@@ -210,6 +221,12 @@ pub fn is(self: TaggedOpaque, comptime T: type) bool {
 pub fn as(self: TaggedOpaque, comptime T: type) ?*T {
     if (self.is(T) == false) {
         return null;
+    }
+    if (comptime T == EventTarget) {
+        if (self.is(Node)) {
+            // Node is optimized with EventTarget embedded into it.
+            return @ptrFromInt(self.base + comptime Factory.chainOffsetOf(Node, EventTarget));
+        }
     }
     return @ptrFromInt(self.base + comptime Factory.chainOffsetOf(T, T));
 }
@@ -342,8 +359,6 @@ test "TaggedOpaque: expanded form" {
 }
 
 test "TaggedOpaque: as" {
-    const EventTarget = @import("../webapi/EventTarget.zig");
-    const Node = @import("../webapi/Node.zig");
     const Element = @import("../webapi/Element.zig");
     const Document = @import("../webapi/Document.zig");
     const Html = Element.Html;

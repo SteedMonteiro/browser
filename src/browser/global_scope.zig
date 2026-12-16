@@ -33,6 +33,7 @@ const WorkerGlobalScope = @import("webapi/WorkerGlobalScope.zig");
 const JS = @import("js/js.zig");
 const Frame = @import("Frame.zig");
 const Session = @import("Session.zig");
+const PageStatus = @import("PageStatus.zig");
 const referrer = @import("referrer.zig");
 const EventManagerBase = @import("EventManagerBase.zig");
 
@@ -52,6 +53,13 @@ pub const GlobalScope = union(enum) {
     pub fn getJs(self: GlobalScope) *lp.js.Context {
         return switch (self) {
             inline else => |g| g.js,
+        };
+    }
+
+    fn isTopLevel(self: GlobalScope) bool {
+        return switch (self) {
+            .frame => |f| f.parent == null,
+            .worker => false,
         };
     }
 
@@ -109,11 +117,21 @@ pub const GlobalScope = union(enum) {
     }
 
     // HTML "report an exception": fires the global's "error" event (and its
-    // onerror handler) for an exception no script caught.
+    // onerror handler) for an exception no script caught. Without a throw
+    // site, the location comes from the value (see Window.reportError).
     pub fn reportError(self: GlobalScope, err: JS.Value) !void {
         return switch (self) {
             .frame => |frame| frame.window.reportError(err, frame),
             .worker => |worker| worker.reportError(err),
+        };
+    }
+
+    // Like reportError, with the message captured where the exception was
+    // thrown (see JS.TryCatch.thrown).
+    pub fn reportException(self: GlobalScope, thrown: JS.Thrown) !void {
+        return switch (self) {
+            .frame => |frame| frame.window.reportException(thrown, frame),
+            .worker => |worker| worker.reportException(thrown),
         };
     }
 
@@ -127,7 +145,7 @@ pub const GlobalScope = union(enum) {
     pub fn referrerPolicy(self: GlobalScope) referrer.Policy {
         return switch (self) {
             .frame => |frame| frame.referrer_policy,
-            .worker => |worker| worker._frame.referrer_policy,
+            .worker => |worker| if (worker._frame.get()) |frame| frame.referrer_policy else .default,
         };
     }
 
@@ -148,6 +166,30 @@ pub const GlobalScope = union(enum) {
         return switch (self) {
             inline else => |g| g.newRequest(req),
         };
+    }
+
+    pub const TaskScope = JS.Attribution.Scope;
+
+    // A new Attribution task for a request this global is making.
+    pub fn beginRequestTask(self: GlobalScope, request_url: []const u8, resource_type: HttpClient.Request.ResourceType) JS.Attribution.Tag {
+        const attribution = self.getJs().attribution;
+        return attribution.begin(.request, .{
+            .label = request_url,
+            .detail = resource_type.string(),
+            // Only a top-level navigation starts new work. An iframe's
+            // document belongs to the work that inserted or navigated it.
+            .root = resource_type == .document and self.isTopLevel(),
+        });
+    }
+
+    pub fn settle(self: GlobalScope) *JS.Attribution.Settle {
+        return switch (self) {
+            inline else => |g| &g.page.settle,
+        };
+    }
+
+    pub fn enterTask(self: GlobalScope, task: ?JS.Attribution.Tag) TaskScope {
+        return self.getJs().attribution.enter(task);
     }
 
     pub fn getBroadcastChannels(self: GlobalScope) *std.DoublyLinkedList {
@@ -179,7 +221,13 @@ pub const GlobalScope = union(enum) {
     // The Page-level blob: URL store, shared by every global on the page.
     pub fn blobUrls(self: GlobalScope) *const Blob.UrlMap {
         return switch (self) {
-            inline else => |g| &g.page.blob_urls,
+            inline else => |g| &g.page.group.blob_urls,
+        };
+    }
+
+    pub fn pageStatus(self: GlobalScope) *PageStatus {
+        return switch (self) {
+            inline else => |g| &g.page.status,
         };
     }
 
@@ -202,17 +250,24 @@ pub const GlobalScope = union(enum) {
                 .parent = if (frame.parent) |p| &p._http_owner else null,
                 .frame_id = frame._frame_id,
                 .document_frame_id = frame._frame_id,
+                .root_frame_id = frame.page.frame._frame_id,
                 .loader_id = frame._loader_id,
                 .log_page = &frame.page.log_context,
             },
-            .worker => |worker| .{
-                .scope = self,
-                .url = null,
-                .parent = &worker._frame._http_owner,
-                .frame_id = worker._frame_id,
-                .document_frame_id = worker._frame._frame_id,
-                .loader_id = worker._loader_id,
-                .log_page = &worker.page.log_context,
+            .worker => |worker| blk: {
+                // For WorkerGlobalScope.init, which the creating frame calls.
+                const creator = worker._frame.get().?;
+                break :blk .{
+                    .scope = self,
+                    .url = null,
+                    .parent = &creator._http_owner,
+                    .frame_id = worker._frame_id,
+                    .document_frame_id = worker._document_frame_id,
+                    .root_frame_id = worker.page.frame._frame_id,
+                    .loader_id = worker._loader_id,
+                    .log_page = &worker.page.log_context,
+                    .block_all = creator._http_owner.block_all,
+                };
             },
         };
     }

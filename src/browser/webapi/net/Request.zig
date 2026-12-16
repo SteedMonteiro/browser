@@ -20,19 +20,19 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const http = @import("../../../network/http.zig");
+const CorsGate = @import("../../../network/CorsGate.zig");
 
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const js = @import("../../js/js.zig");
 const referrer = @import("../../referrer.zig");
 
 const URL = @import("../URL.zig");
-const Blob = @import("../Blob.zig");
 const AbortSignal = @import("../AbortSignal.zig");
 const ReadableStream = @import("../streams/ReadableStream.zig");
 
 const Headers = @import("Headers.zig");
-const FormData = @import("FormData.zig");
 const body_init = @import("body_init.zig");
+const body_consume = @import("body_consume.zig");
 const TextDecoderStream = @import("../encoding/TextDecoderStream.zig");
 
 const Execution = js.Execution;
@@ -43,9 +43,12 @@ const Request = @This();
 _rc: lp.RC = .{},
 _url: [:0]const u8,
 _method: http.Method,
+// Set when the method isn't normalized: Fetch only uppercases DELETE, GET,
+// HEAD, OPTIONS, POST and PUT, so "patch" stays "patch".
+_method_name: ?[]const u8 = null,
 _headers: ?*Headers,
 _body: ?[]const u8,
-_body_stream: ?*ReadableStream = null, // drained into `_body` on first use.
+_body_stream: ?*ReadableStream = null, // drained into `_body` by clone() and fetch()
 _body_view: ?*ReadableStream = null, // lazily-created, exposed via the `body` getter
 _arena: *lp.Arena,
 _cache: Cache,
@@ -78,7 +81,7 @@ pub const InitOpts = struct {
     signal: ?*AbortSignal = null,
 };
 
-pub const ReferrerValue = union(enum) {
+const ReferrerValue = union(enum) {
     client,
     none,
     url: [:0]const u8,
@@ -134,11 +137,12 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         }
     }
 
-    const method = if (opts.method) |m|
-        try parseMethod(m)
-    else switch (input) {
-        .url => .GET,
-        .request => |r| r._method,
+    const method: http.Method, const method_name: ?[]const u8 = if (opts.method) |m| blk: {
+        const parsed = try parseMethod(m);
+        break :blk .{ parsed, if (isNormalizedMethod(parsed)) null else try arena.dupe(u8, m) };
+    } else switch (input) {
+        .url => .{ .GET, null },
+        .request => |r| .{ r._method, if (r._method_name) |n| try arena.dupe(u8, n) else null },
     };
 
     // Absent init members inherit from the input Request.
@@ -151,6 +155,12 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         .url => .cors,
         .request => |r| if (r._mode == .navigate and opts_ != null) .@"same-origin" else r._mode,
     };
+    // https://fetch.spec.whatwg.org/#dom-request
+    if (mode == .@"no-cors" and !CorsGate.isSafelistedMethod(method)) {
+        return switch (method) {
+            inline else => |m| exec.js.typeError("'" ++ @tagName(m) ++ "' is unsupported in no-cors mode"),
+        };
+    }
     const cache: Cache = opts.cache orelse switch (input) {
         .url => .default,
         .request => |r| r._cache,
@@ -206,6 +216,10 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         },
     };
 
+    if ((body != null or body_stream != null) and (method == .GET or method == .HEAD)) {
+        return exec.js.typeError("Request with GET/HEAD method cannot have body");
+    }
+
     const signal = if (opts.signal) |s|
         s
     else switch (input) {
@@ -241,6 +255,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         ._url = url,
         ._arena = arena,
         ._method = method,
+        ._method_name = method_name,
         ._headers = headers,
         ._cache = cache,
         ._credentials = credentials,
@@ -257,12 +272,12 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
     return self;
 }
 
-pub fn deinit(self: *Request, _: *Page) void {
+pub fn deinit(self: *Request, _: *PageGroup) void {
     self._arena.release();
 }
 
-pub fn releaseRef(self: *Request, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Request, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *Request) void {
@@ -283,12 +298,19 @@ fn parseMethod(method: []const u8) !http.Method {
     return method_lookup.get(method) orelse return error.TypeError;
 }
 
+fn isNormalizedMethod(method: http.Method) bool {
+    return switch (method) {
+        .GET, .POST, .DELETE, .PUT, .HEAD, .OPTIONS => true,
+        .PATCH, .PROPFIND => false,
+    };
+}
+
 pub fn getUrl(self: *const Request) []const u8 {
     return self._url;
 }
 
 pub fn getMethod(self: *const Request) []const u8 {
-    return @tagName(self._method);
+    return self._method_name orelse @tagName(self._method);
 }
 
 fn getCache(self: *const Request) []const u8 {
@@ -336,11 +358,11 @@ fn getBodyUsed(self: *const Request) bool {
     return self._body_used;
 }
 
-pub fn bodyBytes(self: *Request) !?[]const u8 {
+pub fn bodyBytes(self: *Request, comptime chunks: ReadableStream.BodyChunks) !?[]const u8 {
     if (self._body) |body| {
         return body;
     } else if (self._body_stream) |stream| {
-        self._body = try stream.collectBodyBytes(self._arena.allocator());
+        self._body = try stream.collectBodyBytes(self._arena.allocator(), chunks);
         self._body_stream = null;
         // `body` keeps returning the original stream once it's drained.
         if (self._body_view == null) {
@@ -367,23 +389,15 @@ fn lockStream(stream: *ReadableStream, exec: *const Execution) !void {
     stream._disturbed = true;
 }
 
-// Marks a present body consumed and returns it
+// Marks a byte body consumed and returns it. A stream body is read by consumeAs.
 fn consume(self: *Request, exec: *const Execution) ![]const u8 {
-    const local = exec.js.local.?;
-    if (self._body == null and self._body_stream == null) {
-        return "";
-    }
-
-    try self.checkUnusable(local);
-    const body = self.bodyBytes() catch |err| switch (err) {
-        error.TypeError => return local.typeError("Failed to read ReadableStream body"),
-        else => return err,
-    };
+    const body = self._body orelse return "";
+    try self.checkUnusable(exec.js.local.?);
     self._body_used = true;
     if (self._body_view) |stream| {
         try lockStream(stream, exec);
     }
-    return body orelse "";
+    return body;
 }
 
 // https://fetch.spec.whatwg.org/#dom-body-body
@@ -404,7 +418,8 @@ pub fn getBody(self: *Request, exec: *const Execution) !?*ReadableStream {
     }
 
     // This creates a new ReadableStream for the other types of body.
-    const body = try self.bodyBytes() orelse return null;
+    // Not a stream (handled above), so `chunks` doesn't apply.
+    const body = try self.bodyBytes(.uint8array) orelse return null;
     const stream = blk: {
         if (body.len == 0) {
             const stream = try ReadableStream.init(null, null, exec);
@@ -421,7 +436,7 @@ pub fn getBody(self: *Request, exec: *const Execution) !?*ReadableStream {
 }
 
 // Returns a ReadableStream that decodes the body as UTF-8.
-pub fn textStream(self: *Request, exec: *const Execution) !*ReadableStream {
+fn textStream(self: *Request, exec: *const Execution) !*ReadableStream {
     const local = exec.js.local.?;
     try self.checkUnusable(local);
 
@@ -437,61 +452,63 @@ pub fn textStream(self: *Request, exec: *const Execution) !*ReadableStream {
 }
 
 pub fn blob(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
-    const body = try self.consume(exec);
-
-    const headers = try self.getHeaders(exec);
-    const content_type = try headers.get("content-type", exec) orelse "";
-
-    const b = try Blob.initFromBytes(body, content_type, exec);
-    return local.resolvePromise(b);
+    return self.consumeAs(.blob, exec);
 }
 
 pub fn text(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
-    const body = try self.consume(exec);
-    return local.resolvePromise(body_init.stripUtf8Bom(body));
+    return self.consumeAs(.text, exec);
 }
 
 pub fn json(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
-    const body = try self.consume(exec);
-
-    const value = local.parseJSON(body_init.stripUtf8Bom(body)) catch {
-        return local.rejectPromise(.{ .syntax_error = "failed to parse" });
-    };
-    return local.resolvePromise(try value.persist());
+    return self.consumeAs(.json, exec);
 }
 
 pub fn arrayBuffer(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
-    const body = try self.consume(exec);
-    return local.resolvePromise(js.ArrayBuffer{ .values = body });
+    return self.consumeAs(.array_buffer, exec);
 }
 
 pub fn bytes(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
-    const body = try self.consume(exec);
-    return local.resolvePromise(js.TypedArray(u8){ .values = body });
+    return self.consumeAs(.bytes, exec);
 }
 
 pub fn formData(self: *Request, exec: *const Execution) !js.Promise {
-    const local = exec.js.local.?;
     // Per Fetch, a null body acts as an empty byte sequence.
-    const body = try self.consume(exec);
+    return self.consumeAs(.form_data, exec);
+}
 
-    const headers = try self.getHeaders(exec);
-    const content_type = try headers.get("content-type", exec);
-    const form_data = body_init.parseFormData(body, content_type, exec) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.TypeError => return local.typeError("Failed to parse body as FormData"),
+// A stream body is read as it arrives, like Response does. Other bodies are
+// packaged right away.
+fn consumeAs(self: *Request, kind: body_consume.Package, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    // only blob() and formData() look at it
+    const content_type = switch (kind) {
+        .blob, .form_data => try (try self.getHeaders(exec)).get("content-type", exec),
+        else => null,
     };
-    return local.resolvePromise(form_data);
+
+    if (self._body_stream) |stream| {
+        // `body` is this stream from now on, so a lock the page took counts
+        self._body_view = stream;
+        try self.checkUnusable(local);
+        // drained by clone() or fetch() of a Request that shares it
+        if (stream._collected) {
+            return local.typeError("Body has already been read");
+        }
+        const promise = try body_consume.StreamConsumer.start(stream, kind, content_type, exec);
+        self._body_used = true;
+        return promise;
+    }
+
+    const body = try self.consume(exec);
+    var resolver = local.createPromiseResolver();
+    try body_consume.package(kind, body, content_type, resolver, exec);
+    return resolver.promise();
 }
 
 pub fn clone(self: *Request, exec: *const Execution) !*Request {
     // No stream tee: a stream body is drained so each copy owns its bytes.
-    const body = self.bodyBytes() catch |err| switch (err) {
+    // Lenient, since a tee wouldn't read the chunks.
+    const body = self.bodyBytes(.lenient) catch |err| switch (err) {
         error.TypeError => return exec.js.local.?.typeError("Failed to read ReadableStream body"),
         else => return err,
     };
@@ -503,6 +520,7 @@ pub fn clone(self: *Request, exec: *const Execution) !*Request {
         ._url = try arena.dupeSentinel(u8, self._url, 0),
         ._arena = arena,
         ._method = self._method,
+        ._method_name = if (self._method_name) |n| try arena.dupe(u8, n) else null,
         ._headers = if (self._headers) |h| try Headers.initGuarded(.{ .obj = h }, h._guard, exec) else null,
         ._cache = self._cache,
         ._credentials = self._credentials,
@@ -521,7 +539,7 @@ pub fn clone(self: *Request, exec: *const Execution) !*Request {
     return request;
 }
 
-pub fn getReferrer(self: *Request) []const u8 {
+fn getReferrer(self: *Request) []const u8 {
     return switch (self._referrer) {
         .client => "about:client",
         .none => "",
@@ -529,7 +547,7 @@ pub fn getReferrer(self: *Request) []const u8 {
     };
 }
 
-pub fn getReferrerPolicy(self: *Request) []const u8 {
+fn getReferrerPolicy(self: *Request) []const u8 {
     const policy = self._referrer_policy orelse return "";
     return switch (policy) {
         .no_referrer => "no-referrer",

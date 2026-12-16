@@ -84,6 +84,11 @@ http_connection_pool: Connection.Pool,
 workers: DoublyLinkedList,
 worker_pool: Worker.Pool,
 
+// Connections that join a browser as a guest (`--experimental-features
+// sharedbrowser`), still count against the connection limit.
+guest_count: usize = 0,
+shared_browser: bool,
+
 // HTTP sessions by id, what /session/{id} resolves. Sized to the pool at
 // init, so no allocation per request.
 sessions: std.AutoHashMapUnmanaged([36]u8, *Worker),
@@ -229,6 +234,7 @@ pub fn init(app: *App, address: Address) !*Server {
         .worker_drain = worker_drain,
         .shutdown_begun = false,
         .worker_wg = .{},
+        .shared_browser = config.experimentalFeatures().sharedbrowser,
         .advertise_host = config.explicitAdvertiseHost(),
         .remote_allow_origins = config.remoteAllowOrigins(),
     };
@@ -335,6 +341,7 @@ fn runOnce(self: *Server) bool {
             .read_write => |rw| switch (rw.target) {
                 .http => |conn| http.processEvent(self, conn, rw, now),
                 .worker => |worker| self.processWebSocketEvent(worker, rw),
+                .guest => |guest| self.processGuestEvent(guest, rw),
             },
             .signal => pending_signal = true,
             .shutdown => pending_shutdown = true,
@@ -452,7 +459,7 @@ fn setSocketOption(socket: posix.socket_t, level: i32, option: u32, value: anyty
 }
 
 fn liveConnections(self: *const Server) usize {
-    return self.http_connection_pool.live + self.worker_pool.live;
+    return self.http_connection_pool.live + self.worker_pool.live + self.guest_count;
 }
 
 // We want to accept a connection, but have reached the connection limit. See
@@ -536,6 +543,113 @@ pub fn upgradeConnection(self: *Server, conn: *Connection, protocol: Driver.Prot
     };
 }
 
+// The worker whose browser a new CDP connection joins (via sharedbrowser).
+// null if there isn't one to join, in which case the connection will start it.
+pub fn sharedWorker(self: *Server) ?*Worker {
+    if (self.shutdown_begun) {
+        return null;
+    }
+    var node = self.workers.first;
+    while (node) |n| : (node = n.next) {
+        const worker: *Worker = @fieldParentPtr("node", n);
+        if (worker.protocol != .cdp) {
+            continue;
+        }
+        // Not attached yet: its own link comes with the attach, a guest's
+        // .link waits in the inbox (attachWorker wakes it, a failed init
+        // destroys it). Else, not when it's ending with its own connection.
+        if (worker.driver == null or (worker.link != null and worker.linkDropping() == false)) {
+            return worker;
+        }
+    }
+    return null;
+}
+
+// --cdp-max-connections caps the websockets, the guests included.
+pub fn webSocketsFull(self: *const Server) bool {
+    return self.worker_pool.live + self.guest_count >= self.worker_pool.slab.len;
+}
+
+// An HTTP connection is being upgraded to a CDP connection that joins a
+// running worker's browser (--experimental-features sharedbrowser).
+pub fn attachGuest(self: *Server, worker: *Worker, conn: *Connection) void {
+    self.detachConnection(conn); // removes from the loop, the guest re-adds it
+
+    const allocator = self.app.allocator;
+    const guest = allocator.create(Guest) catch |err| {
+        log.err(.serve, "guest create", .{ .err = err });
+        sys_net.close(conn.socket);
+        return;
+    };
+    const link = Link.create(self.app, conn.socket, .cdp, &worker.inbox) catch |err| {
+        // create closed the socket
+        log.err(.serve, "link create", .{ .err = err });
+        allocator.destroy(guest);
+        return;
+    };
+
+    // the inbox belongs to the main connection, we limit how much a guest can
+    // add to it.
+    link.max_inbox_backlog /= 2;
+    link.guest = true;
+    guest.* = .{ .worker = worker, .link = link };
+
+    self.io_engine.monitorGuest(guest) catch |err| {
+        log.err(.serve, "guest monitor", .{ .err = err });
+        link.destroy();
+        allocator.destroy(guest);
+        return;
+    };
+    worker.guests.append(&guest.node);
+    self.guest_count += 1;
+    lp.metrics.serve_connections.incr(.cdp);
+    self.push(worker, .{ .link = link });
+}
+
+fn processGuestEvent(self: *Server, guest: *Guest, rw: IOEvent.ReadWrite) void {
+    if (rw.readable) {
+        const read = guest.link.readAvailable(WS_READ_BUDGET) catch |err| {
+            // EOF, a read error, bad framing, bad JSON or a backlog: only
+            // this guest goes
+            return self.dropGuest(guest, if (err == error.Closed) null else err);
+        };
+        if (read.pushed) {
+            if (guest.worker.driver) |driver| {
+                driver.wakeup();
+            }
+        }
+        if (read.keep == false) {
+            // a close frame
+            return self.dropGuest(guest, null);
+        }
+    } else if (rw.hangup) {
+        return self.dropGuest(guest, null);
+    }
+}
+
+// The loop lets go of a guest and tells the worker, which destroys the link.
+fn dropGuest(self: *Server, guest: *Guest, err: ?anyerror) void {
+    const worker = guest.worker;
+    const link = guest.link;
+    self.forgetGuest(guest);
+    self.push(worker, .{ .guest_gone = .{ .link = link, .err = err } });
+    self.slotFreed();
+}
+
+// The worker is ending, stop reading its guests.
+fn releaseGuests(self: *Server, worker: *Worker) void {
+    while (worker.guests.first) |node| {
+        self.forgetGuest(@fieldParentPtr("node", node));
+    }
+}
+
+fn forgetGuest(self: *Server, guest: *Guest) void {
+    self.io_engine.remove(guest.link.socket);
+    guest.worker.guests.remove(&guest.node);
+    self.app.allocator.destroy(guest);
+    self.guest_count -= 1;
+}
+
 // An HTTP connection is being upgraded to a WebSocket connection for use with
 // a *EXISTING* Worker. Some WebDrivers (e.g. Selenium) go this route.
 pub fn attachConnection(self: *Server, worker: *Worker, conn: *Connection) void {
@@ -576,14 +690,14 @@ pub fn spawnWorker(self: *Server, protocol: Driver.Protocol, origin: Worker.Orig
         .protocol = protocol,
         .session_id = switch (origin) {
             .socket => null,
-            .session => |id| id,
+            .session => |session| session.id,
         },
     };
     self.workers.append(&worker.node);
     if (origin == .session) {
         lp.assert(self.protocols.webdriver, "spawnWorker session without webdriver", .{});
         // because we sized self.sessions to config.maxConnections()
-        self.sessions.putAssumeCapacityNoClobber(origin.session, worker);
+        self.sessions.putAssumeCapacityNoClobber(origin.session.id, worker);
     }
 
     lp.metrics.serve_connections.incr(protocol);
@@ -781,6 +895,7 @@ fn releaseLink(self: *Server, worker: *Worker, notify: *std.Io.Event, now: u64) 
 fn releaseWorker(self: *Server, worker: *Worker, notify: *std.Io.Event, now: u64) void {
     self.unmonitorLink(worker);
     worker.link = null;
+    self.releaseGuests(worker);
     if (worker.http_request) |parked| {
         // the worker stopped without answering (DELETE, shutdown, a failed init)
         worker.http_request = null;
@@ -859,6 +974,11 @@ fn beginShutdown(self: *Server) void {
         if (worker.link) |link| {
             link.shutdown();
         }
+        var guest_node = worker.guests.first;
+        while (guest_node) |gn| : (guest_node = gn.next) {
+            const guest: *Guest = @fieldParentPtr("node", gn);
+            guest.link.shutdown();
+        }
     }
 }
 
@@ -925,6 +1045,7 @@ pub const IOEvent = union(enum) {
     pub const ReadWrite = struct {
         target: union(enum) {
             worker: *Worker,
+            guest: *Guest,
             http: *Connection,
         },
         hangup: bool,
@@ -1015,8 +1136,11 @@ const EPoll = struct {
     const WRITE_EVENTS = linux.EPOLL.OUT;
 
     // Poll data carries the owner: an http Connection as-is, a Worker with
-    // the low bit set (both are word-aligned, so the bit is free).
+    // the low bit set, a Guest with the next one (all are word-aligned, so
+    // both bits are free).
     const WS_TAG: usize = 1;
+    const GUEST_TAG: usize = 2;
+    const TAGS: usize = WS_TAG | GUEST_TAG;
 
     pub fn monitorHTTP(self: *const EPoll, conn: *Connection) !void {
         var event = linux.epoll_event{
@@ -1027,11 +1151,19 @@ const EPoll = struct {
     }
 
     fn monitorWebSocket(self: *const EPoll, worker: *Worker) !void {
+        return self.monitorRead(worker.link.?.socket, @intFromPtr(worker) | WS_TAG);
+    }
+
+    fn monitorGuest(self: *const EPoll, guest: *Guest) !void {
+        return self.monitorRead(guest.link.socket, @intFromPtr(guest) | GUEST_TAG);
+    }
+
+    fn monitorRead(self: *const EPoll, socket: posix.socket_t, data: usize) !void {
         var event = linux.epoll_event{
-            .data = .{ .ptr = @intFromPtr(worker) | WS_TAG },
+            .data = .{ .ptr = data },
             .events = READ_EVENTS,
         };
-        return sys_net.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, worker.link.?.socket, &event);
+        return sys_net.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, socket, &event);
     }
 
     pub fn waitWritable(self: *const EPoll, conn: *Connection) !void {
@@ -1086,10 +1218,11 @@ const EPoll = struct {
                 else => |nptr| {
                     const flags = event.events;
                     return .{ .read_write = .{
-                        .target = if (nptr & WS_TAG == 0)
-                            .{ .http = @ptrFromInt(nptr) }
-                        else
-                            .{ .worker = @ptrFromInt(nptr & ~WS_TAG) },
+                        .target = switch (nptr & TAGS) {
+                            WS_TAG => .{ .worker = @ptrFromInt(nptr & ~TAGS) },
+                            GUEST_TAG => .{ .guest = @ptrFromInt(nptr & ~TAGS) },
+                            else => .{ .http = @ptrFromInt(nptr) },
+                        },
                         .readable = flags & linux.EPOLL.IN != 0,
                         .writable = flags & linux.EPOLL.OUT != 0,
                         .hangup = flags & (linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0,
@@ -1110,8 +1243,11 @@ const KQueue = struct {
     const Kevent = std.c.Kevent;
 
     // Poll data carries the owner: an http Connection as-is, a Worker with
-    // the low bit set (both are word-aligned, so the bit is free).
+    // the low bit set, a Guest with the next one (all are word-aligned, so
+    // both bits are free).
     const WS_TAG: usize = 1;
+    const GUEST_TAG: usize = 2;
+    const TAGS: usize = WS_TAG | GUEST_TAG;
 
     // The listener carries 0. The two wake channels are EVFILT_USER events,
     // whose ident only has to be unique amongst user events, so it doubles as
@@ -1167,6 +1303,10 @@ const KQueue = struct {
 
     fn monitorWebSocket(self: *const KQueue, worker: *Worker) !void {
         return self.monitor(worker.link.?.socket, EVFILT.READ, @intFromPtr(worker) | WS_TAG);
+    }
+
+    fn monitorGuest(self: *const KQueue, guest: *Guest) !void {
+        return self.monitor(guest.link.socket, EVFILT.READ, @intFromPtr(guest) | GUEST_TAG);
     }
 
     // A socket only ever has one of the two filters registered, so flipping is
@@ -1273,10 +1413,11 @@ const KQueue = struct {
                 else => |nptr| {
                     return .{
                         .read_write = .{
-                            .target = if (nptr & WS_TAG == 0)
-                                .{ .http = @ptrFromInt(nptr) }
-                            else
-                                .{ .worker = @ptrFromInt(nptr & ~WS_TAG) },
+                            .target = switch (nptr & TAGS) {
+                                WS_TAG => .{ .worker = @ptrFromInt(nptr & ~TAGS) },
+                                GUEST_TAG => .{ .guest = @ptrFromInt(nptr & ~TAGS) },
+                                else => .{ .http = @ptrFromInt(nptr) },
+                            },
                             .readable = event.filter == EVFILT.READ,
                             .writable = event.filter == EVFILT.WRITE,
                             // EV_EOF on a read filter can still come with buffered
@@ -1315,6 +1456,9 @@ pub const Worker = struct {
 
     // whether link's socket is in the poll set. Makes sure we don't double-remove
     monitored: bool = false,
+
+    // CDP connections that joined this worker's browser (Guest.node)
+    guests: DoublyLinkedList = .{},
 
     // HTTP WebDriver session id, null for cdp and bidi-only workers.
     session_id: ?[36]u8 = null,
@@ -1373,7 +1517,12 @@ pub const Worker = struct {
     // whose websocket, if any, comes later (see attachConnection).
     pub const Origin = union(enum) {
         socket: posix.socket_t,
-        session: [36]u8,
+        session: Session,
+
+        pub const Session = struct {
+            id: [36]u8,
+            accept_insecure_certs: bool,
+        };
     };
 
     pub fn linkDropping(self: *const Worker) bool {
@@ -1419,7 +1568,11 @@ pub const Worker = struct {
                 defer allocator.destroy(bidi);
                 try bidi.init(server.app, &self.inbox, switch (origin) {
                     .socket => |socket| .{ .socket = socket },
-                    .session => |id| .{ .session = .{ .id = id, .worker = self } },
+                    .session => |session| .{ .session = .{
+                        .id = session.id,
+                        .worker = self,
+                        .accept_insecure_certs = session.accept_insecure_certs,
+                    } },
                 });
                 defer bidi.deinit();
                 self.run(.init(.{ .bidi = bidi }, &self.inbox), bidi.link);
@@ -1469,6 +1622,17 @@ pub const Worker = struct {
         server.worker_mutex.unlock(lp.io);
         server.io_engine.signal();
     }
+};
+
+// The loop's side of a CDP connection that joined another connection's worker
+// (--experimental-features sharedbrowser). The loop reads its socket into the
+// worker's inbox; the worker adopts the link (CDP.guests), answers on it and
+// destroys it.
+pub const Guest = struct {
+    worker: *Worker,
+    link: *Link,
+    // threads Worker.guests
+    node: DoublyLinkedList.Node = .{},
 };
 
 // Worker -> loop request, see worker_queue.
@@ -1589,7 +1753,7 @@ test "Client: http invalid handshake" {
 }
 
 test "Client: http handshake origin" {
-    testing.expectLog(&.{ .serve, .serve, .serve, .serve, .serve });
+    testing.expectLog(&.{ .serve, .serve, .serve, .serve });
 
     const with_origin =
         "GET / HTTP/1.1\r\n" ++
@@ -1618,10 +1782,10 @@ test "Client: http handshake origin" {
             "Origin not allowed", res);
     }
 
-    // The first one is enough; we never get far enough to see the second.
+    // A second one can't ride along unchecked: the request is malformed.
     try assertHTTPError(
-        403,
-        "Origin not allowed",
+        400,
+        "Invalid request",
         "GET / HTTP/1.1\r\n" ++
             "Connection: upgrade\r\n" ++
             "Upgrade: websocket\r\n" ++
@@ -1789,8 +1953,8 @@ test "server: bidi errors" {
     try c.bidiCommand("{\"id\":5,\"method\":\"session.over9000\"}");
     try assertBidiMessage(&c, .{ .type = "error", .id = 5, .@"error" = "unknown command", .message = "session.over9000" });
 
-    try c.bidiCommand("{\"id\":6,\"method\":\"network.addIntercept\"}");
-    try assertBidiMessage(&c, .{ .type = "error", .id = 6, .@"error" = "unknown command", .message = "network.addIntercept" });
+    try c.bidiCommand("{\"id\":6,\"method\":\"bluetooth.simulateAdapter\"}");
+    try assertBidiMessage(&c, .{ .type = "error", .id = 6, .@"error" = "unknown command", .message = "bluetooth.simulateAdapter" });
 
     try c.bidiCommand("{\"id\":7,\"method\":\"nodothere\"}");
     try assertBidiMessage(&c, .{ .type = "error", .id = 7, .@"error" = "unknown command", .message = "nodothere" });
@@ -1926,6 +2090,26 @@ test "server: HTTP session bootstrap" {
     }
 }
 
+test "server: HTTP session acceptInsecureCerts" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "{\"capabilities\":{\"alwaysMatch\":{\"acceptInsecureCerts\":true}}}", true },
+        .{ "{\"capabilities\":{\"alwaysMatch\":{\"acceptInsecureCerts\":false}}}", false },
+        .{ "{\"capabilities\":{\"firstMatch\":[{\"acceptInsecureCerts\":true},{}]}}", true },
+        // only the first firstMatch is the one we match
+        .{ "{\"capabilities\":{\"firstMatch\":[{},{\"acceptInsecureCerts\":true}]}}", false },
+        // alwaysMatch wins
+        .{ "{\"capabilities\":{\"alwaysMatch\":{\"acceptInsecureCerts\":false},\"firstMatch\":[{\"acceptInsecureCerts\":true}]}}", false },
+    };
+    for (cases) |case| {
+        const session = try postHTTPSession(case[0]);
+        defer deleteHTTPSession(&session.id, true) catch |err| @panic(@errorName(err));
+        testing.expectEqual(case[1], session.capabilities.get("acceptInsecureCerts").?.bool) catch |err| {
+            std.debug.print("body: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 test "server: HTTP session outlives its websocket" {
     // Without webSocketUrl the session is driven over HTTP alone; asking for
     // it later still works, and closing the websocket doesn't end the session.
@@ -2021,20 +2205,20 @@ test "server: HTTP session ended before its worker attached" {
     // is still starting up is a plain push, drained on its first tick.
     // A deleted session's worker exits after the 200, so an earlier test's
     // can still be winding down: a snapshot of the gauge would count it.
-    try waitForNoBidiWorkers();
+    try waitForNoWorkers(.bidi);
 
     const session_id = try createHTTPSession("{\"capabilities\":{}}", false);
     try deleteHTTPSession(&session_id, true);
 
     // the worker exited and gave its slot back
-    try waitForNoBidiWorkers();
+    try waitForNoWorkers(.bidi);
 }
 
 /// worker_pool.live is the loop's; the gauge is the cross-thread view of it.
-fn waitForNoBidiWorkers() !void {
+fn waitForNoWorkers(protocol: Driver.Protocol) !void {
     const gauge = &lp.metrics.serve_active_connections;
     var attempts: usize = 0;
-    while (gauge.get(.bidi) != 0) : (attempts += 1) {
+    while (gauge.get(protocol) != 0) : (attempts += 1) {
         try testing.expect(attempts < 200);
         lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
@@ -2112,6 +2296,15 @@ test "server: HTTP page commands" {
         const body = responseBody(try sessionCommand(&c, "GET", &session_id, "/window/handles", ""));
         try testing.expectEqual(try testing.arena_allocator.print("{{\"value\":[\"{s}\"]}}", .{handle}), body);
     }
+
+    // The W3C switch-to-window command accepts only the existing handle.
+    const select_current = try testing.arena_allocator.print("{{\"handle\":\"{s}\"}}", .{handle});
+    try testing.expectEqual("{\"value\":null}", responseBody(try sessionCommand(&c, "POST", &session_id, "/window", select_current)));
+    // A wrong handle must not create or switch to a new context.
+    const bad = try sessionCommand(&c, "POST", &session_id, "/window", "{\"handle\":\"not-a-window\"}");
+    try testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 404 Not Found\r\n"));
+    try testing.expect(std.mem.find(u8, responseBody(bad), "\"no such window\"") != null);
+    try testing.expectEqual(try testing.arena_allocator.print("{{\"value\":\"{s}\"}}", .{handle}), responseBody(try sessionCommand(&c, "GET", &session_id, "/window", "")));
 
     const url = "http://127.0.0.1:9582/src/browser/tests/bidi/input.html";
     try testing.expectEqual("{\"value\":null}", responseBody(try sessionCommand(&c, "POST", &session_id, "/url", "{\"url\":\"" ++ url ++ "\"}")));
@@ -2206,6 +2399,150 @@ test "server: HTTP history commands" {
     try testing.expectEqual("{\"value\":\",#pushed\"}", responseBody(try sessionCommand(&c, "POST", &session_id, "/execute/sync", "{\"script\":\"return pops.join()\",\"args\":[]}")));
 }
 
+test "server: HTTP element displayed, role and label" {
+    const session_id = try createHTTPSession("{\"capabilities\":{}}", false);
+    defer deleteHTTPSession(&session_id, true) catch |err| @panic(@errorName(err));
+
+    var c = try createTestClient();
+    defer c.deinit();
+
+    const url = "http://127.0.0.1:9582/src/browser/tests/webdriver/displayed.html";
+    try testing.expectEqual("{\"value\":null}", responseBody(try sessionCommand(&c, "POST", &session_id, "/url", "{\"url\":\"" ++ url ++ "\"}")));
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "#plain", "true" },
+        .{ "#gone_child", "false" },
+        .{ "#faded_child", "false" },
+        .{ "#hidden", "false" },
+        .{ "#hidden_child", "false" },
+        .{ "#shown_again", "true" },
+        .{ "#secret", "false" },
+        // an option or optgroup is displayed when its <select> is
+        .{ "#group", "true" },
+        .{ "#opt", "true" },
+        .{ "#gone_group", "false" },
+        .{ "#gone_opt", "false" },
+    };
+    for (cases) |case| {
+        const id = try findElement(&c, &session_id, "css selector", case[0]);
+        const expected = try testing.arena_allocator.print("{{\"value\":{s}}}", .{case[1]});
+        testing.expectEqual(expected, try elementCommand(&c, &session_id, id, "/displayed")) catch |err| {
+            std.debug.print("displayed: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+
+    const named = try findElement(&c, &session_id, "css selector", "#named");
+    try testing.expectEqual("{\"value\":\"textbox\"}", try elementCommand(&c, &session_id, named, "/computedrole"));
+    try testing.expectEqual("{\"value\":\"Your name\"}", try elementCommand(&c, &session_id, named, "/computedlabel"));
+
+    const save = try findElement(&c, &session_id, "css selector", "#save");
+    try testing.expectEqual("{\"value\":\"button\"}", try elementCommand(&c, &session_id, save, "/computedrole"));
+    try testing.expectEqual("{\"value\":\"Save draft\"}", try elementCommand(&c, &session_id, save, "/computedlabel"));
+
+    const menu = try findElement(&c, &session_id, "css selector", "#menu");
+    try testing.expectEqual("{\"value\":\"navigation\"}", try elementCommand(&c, &session_id, menu, "/computedrole"));
+    try testing.expectEqual("{\"value\":\"\"}", try elementCommand(&c, &session_id, menu, "/computedlabel"));
+
+    // an explicit role is a fallback list: the first token wins
+    const landmark = try findElement(&c, &session_id, "css selector", "#landmark");
+    try testing.expectEqual("{\"value\":\"region\"}", try elementCommand(&c, &session_id, landmark, "/computedrole"));
+}
+
+test "server: HTTP shadow roots" {
+    const session_id = try createHTTPSession("{\"capabilities\":{}}", false);
+    defer deleteHTTPSession(&session_id, true) catch |err| @panic(@errorName(err));
+
+    var c = try createTestClient();
+    defer c.deinit();
+
+    const url = "http://127.0.0.1:9582/src/browser/tests/webdriver/shadow.html";
+    try testing.expectEqual("{\"value\":null}", responseBody(try sessionCommand(&c, "POST", &session_id, "/url", "{\"url\":\"" ++ url ++ "\"}")));
+
+    const open_host = try findElement(&c, &session_id, "css selector", "#open_host");
+    const open_root = try shadowRootReference(elementCommand(&c, &session_id, open_host, "/shadow"));
+
+    // a document search doesn't reach into a shadow tree
+    {
+        const res = try findElements(&c, &session_id, "css selector", "#in_open");
+        try testing.expectEqual(0, (try elementReferences(responseBody(res))).len);
+    }
+
+    {
+        const res = try shadowFind(&c, &session_id, open_root, "/element", "css selector", ".inner");
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, res, .{});
+        const inner = parsed.object.get("value").?.object.get(http_command.element_key).?.string;
+        try testing.expectEqual("{\"value\":\"open text\"}", try elementCommand(&c, &session_id, inner, "/text"));
+    }
+    {
+        const res = try shadowFind(&c, &session_id, open_root, "/elements", "css selector", ".inner");
+        try testing.expectEqual(2, (try elementReferences(res)).len);
+    }
+    {
+        const res = try shadowFind(&c, &session_id, open_root, "/elements", "tag name", "span");
+        try testing.expectEqual(1, (try elementReferences(res)).len);
+    }
+    {
+        const res = try shadowFind(&c, &session_id, open_root, "/elements", "link text", "shadow link");
+        try testing.expectEqual(1, (try elementReferences(res)).len);
+    }
+
+    // closed roots too: the spec reads the element's shadow root, not what
+    // script's shadowRoot exposes
+    {
+        const closed_host = try findElement(&c, &session_id, "css selector", "#closed_host");
+        const closed_root = try shadowRootReference(elementCommand(&c, &session_id, closed_host, "/shadow"));
+        const res = try shadowFind(&c, &session_id, closed_root, "/elements", "css selector", ".inner");
+        try testing.expectEqual(1, (try elementReferences(res)).len);
+    }
+
+    {
+        const plain = try findElement(&c, &session_id, "css selector", "#plain");
+        const path = try testing.arena_allocator.print("/element/{s}/shadow", .{plain});
+        const res = try sessionCommand(&c, "GET", &session_id, path, "");
+        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 404 Not Found\r\n"));
+        try testing.expect(std.mem.find(u8, res, "\"error\":\"no such shadow root\"") != null);
+
+        // an element reference isn't a shadow root reference
+        const find = try sessionCommand(&c, "POST", &session_id, try testing.arena_allocator.print("/shadow/{s}/element", .{plain}), "{\"using\":\"css selector\",\"value\":\"span\"}");
+        try testing.expect(std.mem.find(u8, find, "\"error\":\"no such shadow root\"") != null);
+
+        // nor the other way around
+        const text = try sessionCommand(&c, "GET", &session_id, try testing.arena_allocator.print("/element/{s}/text", .{open_root}), "");
+        try testing.expect(std.mem.find(u8, text, "\"error\":\"no such element\"") != null);
+    }
+
+    // through execute, both ways
+    {
+        const body = try testing.arena_allocator.print(
+            \\{{"script":"return arguments[0].querySelector('a').textContent","args":[{{"{s}":"{s}"}}]}}
+        , .{ http_command.shadow_key, open_root });
+        try testing.expectEqual("{\"value\":\"shadow link\"}", responseBody(try sessionCommand(&c, "POST", &session_id, "/execute/sync", body)));
+
+        const res = responseBody(try sessionCommand(&c, "POST", &session_id, "/execute/sync", "{\"script\":\"return document.getElementById('open_host').shadowRoot\",\"args\":[]}"));
+        try testing.expectEqual(open_root, try shadowRootReference(res));
+    }
+
+    // send keys focuses an input inside a shadow tree, then types into it;
+    // the second call finds it already focused
+    {
+        const res = try shadowFind(&c, &session_id, open_root, "/element", "css selector", "#shadow_input");
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, res, .{});
+        const input = parsed.object.get("value").?.object.get(http_command.element_key).?.string;
+        try testing.expectEqual("{\"value\":null}", responseBody(try elementPost(&c, &session_id, input, "/value", "{\"text\":\"ab\"}")));
+        try testing.expectEqual("{\"value\":null}", responseBody(try elementPost(&c, &session_id, input, "/value", "{\"text\":\"c\"}")));
+        try testing.expectEqual("{\"value\":\"abc\"}", try elementCommand(&c, &session_id, input, "/property/value"));
+    }
+
+    // the host leaving the document detaches its root
+    {
+        _ = try sessionCommand(&c, "POST", &session_id, "/execute/sync", "{\"script\":\"document.getElementById('open_host').remove()\",\"args\":[]}");
+        const res = try sessionCommand(&c, "POST", &session_id, try testing.arena_allocator.print("/shadow/{s}/element", .{open_root}), "{\"using\":\"css selector\",\"value\":\"span\"}");
+        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 404 Not Found\r\n"));
+        try testing.expect(std.mem.find(u8, res, "\"error\":\"detached shadow root\"") != null);
+    }
+}
+
 test "server: HTTP element commands" {
     const session_id = try createHTTPSession("{\"capabilities\":{}}", false);
     defer deleteHTTPSession(&session_id, true) catch |err| @panic(@errorName(err));
@@ -2236,6 +2573,16 @@ test "server: HTTP element commands" {
     try testing.expectEqual("{\"value\":\"P\"}", try elementCommand(&c, &session_id, msg, "/property/tagName"));
     try testing.expectEqual("{\"value\":\"rgb(1, 2, 3)\"}", try elementCommand(&c, &session_id, msg, "/css/color"));
     try testing.expectEqual("{\"value\":null}", try elementCommand(&c, &session_id, msg, "/attribute/nope"));
+
+    // The textarea's default text remains in the element tree after editing.
+    {
+        const row = try findElement(&c, &session_id, "css selector", "#memo-row");
+        const memo = try findElement(&c, &session_id, "css selector", "#memo");
+        try testing.expectEqual("{\"value\":\"Memo Lottery Won\"}", try elementCommand(&c, &session_id, row, "/text"));
+        try testing.expectEqual("{\"value\":\"Lottery Won\"}", try elementCommand(&c, &session_id, memo, "/text"));
+        try testing.expectEqual("{\"value\":\"Lottery Won Twice\"}", try elementCommand(&c, &session_id, memo, "/property/value"));
+        try testing.expectEqual("{\"value\":\"\"}", try elementCommand(&c, &session_id, memo, "/property/innerText"));
+    }
 
     // the same node keeps its reference
     try testing.expectEqual(msg, try findElement(&c, &session_id, "css selector", "#msg"));
@@ -2705,6 +3052,18 @@ fn elementReferences(body: []const u8) ![]const []const u8 {
     return references;
 }
 
+fn shadowFind(c: *TestClient, session_id: *const [36]u8, root: []const u8, suffix: []const u8, using: []const u8, value: []const u8) ![]const u8 {
+    const path = try testing.arena_allocator.print("/shadow/{s}{s}", .{ root, suffix });
+    const body = try testing.arena_allocator.print("{{\"using\":\"{s}\",\"value\":\"{s}\"}}", .{ using, value });
+    return responseBody(try sessionCommand(c, "POST", session_id, path, body));
+}
+
+// The id out of a {"value": {"shadow-6066-…": id}} body.
+fn shadowRootReference(body: anyerror![]const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, try body, .{});
+    return parsed.object.get("value").?.object.get(http_command.shadow_key).?.string;
+}
+
 fn elementCommand(c: *TestClient, session_id: *const [36]u8, id: []const u8, suffix: []const u8) ![]const u8 {
     const path = try testing.arena_allocator.print("/element/{s}{s}", .{ id, suffix });
     return responseBody(try sessionCommand(c, "GET", session_id, path, ""));
@@ -2830,6 +3189,20 @@ test "server: HTTP command errors" {
         try testing.expect(std.mem.endsWith(u8, res, "{\"value\":{\"error\":\"unknown command\",\"message\":\"unknown command\",\"stacktrace\":\"\"}}"));
     }
 
+    // dialogs never block, so no user prompt is ever open
+    for ([_][3][]const u8{
+        .{ "POST", "/alert/dismiss", "{}" },
+        .{ "POST", "/alert/accept", "{}" },
+        .{ "GET", "/alert/text", "" },
+        .{ "POST", "/alert/text", "{\"text\":\"hi\"}" },
+    }) |command| {
+        var c = try createTestClient();
+        defer c.deinit();
+        const res = try sessionCommand(&c, command[0], &session_id, command[1], command[2]);
+        try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 404 Not Found\r\n"));
+        try testing.expect(std.mem.endsWith(u8, res, "{\"value\":{\"error\":\"no such alert\",\"message\":\"no user prompt is open\",\"stacktrace\":\"\"}}"));
+    }
+
     // a slow page keeps the navigate parked on the worker
     var slow = try createTestClient();
     defer slow.deinit();
@@ -2865,24 +3238,9 @@ fn writeSessionCommand(c: *TestClient, method: []const u8, session_id: *const [3
 
 // POST /session; asserts the response and whether it advertised a websocket
 fn createHTTPSession(body: []const u8, expect_ws_url: bool) ![36]u8 {
-    var c = try createTestClient();
-    defer c.deinit();
-
-    const res = try c.httpRequest(try testing.arena_allocator.print("POST /session HTTP/1.1\r\n" ++
-        "Content-Type: application/json;charset=UTF-8\r\n" ++
-        "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
-    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
-
-    const json = res[std.mem.find(u8, res, "\r\n\r\n").? + 4 ..];
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
-    defer parsed.deinit();
-
-    const value = parsed.value.object.get("value").?.object;
-    const id = value.get("sessionId").?.string;
-    try testing.expectEqual(36, id.len);
-
-    const capabilities = value.get("capabilities").?.object;
-    try testing.expectEqual("Lightpanda", capabilities.get("browserName").?.string);
+    const session = try postHTTPSession(body);
+    const id: []const u8 = &session.id;
+    const capabilities = session.capabilities;
     try testing.expectEqual(false, capabilities.get("acceptInsecureCerts").?.bool);
     if (expect_ws_url) {
         const ws_url = capabilities.get("webSocketUrl").?.string;
@@ -2892,7 +3250,32 @@ fn createHTTPSession(body: []const u8, expect_ws_url: bool) ![36]u8 {
     } else {
         try testing.expectEqual(null, capabilities.get("webSocketUrl"));
     }
-    return id[0..36].*;
+    return session.id;
+}
+
+const PostedSession = struct {
+    id: [36]u8,
+    capabilities: std.json.ObjectMap,
+};
+
+// POST /session; asserts it succeeded. The capabilities live in the test arena.
+fn postHTTPSession(body: []const u8) !PostedSession {
+    var c = try createTestClient();
+    defer c.deinit();
+
+    const res = try c.httpRequest(try testing.arena_allocator.print("POST /session HTTP/1.1\r\n" ++
+        "Content-Type: application/json;charset=UTF-8\r\n" ++
+        "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    try testing.expect(std.mem.startsWith(u8, res, "HTTP/1.1 200 OK\r\n"));
+
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, responseBody(res), .{});
+    const value = parsed.object.get("value").?.object;
+    const id = value.get("sessionId").?.string;
+    try testing.expectEqual(36, id.len);
+
+    const capabilities = value.get("capabilities").?.object;
+    try testing.expectEqual("Lightpanda", capabilities.get("browserName").?.string);
+    return .{ .id = id[0..36].*, .capabilities = capabilities };
 }
 
 fn deleteHTTPSession(session_id: *const [36]u8, expect_live: bool) !void {
@@ -3112,6 +3495,218 @@ test "Client: close message" {
     );
 }
 
+test "server: cdp shared browser" {
+    // the server reads sharedbrowser once, at init
+    const server = testing.test_cdp_server.?;
+    server.shared_browser = true;
+    defer server.shared_browser = false;
+    const arena = testing.arena_allocator;
+
+    // a browser left over from another test would be the one joined
+    try waitForNoWorkers(.cdp);
+
+    var a = try createTestClient();
+    defer a.deinit();
+    const page = try startPage(&a);
+    _ = try cdpCommand(&a, 3, "Runtime.evaluate", "{\"expression\":\"window.shared = 42\"}", page.session_id, null);
+
+    // A second connection joins the browser: it sees the page and attaches
+    // its own session to it, as the Hermes vault filler does.
+    var b = try createTestClient();
+    defer b.deinit();
+    try b.handshake("/");
+    const targets = try cdpCommand(&b, 1, "Target.getTargets", "{}", null, null);
+    const infos = targets.get("targetInfos").?.array.items;
+    try testing.expectEqual(1, infos.len);
+    try testing.expectString(page.target_id, infos[0].object.get("targetId").?.string);
+
+    var seen_by_b: std.ArrayList([]const u8) = .empty;
+    const attach = try arena.print("{{\"targetId\":\"{s}\",\"flatten\":true}}", .{page.target_id});
+    const b_session = (try cdpCommand(&b, 2, "Target.attachToTarget", attach, null, &seen_by_b)).get("sessionId").?.string;
+    try testing.expect(std.mem.eql(u8, b_session, page.session_id) == false);
+    try testing.expectEqual(1, try countEvents(seen_by_b.items, "Target.attachedToTarget", null));
+
+    const read = try cdpCommand(&b, 3, "Runtime.evaluate", "{\"expression\":\"window.shared\",\"returnByValue\":true}", b_session, null);
+    try testing.expectEqual(42, read.get("result").?.object.get("value").?.integer);
+
+    // inspector events go to the session's connection
+    _ = try cdpCommand(&b, 4, "Runtime.enable", "{}", b_session, &seen_by_b);
+    try testing.expect(try countEvents(seen_by_b.items, "Runtime.executionContextCreated", b_session) > 0);
+
+    // the other connection's session isn't reachable, and the browser-level
+    // auto-attach stays its own
+    try testing.expectError(error.CommandFailed, cdpCommand(&b, 5, "Runtime.evaluate", "{\"expression\":\"1\"}", page.session_id, null));
+    const detach = try arena.print("{{\"sessionId\":\"{s}\"}}", .{page.session_id});
+    try testing.expectError(error.CommandFailed, cdpCommand(&b, 10, "Target.detachFromTarget", detach, null, null));
+    try testing.expectError(error.CommandFailed, cdpCommand(&b, 11, "Target.detachFromTarget", "{}", null, null));
+    try testing.expectError(error.CommandFailed, cdpCommand(&b, 6, "Target.setAutoAttach", "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false}", null, null));
+    try testing.expectError(error.CommandFailed, cdpCommand(&b, 7, "Target.disposeBrowserContext", "{\"browserContextId\":\"BID-1\"}", null, null));
+    // the browser session is anyone's
+    const browser_session = (try cdpCommand(&b, 8, "Target.attachToBrowserTarget", "{}", null, null)).get("sessionId").?.string;
+    _ = try cdpCommand(&b, 9, "Target.getTargets", "{}", browser_session, null);
+
+    // Page commands need one of its own page sessions: without one they'd
+    // land on the owner's session, e.g. requestPaused going to the owner and
+    // an interception outliving the guest.
+    for ([_][]const u8{ "Fetch.enable", "Page.enable", "Runtime.enable", "Runtime.evaluate", "Input.insertText" }) |method| {
+        try testing.expectError(error.CommandFailed, cdpCommand(&b, 12, method, "{}", null, null));
+        try testing.expectError(error.CommandFailed, cdpCommand(&b, 13, method, "{}", browser_session, null));
+    }
+
+    // pings are answered on the guest's own connection
+    try sys_net.writeAll(b.socket, &.{ 137, 128, 0, 0, 0, 0 });
+    try testing.expectEqual(.pong, (try b.readWebsocketMessage() orelse return error.NoMessage).type);
+
+    // none of it reached the browser's own connection
+    var seen_by_a: std.ArrayList([]const u8) = .empty;
+    _ = try cdpCommand(&a, 4, "Runtime.evaluate", "{\"expression\":\"1\"}", page.session_id, &seen_by_a);
+    for (seen_by_a.items) |raw| {
+        try testing.expect(std.mem.find(u8, raw, b_session) == null);
+    }
+
+    // The guest leaves; the browser carries on.
+    try sys_net.writeAll(b.socket, &.{ 136, 128, 0, 0, 0, 0 });
+    try expectClose(&b);
+    _ = try cdpCommand(&a, 5, "Runtime.evaluate", "{\"expression\":\"1\"}", page.session_id, null);
+
+    {
+        // a guest sending something that isn't JSON is dropped, not the browser
+        var bad = try createTestClient();
+        defer bad.deinit();
+        try bad.handshake("/");
+        try bad.bidiCommand("nope");
+        try expectClose(&bad);
+        _ = try cdpCommand(&a, 6, "Runtime.evaluate", "{\"expression\":\"1\"}", page.session_id, null);
+    }
+
+    {
+        // A guest attaches first to a target, so its session is the primary
+        // one. When it leaves, the owner's session on the target takes over:
+        // its Page.navigate is answered.
+        var first = try createTestClient();
+        defer first.deinit();
+        try first.handshake("/");
+        const created = (try cdpCommand(&first, 1, "Target.createTarget", "{\"url\":\"about:blank\"}", null, null)).get("targetId").?.string;
+        const attach_created = try arena.print("{{\"targetId\":\"{s}\",\"flatten\":true}}", .{created});
+        _ = try cdpCommand(&first, 2, "Target.attachToTarget", attach_created, null, null);
+        const owner_session = (try cdpCommand(&a, 7, "Target.attachToTarget", attach_created, null, null)).get("sessionId").?.string;
+
+        try sys_net.writeAll(first.socket, &.{ 136, 128, 0, 0, 0, 0 });
+        try expectClose(&first);
+        _ = try cdpCommand(&a, 8, "Page.navigate", "{\"url\":\"about:blank\"}", owner_session, null);
+    }
+
+    // The browser ends with its own connection, and takes the guests with it.
+    var g = try createTestClient();
+    defer g.deinit();
+    try g.handshake("/");
+    _ = try cdpCommand(&g, 1, "Target.getTargets", "{}", null, null);
+    try sys_net.writeAll(a.socket, &.{ 136, 128, 0, 0, 0, 0 });
+    try expectClose(&a);
+    try expectClose(&g);
+}
+
+test "server: cdp shared browser joined while it starts" {
+    const server = testing.test_cdp_server.?;
+    server.shared_browser = true;
+    defer server.shared_browser = false;
+    try waitForNoWorkers(.cdp);
+
+    // b arrives before a's worker has attached
+    var a = try createTestClient();
+    defer a.deinit();
+    try a.handshake("/");
+    var b = try createTestClient();
+    defer b.deinit();
+    try b.handshake("/");
+
+    const target_id = (try cdpCommand(&a, 1, "Target.createTarget", "{\"url\":\"about:blank\"}", null, null)).get("targetId").?.string;
+    const infos = (try cdpCommand(&b, 1, "Target.getTargets", "{}", null, null)).get("targetInfos").?.array.items;
+    try testing.expectEqual(1, infos.len);
+    try testing.expectString(target_id, infos[0].object.get("targetId").?.string);
+}
+
+// Starts a browser on `c` with one page, attached.
+fn startPage(c: *TestClient) !struct { target_id: []const u8, session_id: []const u8 } {
+    try c.handshake("/");
+    const target_id = (try cdpCommand(c, 1, "Target.createTarget", "{\"url\":\"about:blank\"}", null, null)).get("targetId").?.string;
+    const attach = try testing.arena_allocator.print("{{\"targetId\":\"{s}\",\"flatten\":true}}", .{target_id});
+    const attached = try cdpCommand(c, 2, "Target.attachToTarget", attach, null, null);
+    return .{ .target_id = target_id, .session_id = attached.get("sessionId").?.string };
+}
+
+// How many of `messages` are `method` events for `session_id` (null: none).
+fn countEvents(messages: []const []const u8, method: []const u8, session_id: ?[]const u8) !usize {
+    var count: usize = 0;
+    for (messages) |raw| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, raw, .{});
+        const m = value.object.get("method") orelse continue;
+        if (std.mem.eql(u8, m.string, method) == false) {
+            continue;
+        }
+        const sid: ?[]const u8 = if (value.object.get("sessionId")) |s| s.string else null;
+        if (session_id) |expected| {
+            count += @intFromBool(sid != null and std.mem.eql(u8, sid.?, expected));
+        } else {
+            count += @intFromBool(sid == null);
+        }
+    }
+    return count;
+}
+
+// Reads up to a message containing `needle` and returns it. The ones before
+// it are appended to `seen` when given.
+fn readUntil(c: *TestClient, needle: []const u8, seen: ?*std.ArrayList([]const u8)) !std.json.ObjectMap {
+    while (true) {
+        const msg = try c.readWebsocketMessage() orelse return error.NoMessage;
+        const raw = try testing.arena_allocator.dupe(u8, msg.data);
+        if (msg.cleanup_fragment) {
+            c.reader.cleanup();
+        }
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, raw, .{});
+        if (std.mem.find(u8, raw, needle) != null) {
+            return value.object;
+        }
+        if (seen) |s| {
+            try s.append(testing.arena_allocator, raw);
+        }
+    }
+}
+
+// Reads up to the server closing the connection.
+fn expectClose(c: *TestClient) !void {
+    while (true) {
+        const msg = c.readWebsocketMessage() catch |err| switch (err) {
+            error.Closed => return,
+            else => return err,
+        } orelse return error.NoMessage;
+        if (msg.type == .close) {
+            return;
+        }
+        if (msg.cleanup_fragment) {
+            c.reader.cleanup();
+        }
+    }
+}
+
+// Sends a CDP command and returns its result. The messages read before the
+// response (events) are appended to `seen` when given. Everything lives in
+// testing.arena_allocator.
+fn cdpCommand(c: *TestClient, id: i64, method: []const u8, params: []const u8, session_id: ?[]const u8, seen: ?*std.ArrayList([]const u8)) !std.json.ObjectMap {
+    const arena = testing.arena_allocator;
+    const payload = if (session_id) |sid|
+        try arena.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":{s},\"sessionId\":\"{s}\"}}", .{ id, method, params, sid })
+    else
+        try arena.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
+    try c.bidiCommand(payload);
+
+    const reply = try readUntil(c, try arena.print("{{\"id\":{d},", .{id}), seen);
+    if (reply.get("error") != null) {
+        return error.CommandFailed;
+    }
+    return reply.get("result").?.object;
+}
+
 test "server: 404" {
     var c = try createTestClient();
     defer c.deinit();
@@ -3163,7 +3758,7 @@ test "server: get /json/protocol" {
     defer parsed.deinit();
 
     const domains = parsed.value.object.get("domains").?.array;
-    try testing.expectEqual(22, domains.items.len);
+    try testing.expectEqual(24, domains.items.len);
 
     var found_dom = false;
     var found_lp = false;
@@ -3705,6 +4300,20 @@ test "server: unix listener accepts a client and removes owned socket on shutdow
     try testing.expectEqual(0, std.c.connect(client, @ptrCast(&address), @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1)));
     try server.accept(lp.datetime.milliTimestamp(.boot));
     try testing.expect(server.http_connections.first != null);
+
+    // There's no name to rebind on a unix socket, and its clients (curl
+    // --unix-socket, for one) send the bare `Host: localhost` that the TCP
+    // listener refuses.
+    const conn: *Connection = @fieldParentPtr("node", server.http_connections.first.?);
+    const timeout = std.mem.toBytes(posix.timeval{ .sec = 5, .usec = 0 });
+    try posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+    try sys_net.writeAll(client, "GET /json/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try LoopTest.pollReadable(conn.socket);
+    _ = server.runOnce();
+    var buf: [512]u8 = undefined;
+    const n = try posix.read(client, &buf);
+    try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
+
     server.deinit();
     live = false;
     try testing.expect(std.c.access(path.ptr, 0) != 0);

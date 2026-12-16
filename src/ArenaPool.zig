@@ -20,10 +20,10 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const Arena = @import("Arena.zig");
+const ArenaAllocator = @import("ArenaAllocator.zig");
 
 const log = lp.log;
 const Allocator = std.mem.Allocator;
-const ArenaAllocator = std.heap.ArenaAllocator;
 
 const ArenaPool = @This();
 
@@ -40,6 +40,7 @@ pub const Bucket = struct {
 };
 
 pub const Config = struct {
+    enabled: bool = true,
     tiny: Config.Bucket = .{ .max = 512, .retain = 1024 },
     small: Config.Bucket = .{ .max = 128, .retain = 4 * 1024 },
     medium: Config.Bucket = .{ .max = 64, .retain = 16 * 1024 },
@@ -56,6 +57,7 @@ small: Bucket,
 medium: Bucket,
 large: Bucket,
 allocator: Allocator,
+pooling: bool,
 mutex: std.Io.Mutex = .init,
 entry_pool: std.heap.MemoryPool(Arena),
 
@@ -65,6 +67,7 @@ pub fn init(allocator: Allocator, config: Config) ArenaPool {
     return .{
         .allocator = allocator,
         .entry_pool = .empty,
+        .pooling = config.enabled,
         .tiny = .{ .size = .tiny, .free_list_max = config.tiny.max, .retain_bytes = config.tiny.retain },
         .small = .{ .size = .small, .free_list_max = config.small.max, .retain_bytes = config.small.retain },
         .medium = .{ .size = .medium, .free_list_max = config.medium.max, .retain_bytes = config.medium.retain },
@@ -140,15 +143,16 @@ fn _acquire(self: *ArenaPool, account: ?*Arena.Account, size_or_bucket: anytype,
 
     lp.metrics.arena_inflight.incr(bucket_size);
 
-    self.mutex.lockUncancelable(lp.io);
-    defer self.mutex.unlock(lp.io);
+    const locked = self.pooling or lp.IS_DEBUG;
+    if (locked) self.mutex.lockUncancelable(lp.io);
+    defer if (locked) self.mutex.unlock(lp.io);
 
     if (bucket.free_list) |entry| {
         bucket.free_list = entry.next;
         bucket.free_list_len -= 1;
         entry.released = false;
+        entry.debug = debug;
         if (lp.IS_DEBUG) {
-            entry.debug = debug;
             const gop = try self._leak_track.getOrPut(self.allocator, debug);
             if (!gop.found_existing) {
                 gop.value_ptr.* = 0;
@@ -162,7 +166,7 @@ fn _acquire(self: *ArenaPool, account: ?*Arena.Account, size_or_bucket: anytype,
 
     lp.metrics.arena_miss.incr(bucket_size);
 
-    const entry = try self.entry_pool.create(self.allocator);
+    const entry = if (self.pooling) try self.entry_pool.create(self.allocator) else try self.allocator.create(Arena);
     entry.* = .{
         .next = null,
         .released = false,
@@ -171,7 +175,7 @@ fn _acquire(self: *ArenaPool, account: ?*Arena.Account, size_or_bucket: anytype,
         .bytes = 0,
         .account = account,
         .reported = 0,
-        .debug = if (lp.IS_DEBUG) debug else {},
+        .debug = debug,
         ._arena = undefined,
     };
     // Routed through the entry so it sees every node the arena takes and gives
@@ -194,8 +198,9 @@ pub fn release(self: *ArenaPool, entry: *Arena) void {
     const bucket = entry.bucket;
 
     {
-        self.mutex.lockUncancelable(lp.io);
-        defer self.mutex.unlock(lp.io);
+        const locked = self.pooling or lp.IS_DEBUG;
+        if (locked) self.mutex.lockUncancelable(lp.io);
+        defer if (locked) self.mutex.unlock(lp.io);
 
         if (entry.released) {
             // This arena was already released. It's better to crash here
@@ -203,7 +208,7 @@ pub fn release(self: *ArenaPool, entry: *Arena) void {
             // it'll crash in some random code.
             lp.assert(false, "ArenaPool double release", .{
                 .bucket = @tagName(bucket.size),
-                .name = if (comptime lp.IS_DEBUG) entry.debug else "",
+                .name = entry.debug,
             });
         }
         entry.released = true;
@@ -223,6 +228,13 @@ pub fn release(self: *ArenaPool, entry: *Arena) void {
     lp.metrics.arena_inflight.decr(bucket.size);
 
     entry.unpin();
+
+    if (!self.pooling) {
+        arena.deinit();
+        self.allocator.destroy(entry);
+        return;
+    }
+
     _ = arena.reset(.{ .retain_with_limit = bucket.retain_bytes });
 
     self.mutex.lockUncancelable(lp.io);

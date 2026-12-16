@@ -22,7 +22,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Factory = @import("../../Factory.zig");
 
 const EventTarget = @import("../EventTarget.zig");
@@ -32,6 +32,7 @@ const render = @import("render.zig");
 const AudioParam = @import("AudioParam.zig");
 const BaseAudioContext = @import("BaseAudioContext.zig");
 const GainNode = @import("GainNode.zig");
+const ConvolverNode = @import("ConvolverNode.zig");
 const AudioDestinationNode = @import("AudioDestinationNode.zig");
 const DynamicsCompressorNode = @import("DynamicsCompressorNode.zig");
 const AudioScheduledSourceNode = @import("AudioScheduledSourceNode.zig");
@@ -62,6 +63,7 @@ _rendered: u64 = 0,
 _pulling: bool = false,
 
 pub const Type = enum(u8) {
+    convolver,
     destination,
     dynamics_compressor,
     gain,
@@ -70,6 +72,7 @@ pub const Type = enum(u8) {
 
 pub fn Subtype(comptime tag: Type) type {
     return switch (tag) {
+        .convolver => ConvolverNode,
         .destination => AudioDestinationNode,
         .dynamics_compressor => DynamicsCompressorNode,
         .gain => GainNode,
@@ -188,8 +191,8 @@ pub fn acquireRef(self: *AudioNode) void {
     self._context.acquireRef();
 }
 
-pub fn releaseRef(self: *AudioNode, page: *Page) void {
-    self._context.releaseRef(page);
+pub fn releaseRef(self: *AudioNode, group: *PageGroup) void {
+    self._context.releaseRef(group);
 }
 
 fn getContext(self: *const AudioNode) *BaseAudioContext {
@@ -204,13 +207,13 @@ fn getNumberOfOutputs(self: *const AudioNode) u32 {
     return self._outputs;
 }
 
-fn getChannelCount(self: *const AudioNode) u32 {
-    return self._channel_count;
-}
-
 fn setChannelCount(self: *AudioNode, count: u32) !void {
-    if (count == 0 or count > self._rules.max_channel_count) {
+    if (count == 0) {
         return error.NotSupported;
+    }
+    if (count > self._rules.max_channel_count) {
+        // past a destination's maxChannelCount
+        return if (self._type == .destination) error.IndexSizeError else error.NotSupported;
     }
     self._channel_count = count;
 }
@@ -369,6 +372,7 @@ pub fn pull(self: *AudioNode, r: *render.Quantum) anyerror!*const Bus {
     const input = if (self._inputs > 0) try self.pullInput(r) else null;
     switch (self._type) {
         .destination => {},
+        .convolver => try self.subtype(ConvolverNode).process(r, input.?, &self._output),
         .gain => try self.subtype(GainNode).process(r, input.?, &self._output),
         .dynamics_compressor => try self.subtype(DynamicsCompressorNode).process(r, input.?, &self._output),
         .scheduled_source => try self.subtype(AudioScheduledSourceNode).process(r, &self._output),
@@ -411,7 +415,7 @@ pub const JsApi = struct {
     pub const context = bridge.accessor(AudioNode.getContext, null, .{});
     pub const numberOfInputs = bridge.accessor(AudioNode.getNumberOfInputs, null, .{});
     pub const numberOfOutputs = bridge.accessor(AudioNode.getNumberOfOutputs, null, .{});
-    pub const channelCount = bridge.accessor(AudioNode.getChannelCount, AudioNode.setChannelCount, .{});
+    pub const channelCount = bridge.fastAccessor("_channel_count", AudioNode.setChannelCount);
     pub const channelCountMode = bridge.accessor(AudioNode.getChannelCountMode, AudioNode.setChannelCountMode, .{});
     pub const channelInterpretation = bridge.accessor(AudioNode.getChannelInterpretation, AudioNode.setChannelInterpretation, .{});
     pub const connect = bridge.function(AudioNode.connect, .{});

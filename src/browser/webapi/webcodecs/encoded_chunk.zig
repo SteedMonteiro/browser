@@ -24,6 +24,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const common = @import("common.zig");
 
 const Execution = js.Execution;
@@ -64,8 +65,8 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
             const transfer: common.Transfer = .{ .buffers = init_.transfer };
             try transfer.check();
 
-            const self = try create(chunk_type, timestamp, duration, init_.data.bytes, exec.page);
-            errdefer self.deinit(exec.page);
+            const self = try create(chunk_type, timestamp, duration, init_.data.bytes(), exec.page);
+            errdefer self.deinit(exec.page.group);
 
             try transfer.detach();
             return self;
@@ -87,7 +88,7 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
             return self;
         }
 
-        pub fn deinit(self: *Self, _: *Page) void {
+        pub fn deinit(self: *Self, _: *PageGroup) void {
             self._arena.release();
         }
 
@@ -95,8 +96,8 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
             self._rc.acquire();
         }
 
-        pub fn releaseRef(self: *Self, page: *Page) void {
-            self._rc.release(self, page);
+        pub fn releaseRef(self: *Self, group: *PageGroup) void {
+            self._rc.release(self, group);
         }
 
         pub fn bytes(self: *const Self) []const u8 {
@@ -105,10 +106,6 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
 
         fn getType(self: *const Self) []const u8 {
             return @tagName(self._type);
-        }
-
-        fn getTimestamp(self: *const Self) i64 {
-            return self._timestamp;
         }
 
         fn getDuration(self: *const Self) ?u64 {
@@ -120,10 +117,11 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
         }
 
         fn copyTo(self: *const Self, destination: js.AllowSharedBufferSource) !void {
-            if (destination.bytes.len < self._data.len) {
+            const dest = destination.bytes();
+            if (dest.len < self._data.len) {
                 return error.TypeError;
             }
-            @memcpy(destination.bytes[0..self._data.len], self._data);
+            @memcpy(dest[0..self._data.len], self._data);
         }
 
         pub fn structuredSerialize(self: *const Self, writer: *js.StructuredWriter) !void {
@@ -131,7 +129,7 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
             writer.writeUint64(@bitCast(self._timestamp));
             writer.writeUint32(@intFromBool(self._duration != null));
             writer.writeUint64(self._duration orelse 0);
-            writer.writeBytes(self._data);
+            try writer.writeBytes(self._data);
         }
 
         pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*Self {
@@ -153,7 +151,7 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
 
             pub const constructor = bridge.constructor(Self.init, .{});
             pub const @"type" = bridge.accessor(Self.getType, null, .{});
-            pub const timestamp = bridge.accessor(Self.getTimestamp, null, .{});
+            pub const timestamp = bridge.fastAccessor("_timestamp", null);
             pub const duration = bridge.accessor(Self.getDuration, null, .{});
             pub const byteLength = bridge.accessor(Self.getByteLength, null, .{});
             pub const copyTo = bridge.function(Self.copyTo, .{});

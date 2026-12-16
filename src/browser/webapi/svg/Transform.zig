@@ -20,7 +20,7 @@ const std = @import("std");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const DOMMatrix = @import("../DOMMatrix.zig");
 const RO = @import("../DOMMatrixReadOnly.zig");
 
@@ -74,13 +74,13 @@ pub fn acquireRef(self: *Transform) void {
     self._matrix._proto.acquireRef();
 }
 
-pub fn releaseRef(self: *Transform, page: *Page) void {
-    self._matrix._proto.releaseRef(page);
+pub fn releaseRef(self: *Transform, group: *PageGroup) void {
+    self._matrix._proto.releaseRef(group);
 }
 
 pub fn detached(frame: *Frame) !*Transform {
     const matrix = try DOMMatrix.create(RO.identity(), true, frame.page);
-    errdefer matrix._proto.deinit(frame.page);
+    errdefer matrix._proto.deinit(frame.page_group);
     const self = try matrix._proto._arena.create(Transform);
     self.* = .{ ._matrix = matrix };
     self.attachMatrix();
@@ -90,7 +90,7 @@ pub fn detached(frame: *Frame) !*Transform {
 pub fn fromMatrix(init: ?DOMMatrix2DInit, frame: *Frame) !*Transform {
     const parsed = try fixup2D(init orelse .{});
     const matrix = try DOMMatrix.create(parsed.m, true, frame.page);
-    errdefer matrix._proto.deinit(frame.page);
+    errdefer matrix._proto.deinit(frame.page_group);
     const self = try matrix._proto._arena.create(Transform);
     self.* = .{ ._matrix = matrix };
     self.attachMatrix();
@@ -108,7 +108,7 @@ pub fn fromParsed(parsed: RO.ParsedTransform, frame: *Frame) !*Transform {
         else => return error.SyntaxError,
     };
     const matrix = try DOMMatrix.create(parsed.matrix, parsed.is_2d, frame.page);
-    errdefer matrix._proto.deinit(frame.page);
+    errdefer matrix._proto.deinit(frame.page_group);
     const self = try matrix._proto._arena.create(Transform);
     self.* = .{
         ._type = typ,
@@ -124,7 +124,7 @@ pub fn fromParsed(parsed: RO.ParsedTransform, frame: *Frame) !*Transform {
 pub fn clone(self: *const Transform, frame: *Frame) !*Transform {
     const current = self.getState();
     const matrix = try DOMMatrix.create(current.matrix, current.is_2d, frame.page);
-    errdefer matrix._proto.deinit(frame.page);
+    errdefer matrix._proto.deinit(frame.page_group);
     const cloned = try matrix._proto._arena.create(Transform);
     cloned.* = .{
         ._type = current.typ,
@@ -145,10 +145,6 @@ fn getMatrix(self: *Transform) *DOMMatrix {
     return self._matrix;
 }
 
-fn getAngle(self: *const Transform) f64 {
-    return self._angle;
-}
-
 fn setMatrix(self: *Transform, init: ?DOMMatrix2DInit) !void {
     const parsed = try fixup2D(init orelse .{});
     try self.applyState(.{ .typ = 1, .angle = 0, .cx = 0, .cy = 0, .matrix = parsed.m, .is_2d = true });
@@ -166,21 +162,20 @@ fn setScale(self: *Transform, sx: f64, sy: f64) !void {
 
 fn setRotate(self: *Transform, angle: f64, cx: f64, cy: f64) !void {
     try ensureFinite(&.{ angle, cx, cy });
-    const radians = angle * std.math.pi / 180.0;
     var matrix = RO.translationMatrix(cx, cy, 0);
-    matrix = RO.multiplyMatrix(matrix, RO.rotateZMatrix(radians));
+    matrix = RO.multiplyMatrix(matrix, RO.rotateZMatrix(angle));
     matrix = RO.multiplyMatrix(matrix, RO.translationMatrix(-cx, -cy, 0));
     try self.applyState(.{ .typ = 4, .angle = angle, .cx = cx, .cy = cy, .matrix = matrix, .is_2d = true });
 }
 
 fn setSkewX(self: *Transform, angle: f64) !void {
     try ensureFinite(&.{angle});
-    try self.applyState(.{ .typ = 5, .angle = angle, .cx = 0, .cy = 0, .matrix = RO.skewMatrix(angle * std.math.pi / 180.0, 0), .is_2d = true });
+    try self.applyState(.{ .typ = 5, .angle = angle, .cx = 0, .cy = 0, .matrix = RO.skewMatrix(angle, 0), .is_2d = true });
 }
 
 fn setSkewY(self: *Transform, angle: f64) !void {
     try ensureFinite(&.{angle});
-    try self.applyState(.{ .typ = 6, .angle = angle, .cx = 0, .cy = 0, .matrix = RO.skewMatrix(0, angle * std.math.pi / 180.0), .is_2d = true });
+    try self.applyState(.{ .typ = 6, .angle = angle, .cx = 0, .cy = 0, .matrix = RO.skewMatrix(0, angle), .is_2d = true });
 }
 
 pub fn getState(self: *const Transform) State {
@@ -322,7 +317,7 @@ pub const JsApi = struct {
 
     pub const @"type" = bridge.accessor(Transform.getType, null, .{});
     pub const matrix = bridge.accessor(Transform.getMatrix, null, .{});
-    pub const angle = bridge.accessor(Transform.getAngle, null, .{});
+    pub const angle = bridge.fastAccessor("_angle", null);
     pub const setMatrix = bridge.function(Transform.setMatrix, .{});
     pub const setTranslate = bridge.function(Transform.setTranslate, .{});
     pub const setScale = bridge.function(Transform.setScale, .{});

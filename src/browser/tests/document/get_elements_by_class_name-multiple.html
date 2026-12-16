@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <div id="div1" class="foo bar">Div 1</div>
@@ -44,5 +45,12 @@
     // Leading/trailing whitespace should be ignored
     const withSpaces = document.getElementsByClassName('  foo bar  ');
     testing.expectEqual(4, withSpaces.length);
+  }
+</script>
+
+<script id=no_class_names>
+  {
+    testing.expectEqual(0, document.getElementsByClassName('').length);
+    testing.expectEqual(0, document.getElementsByClassName(' \t\n').length);
   }
 </script>

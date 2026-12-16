@@ -17,18 +17,20 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const lp = @import("lightpanda");
-const Factory = @import("../../../Factory.zig");
+
 const js = @import("../../../js/js.zig");
+const Frame = @import("../../../Frame.zig");
+const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const AnimatedRect = @import("../../svg/AnimatedRect.zig");
 
 const Graphics = @import("Graphics.zig");
 
 const Symbol = @This();
 
 pub const Proto = Graphics;
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *Graphics else void = undefined,
 
 pub fn asElement(self: *Symbol) *Element {
@@ -38,10 +40,16 @@ pub fn asNode(self: *Symbol) *Node {
     return self.asElement().asNode();
 }
 
+fn getViewBox(self: *Symbol, frame: *Frame) !*AnimatedRect {
+    return AnimatedRect.getOrCreate(self.asElement(), frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Symbol);
     pub const Meta = struct {
         pub const name = "SVGSymbolElement";
         pub var class_id: bridge.ClassId = undefined;
     };
+
+    pub const viewBox = bridge.accessor(Symbol.getViewBox, null, .{});
 };

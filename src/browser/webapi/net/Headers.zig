@@ -51,12 +51,12 @@ pub fn initGuarded(opts_: ?InitOpts, guard: Guard, exec: *const Execution) !*Hea
             .obj => |obj| break :blk try KeyValueList.copy(exec.page_arena, obj._list),
             .js_obj => |js_obj| {
                 var list = try KeyValueList.fromJsObject(exec.page_arena, js_obj, normalizeHeaderName, exec.local_arena);
-                try validateAndNormalize(&list);
+                try validateAndNormalize(&list, exec);
                 break :blk list;
             },
             .strings => |kvs| {
                 var list = try KeyValueList.fromArray(exec.page_arena, kvs, normalizeHeaderName, exec.local_arena);
-                try validateAndNormalize(&list);
+                try validateAndNormalize(&list, exec);
                 break :blk list;
             },
         }
@@ -87,6 +87,37 @@ pub fn initGuarded(opts_: ?InitOpts, guard: Guard, exec: *const Execution) !*Hea
     }
 
     return self;
+}
+
+// https://fetch.spec.whatwg.org/#cors-safelisted-response-header-name
+fn isCorsSafelistedResponseHeaderName(name: []const u8) bool {
+    const safelisted = [_][]const u8{
+        "cache-control",
+        "content-language",
+        "content-length",
+        "content-type",
+        "expires",
+        "last-modified",
+        "pragma",
+    };
+    for (safelisted) |s| {
+        if (std.ascii.eqlIgnoreCase(name, s)) return true;
+    }
+    return false;
+}
+
+// https://fetch.spec.whatwg.org/#concept-header-list-extract-header-list-values
+// (Access-Control-Expose-Headers component)
+pub fn isCorsExposedResponseHeaderName(name: []const u8, expose_headers: ?[]const u8, allow_wildcard: bool) bool {
+    if (isCorsSafelistedResponseHeaderName(name)) return true;
+    const list = expose_headers orelse return false;
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (allow_wildcard and std.mem.eql(u8, tok, "*")) return true;
+        if (std.ascii.eqlIgnoreCase(tok, name)) return true;
+    }
+    return false;
 }
 
 pub fn isForbiddenResponseHeaderName(name: []const u8) bool {
@@ -393,16 +424,16 @@ fn normalizeValue(value: []const u8, exec: *const Execution) ![]const u8 {
 /// Validate names and normalize/validate values for a script-provided header
 /// init, trimming values in place. The trim is allocation-free (see
 /// `String.trim`), so an untrimmed value keeps its original storage.
-fn validateAndNormalize(list: *KeyValueList) !void {
+fn validateAndNormalize(list: *KeyValueList, exec: *const Execution) !void {
     for (list._entries.items) |*entry| {
         // A valid header name is exactly a non-empty HTTP token.
         if (Mime.isHttpToken(entry.name.str()) == false) {
-            return error.TypeError;
+            return exec.js.typeError("Invalid header name");
         }
         // A valid header value is a byte string without NUL, LF or CR.
         const trimmed = entry.value.trim(&Mime.HTTP_WHITESPACE);
         if (Mime.isHttpHeaderValue(trimmed.str()) == false) {
-            return error.TypeError;
+            return exec.js.typeError("Invalid header value");
         }
         entry.value = trimmed;
     }

@@ -26,6 +26,7 @@ comptime {
 pub const log = @import("log.zig");
 pub const mcp = @import("mcp.zig");
 pub const App = @import("App.zig");
+pub const Cloud = @import("Cloud.zig");
 pub const Arena = @import("Arena.zig");
 pub const Regex = @import("Regex.zig");
 pub const Config = @import("Config.zig");
@@ -44,9 +45,16 @@ pub const redact = @import("redact.zig");
 pub const secret_guard = @import("secret_guard.zig");
 pub const Server = @import("server/Server.zig");
 pub const Base64Writer = @import("Base64Writer.zig");
+pub const LimitedWriter = @import("LimitedWriter.zig");
 pub const SemanticTree = @import("SemanticTree.zig");
 pub const NodeRegistry = @import("NodeRegistry.zig");
 pub const crash_handler = @import("crash_handler.zig");
+pub const JsonEscapingWriter = @import("JsonEscapingWriter.zig");
+
+// for `zig build test-server`
+pub const test_routes = @import("test_routes.zig");
+pub const TestWSServer = @import("TestWSServer.zig");
+pub const TestHTTPServer = @import("TestHTTPServer.zig");
 
 pub const Network = @import("network/Network.zig");
 pub const HttpClient = @import("network/HttpClient.zig");
@@ -55,6 +63,7 @@ pub const pdf = @import("browser/pdf.zig");
 pub const URL = @import("browser/URL.zig");
 pub const dump = @import("browser/dump.zig");
 pub const Page = @import("browser/Page.zig");
+pub const PageGroup = @import("browser/PageGroup.zig");
 pub const Frame = @import("browser/Frame.zig");
 pub const forms = @import("browser/forms.zig");
 pub const links = @import("browser/links.zig");
@@ -62,6 +71,7 @@ pub const tools = @import("browser/tools.zig");
 pub const actions = @import("browser/actions.zig");
 pub const Browser = @import("browser/Browser.zig");
 pub const Session = @import("browser/Session.zig");
+pub const PaymentRequest = @import("browser/webapi/payment/PaymentRequest.zig");
 pub const markdown = @import("browser/markdown.zig");
 pub const screenshot = @import("browser/screenshot.zig");
 pub const RenderTree = @import("browser/RenderTree.zig");
@@ -78,6 +88,7 @@ pub const skill = @import("script/skill.zig");
 pub const docs = @import("docs.zig");
 pub const Recorder = @import("script/Recorder.zig");
 pub const Runtime = @import("script/Runtime.zig");
+pub const script_file = @import("script/file.zig");
 pub const Schema = @import("script/Schema.zig");
 pub const Command = @import("script/command.zig").Command;
 
@@ -103,43 +114,6 @@ pub fn environ() std.process.Environ {
 /// environment regardless).
 pub fn environMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     return environ().createMap(allocator);
-}
-
-/// Io.Condition has no timed wait (@ZIG16: delete when std grows one).
-/// Mirrors std's Condition.waitInner with a deadline-bounded futex wait.
-/// Not a cancelation point. Returns error.Timeout when no signal arrives.
-pub fn timedWait(cond: *std.Io.Condition, mutex: *std.Io.Mutex, timeout_ns: u64) error{Timeout}!void {
-    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
-        .raw = .fromNanoseconds(@intCast(timeout_ns)),
-        .clock = .awake,
-    });
-
-    var epoch = cond.epoch.load(.acquire);
-    _ = cond.state.fetchAdd(.{ .waiters = 1, .signals = 0 }, .monotonic);
-
-    mutex.unlock(io);
-    defer mutex.lockUncancelable(io);
-
-    while (true) {
-        io.futexWaitTimeout(u32, &cond.epoch.raw, epoch, .{ .deadline = deadline }) catch {};
-        epoch = cond.epoch.load(.acquire);
-
-        // Consume a pending signal even after a timeout-shaped wake, so a
-        // signal never gets stuck in the state with no waiter (same race
-        // std's waitInner defends against).
-        var prev_state = cond.state.load(.monotonic);
-        while (prev_state.signals > 0) {
-            prev_state = cond.state.cmpxchgWeak(prev_state, .{
-                .waiters = prev_state.waiters - 1,
-                .signals = prev_state.signals - 1,
-            }, .acquire, .monotonic) orelse return;
-        }
-
-        if (deadline.compare(.lte, .now(io, .awake))) {
-            _ = cond.state.fetchSub(.{ .waiters = 1, .signals = 0 }, .monotonic);
-            return error.Timeout;
-        }
-    }
 }
 
 /// Drop-in for the removed std.Thread.WaitGroup (start/finish/wait subset).
@@ -204,6 +178,7 @@ pub const FetchOpts = struct {
     wait_selector: ?[:0]const u8 = null,
     dump: dump.Opts,
     dump_mode: ?Config.DumpFormat = null,
+    png_mode: screenshot.Mode = .layout,
     /// Dump only the first match instead of the document.
     selector: ?[:0]const u8 = null,
     /// Any page with an HTTP status >= 400 fails the fetch with `error.HttpError`.
@@ -214,6 +189,25 @@ pub const FetchOpts = struct {
     writer: ?*std.Io.Writer = null,
     json: bool = false,
 };
+
+fn navigateOpts(opts: FetchOpts) Frame.NavigateOpts {
+    return .{
+        .reason = .address_bar,
+        .kind = .{ .push = null },
+        .header = if (acceptsMarkdown(opts)) markdown_accept else null,
+    };
+}
+
+/// A markdown dump asks the server for markdown first, HTML second. A server
+/// that honors it sends a text/markdown document, which is dumped as-is. Not
+/// when an option needs the page's DOM, which a markdown response has none of.
+fn acceptsMarkdown(opts: FetchOpts) bool {
+    return opts.dump_mode == .markdown and opts.selector == null and
+        opts.wait_selector == null and opts.wait_script == null and
+        opts.inject_script.items.len == 0;
+}
+
+const markdown_accept = "Accept: text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,*/*;q=0.7";
 
 /// `.load`, not `.done`: pages with constant background activity never go
 /// quiescent, so `.done` just rides the `wait_ms` cap. A lone
@@ -268,10 +262,7 @@ pub fn fetch(app: *App, browser: *Browser, urls: []const [:0]const u8, opts: Fet
         const frame = page.frame().?;
         // not guaranteed to be valid after navigate
         const encoded_url = try URL.resolveNavigation(frame.call_arena, url, .{});
-        _ = try frame.navigate(encoded_url, .{
-            .reason = .address_bar,
-            .kind = .{ .push = null },
-        });
+        _ = try frame.navigate(encoded_url, navigateOpts(opts));
         pages.appendAssumeCapacity(page);
     }
 
@@ -368,6 +359,9 @@ pub fn fetch(app: *App, browser: *Browser, urls: []const [:0]const u8, opts: Fet
         if (err.* == null) {
             err.* = frame._last_navigate_error;
         }
+        if (acceptsMarkdown(opts) and std.mem.eql(u8, frame.document.getContentType(), "text/markdown")) {
+            log.info(.app, "markdown served", .{ .url = frame.url });
+        }
         if (err.* == null) {
             if (frame._bot_challenge) |challenge| {
                 log.warn(.app, "bot challenge", .{
@@ -460,6 +454,7 @@ fn followMarkdownAlternates(session: *Session, pages: []Session.PageHandle, erro
 
 fn writeResults(app: *App, opts: FetchOpts, pages: []const Session.PageHandle, errors: []?anyerror, alternates: []const bool) !void {
     const writer = opts.writer orelse return;
+    defer writer.flush() catch {};
 
     if (opts.json) {
         // A single url keeps the original bare-object output. Multiple urls are
@@ -537,14 +532,14 @@ const Binary = union(enum) {
 fn prepareBinary(arena: std.mem.Allocator, frame: *Frame, opts: FetchOpts) !Binary {
     const state = try RenderTree.resolve(arena, try dumpRoot(frame, opts.selector), opts.dump.strip, frame);
     return switch (opts.dump_mode.?) {
-        .png => .{ .png = try screenshot.preparePng(arena, state, pngOpts(frame), frame) },
+        .png => .{ .png = try screenshot.preparePng(arena, state, pngOpts(frame, opts), frame) },
         .pdf => .{ .pdf = try pdf.prepare(arena, state, .{}, frame) },
         else => unreachable,
     };
 }
 
-fn pngOpts(frame: *Frame) screenshot.Opts {
-    return .fromViewport(frame.getViewport(), true);
+fn pngOpts(frame: *Frame, opts: FetchOpts) screenshot.Opts {
+    return .fromViewport(frame.getViewport(), true, opts.png_mode);
 }
 
 fn dumpRoot(frame: *Frame, selector: ?[]const u8) !*Node {
@@ -565,16 +560,14 @@ fn dumpContent(app: *App, mode: Config.DumpFormat, opts: FetchOpts, frame: *Fram
         .html => try dump.render(state, opts.dump, writer, frame),
         .markdown => try markdown.dump(state, .{ .max_bytes = opts.dump.max_bytes }, writer, frame),
         .png => {
-            _ = try screenshot.png(arena.allocator(), state, pngOpts(frame), writer, frame);
+            _ = try screenshot.png(arena.allocator(), state, pngOpts(frame, opts), writer, frame);
         },
         .pdf => {
             try pdf.print(arena.allocator(), state, .{}, writer, frame);
         },
         .semantic_tree, .semantic_tree_text => {
-            var registry = NodeRegistry.init(app.allocator);
-            defer registry.deinit();
-
-            const st: SemanticTree = try .init(frame.call_arena, state.root, &registry, frame, .{
+            var last_id: NodeRegistry.Id = 0;
+            const st: SemanticTree = try .init(frame.call_arena, state.root, .{ .ephemeral = &last_id }, frame, .{
                 .prune = (mode == .semantic_tree_text),
             });
 
@@ -606,10 +599,12 @@ fn writeJsonEnvelope(writer: *std.Io.Writer, frame: ?*Frame, dump_mode: ?Config.
     try std.json.Stringify.value(.{
         .url = if (meta) |m| m.url else "",
         .http_status = if (meta) |m| m.status orelse 0 else 0,
+        .title = if (frame) |f| try f.getTitle() else null,
         .headers = if (meta) |m| m.headers else &.{},
         .dump = if (dump_mode) |mode| @tagName(mode) else "",
         .content = content,
         .@"error" = if (err) |e| @errorName(e) else null,
+        .terminated = if (frame) |f| f.js.env.terminatePending() else false,
         .bot_challenge = if (frame) |f| f._bot_challenge else null,
         .page_status = if (frame) |f| &f.page.status else null,
     }, .{}, writer);
@@ -707,7 +702,7 @@ pub const RC = struct {
         _ = self._refs.fetchAdd(1, .monotonic);
     }
 
-    pub fn release(self: *RC, value: anytype, page: *Page) void {
+    pub fn release(self: *RC, value: anytype, group: *PageGroup) void {
         const prev = self._refs.fetchSub(1, .acq_rel);
         assert(prev > 0, "release overflow", .{
             .type = @typeName(@TypeOf(value)),
@@ -720,7 +715,7 @@ pub const RC = struct {
             // weak-callback re-fire reads rc_poison instead of a
             // misleadingly-intact canary.
             self._canary = rc_poison;
-            value.deinit(page);
+            value.deinit(group);
         }
     }
 
@@ -743,6 +738,18 @@ test "writeJsonEnvelope: null frame" {
     }, aw.written());
     try testing.expect(std.mem.find(u8, aw.written(), "\"error\":null") != null);
     try testing.expect(std.mem.find(u8, aw.written(), "\"page_status\":null") != null);
+    try testing.expect(std.mem.find(u8, aw.written(), "\"title\":null") != null);
+}
+
+test "writeJsonEnvelope: title" {
+    var page = try testing.pageTest("structured_data.html", .{});
+    defer page.close();
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+
+    try writeJsonEnvelope(&aw.writer, page.frame().?, .markdown, "", null);
+    try testing.expectJson(.{ .title = "Blue Kettle", .dump = "markdown" }, aw.written());
 }
 
 test "writeJsonEnvelope: page status" {
@@ -756,6 +763,7 @@ test "writeJsonEnvelope: page status" {
     try writeJsonEnvelope(&aw.writer, page.frame().?, null, "", null);
     try testing.expectJson(.{
         .http_status = 200,
+        .terminated = false,
         .page_status = .{
             .js_errors = 2,
             .unsupported = .{ .webgl = 0, .canvas2d = 0 },
@@ -797,6 +805,14 @@ test "dumpContent: structured_data" {
     try dumpContent(testing.test_app, .structured_data, .{ .dump = .{} }, page.frame().?, false, &aw.writer);
     try testing.expectJson(.{
         .jsonLd = &.{"{\"@type\":\"Product\",\"name\":\"Blue Kettle\"}"},
+        .microdata = &.{.{
+            .type = &.{"https://schema.org/Product"},
+            .properties = .{
+                .name = &.{"Blue Kettle"},
+                .image = &.{"http://127.0.0.1:9582/img/kettle.jpg"},
+                .price = &.{"25"},
+            },
+        }},
         .openGraph = .{ .type = "product" },
         .meta = .{ .language = "en", .title = "Blue Kettle" },
         .links = .{ .canonical = "http://127.0.0.1:9582/products/blue-kettle" },
@@ -841,6 +857,33 @@ test "fetch: followMarkdownAlternates swaps in a page's markdown alternate" {
     var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
     try dumpContent(testing.test_app, .markdown, .{ .dump = .{} }, pages[3].frame().?, true, &aw.writer);
     try testing.expectString(@embedFile("browser/tests/markdown_source.txt"), aw.written());
+}
+
+test "fetch: a markdown dump asks the server for markdown" {
+    const session = testing.test_session;
+    defer session.closeAllPages();
+
+    const url = "http://127.0.0.1:9582/markdown-negotiated";
+    const asked = try session.createPage();
+    try asked.navigate(url, navigateOpts(.{ .dump = .{}, .dump_mode = .markdown }));
+    // A markdown response has no DOM for the selector to match.
+    const not_asked = try session.createPage();
+    try not_asked.navigate(url, navigateOpts(.{ .dump = .{}, .dump_mode = .markdown, .selector = "h1" }));
+    var runner = session.runner(.{});
+    try runner.waitForAll(2000, .{ .until = .load });
+
+    var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    try dumpContent(testing.test_app, .markdown, .{ .dump = .{} }, asked.frame().?, false, &aw.writer);
+    try testing.expectString("# Negotiated\n\nSent as *markdown*.\n", aw.written());
+
+    aw.clearRetainingCapacity();
+    try dumpContent(testing.test_app, .markdown, .{ .dump = .{} }, not_asked.frame().?, false, &aw.writer);
+    try testing.expectString("\n# Negotiated\n\nSent as HTML.\n", aw.written());
+
+    // Injected scripts run against the DOM too.
+    var scripts: std.ArrayList([]const u8) = .empty;
+    try scripts.append(testing.arena_allocator, "1");
+    try testing.expect(!acceptsMarkdown(.{ .dump = .{}, .dump_mode = .markdown, .inject_script = scripts }));
 }
 
 test "fetch: followMarkdownAlternates keeps a page that failed" {

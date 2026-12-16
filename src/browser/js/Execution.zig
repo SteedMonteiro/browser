@@ -29,9 +29,11 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const Value = @import("Value.zig");
+const Thrown = @import("Thrown.zig");
 const Function = @import("Function.zig");
 const Context = @import("Context.zig");
 const Scheduler = @import("Scheduler.zig");
+const ExecutionHandle = @import("handle.zig").ExecutionHandle;
 const Page = @import("../Page.zig");
 const Session = @import("../Session.zig");
 const Factory = @import("../Factory.zig");
@@ -69,6 +71,11 @@ url: *[:0]const u8,
 
 // Pointer to the charset field of the global (Page or WorkerGlobalScope).
 charset: *[]const u8,
+
+/// For an object that keeps its realm beyond the call that created it.
+pub fn handle(self: *const Execution) ExecutionHandle {
+    return .{ .anchor = self.js.anchor };
+}
 
 pub fn dupeString(self: *const Execution, value: []const u8) ![]const u8 {
     if (String.intern(value)) |v| {
@@ -179,8 +186,8 @@ pub fn dispatch(
     return self.js.global.dispatch(target, event, opts);
 }
 
-pub fn reportError(self: *const Execution, err: Value) !void {
-    return self.js.global.reportError(err);
+pub fn reportException(self: *const Execution, thrown: Thrown) !void {
+    return self.js.global.reportException(thrown);
 }
 
 pub fn hasDirectListeners(self: *const Execution, target: *EventTarget, typ: []const u8) bool {

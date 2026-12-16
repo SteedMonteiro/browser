@@ -64,30 +64,10 @@ pub const ErrorLocation = struct {
     url: []const u8 = "",
     line: u32 = 0,
     column: u32 = 0,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+    // The message's script was compiled with js.Local.CompileOptions.muted.
+    muted: bool = false,
 };
-
-pub fn errorLocation(self: Value, allocator: Allocator) !ErrorLocation {
-    const l = self.local;
-    const message = v8.v8__Exception__CreateMessage(l.isolate.handle, self.handle) orelse return .{};
-
-    var location: ErrorLocation = .{};
-    const line = v8.v8__Message__GetLineNumber(message, l.handle);
-    if (line > 0) {
-        location.line = @intCast(line);
-    }
-    // V8's column is 0-based.
-    const column = v8.v8__Message__GetStartColumn(message);
-    if (column >= 0) {
-        location.column = @intCast(column + 1);
-    }
-    if (v8.v8__Message__GetScriptResourceName(message)) |handle| {
-        const name: Value = .{ .local = l, .handle = handle };
-        if (name.isString()) |str| {
-            location.url = try str.toSliceWithAlloc(allocator);
-        }
-    }
-    return location;
-}
 
 pub fn isNull(self: Value) bool {
     return v8.v8__Value__IsNull(self.handle);
@@ -141,6 +121,39 @@ pub fn isFalse(self: Value) bool {
     return v8.v8__Value__IsFalse(self.handle);
 }
 
+/// `self instanceof T`, for a type the bridge registers
+pub fn instanceOf(self: Value, comptime T: type) bool {
+    const local = self.local;
+    const class = v8.v8__FunctionTemplate__GetFunction(local.ctx.templates[T.JsApi.Meta.class_id], local.handle) orelse return false;
+    var out: v8.MaybeBool = undefined;
+    v8.v8__Value__InstanceOf(self.handle, local.handle, @ptrCast(class), &out);
+    return out.has_value and out.value;
+}
+
+/// Whether the object carries the private flag `name` (see Env.PrivateSymbols)
+pub fn hasPrivateFlag(self: Value, comptime name: []const u8) bool {
+    if (!self.isObject()) {
+        return false;
+    }
+    var out: v8.MaybeBool = undefined;
+    v8.v8__Object__HasPrivate(@ptrCast(self.handle), self.local.handle, self.privateKey(name), &out);
+    return out.has_value and out.value;
+}
+
+/// Sets the private flag `name` on the object. A non-object is left alone.
+pub fn setPrivateFlag(self: Value, comptime name: []const u8) void {
+    if (!self.isObject()) {
+        return;
+    }
+    var out: v8.MaybeBool = undefined;
+    v8.v8__Object__SetPrivate(@ptrCast(self.handle), self.local.handle, self.privateKey(name), self.local.isolate.initTrue(), &out);
+}
+
+fn privateKey(self: Value, comptime name: []const u8) *const v8.Private {
+    const local = self.local;
+    return v8.v8__Global__Get(&@field(local.ctx.env.private_symbols, name).handle, local.isolate.handle).?;
+}
+
 pub fn isTypedArray(self: Value) bool {
     return v8.v8__Value__IsTypedArray(self.handle);
 }
@@ -153,9 +166,63 @@ pub fn isArrayBuffer(self: Value) bool {
     return v8.v8__Value__IsArrayBuffer(self.handle);
 }
 
+pub fn isSharedArrayBuffer(self: Value) bool {
+    return v8.v8__Value__IsSharedArrayBuffer(self.handle);
+}
+
+/// Reads the buffer's internal slot: the `detached` property is an accessor
+/// that page code can redefine.
+pub fn isDetachedArrayBuffer(self: Value) bool {
+    // caller must ensure self.isArrayBuffer()
+    return v8.v8__ArrayBuffer__WasDetached(@ptrCast(self.handle));
+}
+
+/// False for the buffer of a WebAssembly.Memory.
+pub fn isDetachableArrayBuffer(self: Value) bool {
+    // caller must ensure self.isArrayBuffer()
+    return v8.v8__ArrayBuffer__IsDetachable(@ptrCast(self.handle));
+}
+
+/// Detaches the buffer itself: its `transfer` method is page code's to
+/// redefine.
+pub fn detachArrayBuffer(self: Value) !void {
+    // caller must ensure self.isDetachableArrayBuffer(): V8 aborts otherwise
+    var out: v8.MaybeBool = undefined;
+    v8.v8__ArrayBuffer__Detach(@ptrCast(self.handle), &out);
+    if (!out.has_value) {
+        return error.JsException;
+    }
+}
+
+/// Whether this converts to a WebIDL BufferSource: an ArrayBuffer, or a view
+/// onto one. Without [AllowShared], a SharedArrayBuffer, or a view onto one,
+/// doesn't.
+pub fn isBufferSource(self: Value) bool {
+    if (self.isArrayBuffer()) {
+        return true;
+    }
+    if (!self.isArrayBufferView()) {
+        return false;
+    }
+    const view: *const v8.ArrayBufferView = @ptrCast(self.handle);
+    return !js.arrayBufferIsShared(v8.v8__ArrayBufferView__Buffer(view).?);
+}
+
+/// Whether this is an ArrayBuffer, or a view onto one, that has been detached.
+pub fn isDetachedBufferSource(self: Value) bool {
+    if (self.isArrayBuffer()) {
+        return self.isDetachedArrayBuffer();
+    }
+    if (!self.isArrayBufferView()) {
+        return false;
+    }
+    const view: *const v8.ArrayBufferView = @ptrCast(self.handle);
+    return v8.v8__ArrayBuffer__WasDetached(v8.v8__ArrayBufferView__Buffer(view).?);
+}
+
 pub fn taggedOpaque(self: Value) ?TaggedOpaque {
     // caller must ensure self.isObject()
-    return TaggedOpaque.fromObject(@ptrCast(self.handle));
+    return TaggedOpaque.fromObject(self.local.isolate.handle, @ptrCast(self.handle));
 }
 
 // === for JS values: identity for objects, value equality for primitives.
@@ -304,11 +371,6 @@ pub fn toBool(self: Value) bool {
     return v8.v8__Value__BooleanValue(self.handle, self.local.isolate.handle);
 }
 
-pub fn typeOf(self: Value) js.String {
-    const str_handle = v8.v8__Value__TypeOf(self.handle, self.local.isolate.handle).?;
-    return js.String{ .local = self.local, .handle = str_handle };
-}
-
 pub fn toF16(self: Value) !f16 {
     return @floatCast(try self.toF64());
 }
@@ -384,34 +446,30 @@ pub fn toStringSliceWithAlloc(self: Value, allocator: Allocator) ![]u8 {
     return (try self.toString()).toSliceWithAlloc(allocator);
 }
 
-pub fn toJson(self: Value, allocator: Allocator) ![]u8 {
+/// `JSON.stringify(self)`, or null where that returns undefined: undefined, a
+/// function, a symbol, or a `toJSON` that returns one of those.
+pub fn toJson(self: Value, allocator: Allocator) !?[]u8 {
     const local = self.local;
     const str_handle = v8.v8__JSON__Stringify(local.handle, self.handle, null) orelse return error.JsException;
-    return js.String.toSliceWithAlloc(.{ .local = local, .handle = str_handle }, allocator);
+    const json = try js.String.toSliceWithAlloc(.{ .local = local, .handle = str_handle }, allocator);
+    // V8 coerces JSON.stringify's undefined to the string "undefined", which
+    // no JSON text can be.
+    return if (std.mem.eql(u8, json, "undefined")) null else json;
 }
 
 pub fn jsonStringify(self: Value, jws: anytype) !void {
     const local = self.local;
-    const v = self.toJson(local.call_arena) catch return error.WriteFailed;
-    // V8's JSON::Stringify finishes by calling Object::ToString on whatever
-    // i::JsonStringify returns. For values that JSON.stringify treats as
-    // non-serializable at the top level (undefined, functions, symbols),
-    // i::JsonStringify yields the undefined sentinel, and ToString coerces
-    // it to the JS string "undefined". Writing those 9 bytes raw embeds a
-    // bare `undefined` token into the JSON stream — invalid per RFC 8259.
-    // Map that case to `null`, matching what JSON.stringify emits when an
-    // unserializable value sits in an array slot.
-    if (std.mem.eql(u8, v, "undefined")) {
-        return jws.write(null);
-    }
+    // Unserializable at the top level: write what JSON.stringify emits for
+    // one in an array slot.
+    const v = (self.toJson(local.call_arena) catch return error.WriteFailed) orelse return jws.write(null);
     jws.beginWriteRaw() catch return error.WriteFailed;
     jws.writer.writeAll(v) catch return error.WriteFailed;
     jws.endWriteRaw();
 }
 
 // Clones host objects listed in cloneable_types; throws a DataCloneError for
-// any other. Does not support transferables which require additional delegate
-// callbacks.
+// any other. Transferring MessagePorts goes through serializeTransfer /
+// deserializeTransfer (see MessagePort.cloneMessage).
 pub fn structuredClone(self: Value) !Value {
     return self.structuredCloneTo(self.local);
 }
@@ -442,9 +500,17 @@ pub const Serialized = struct {
 // Serialize `self` into a V8-owned buffer. The caller must call deinit on the
 // result. Raises a JS exception (DataCloneError) for unserializable values.
 pub fn serialize(self: Value) !Serialized {
+    return self.serializeTransfer(&.{});
+}
+
+// Like serialize, but each MessagePort in `transfer` is written as its index
+// in that list, for deserializeTransfer to swap in the moved port. A port not
+// in `transfer` is still a DataCloneError.
+pub fn serializeTransfer(self: Value, transfer: []const *MessagePort) !Serialized {
     var delegate_ctx = CloneDelegate.SerializeContext{
         .local = self.local,
         .serializer = undefined,
+        .transfer = transfer,
     };
     const serializer = v8.v8__ValueSerializer__New(self.local.isolate.handle, &.{
         .data = &delegate_ctx,
@@ -472,9 +538,16 @@ pub fn serialize(self: Value) !Serialized {
 // Deserialize a structured-serialized buffer (from `serialize`) into a value in
 // `local`'s context. A malformed buffer surfaces as error.JsException.
 pub fn deserialize(local: *const js.Local, bytes: []const u8) !Value {
+    return deserializeTransfer(local, bytes, &.{});
+}
+
+// `ports` are the transferred ports, already moved into `local`'s context, in
+// the order of the `transfer` list given to serializeTransfer.
+pub fn deserializeTransfer(local: *const js.Local, bytes: []const u8, ports: []const *MessagePort) !Value {
     var delegate_ctx = CloneDelegate.DeserializeContext{
         .local = local,
         .deserializer = undefined,
+        .ports = ports,
     };
     const deserializer = v8.v8__ValueDeserializer__New(local.isolate.handle, bytes.ptr, bytes.len, &.{
         .data = &delegate_ctx,
@@ -511,7 +584,13 @@ const cloneable_types = .{
     @import("../webapi/webcodecs/encoded_chunk.zig").EncodedVideoChunk,
     @import("../webapi/webcodecs/AudioData.zig"),
     @import("../webapi/webcodecs/VideoFrame.zig"),
+    @import("../webapi/CryptoKey.zig"),
 };
+
+const MessagePort = @import("../webapi/MessagePort.zig");
+
+// Tag for a transferred MessagePort, after the cloneable_types tags.
+const transferred_port_tag: u32 = cloneable_types.len;
 
 comptime {
     // writeHostObject relies on subtypes coming after their prototypes.
@@ -538,8 +617,9 @@ pub const StructuredWriter = struct {
         v8.v8__ValueSerializer__WriteUint64(self.serializer, value);
     }
 
-    pub fn writeBytes(self: *const StructuredWriter, bytes: []const u8) void {
-        v8.v8__ValueSerializer__WriteUint32(self.serializer, @intCast(bytes.len));
+    pub fn writeBytes(self: *const StructuredWriter, bytes: []const u8) !void {
+        const len = std.math.cast(u32, bytes.len) orelse return error.DataClone;
+        v8.v8__ValueSerializer__WriteUint32(self.serializer, len);
         if (bytes.len > 0) {
             v8.v8__ValueSerializer__WriteRawBytes(self.serializer, bytes.ptr, bytes.len);
         }
@@ -587,23 +667,32 @@ const CloneDelegate = struct {
     const SerializeContext = struct {
         local: *const js.Local,
         serializer: *v8.ValueSerializer,
+        transfer: []const *MessagePort,
     };
 
     const DeserializeContext = struct {
         local: *const js.Local,
         deserializer: *v8.ValueDeserializer,
+        ports: []const *MessagePort,
     };
 
     // Called when V8 encounters an object with embedder fields, i.e. one of
     // our wrapped Zig instances. Serialize it if its type (or a prototype)
     // is in cloneable_types, otherwise throw a DataCloneError. V8 asserts
     // has_exception() after a false return, so we must throw here.
-    fn writeHostObject(data: ?*anyopaque, _: ?*v8.Isolate, object: ?*const v8.Object) callconv(.c) v8.MaybeBool {
+    fn writeHostObject(data: ?*anyopaque, isolate: ?*v8.Isolate, object: ?*const v8.Object) callconv(.c) v8.MaybeBool {
         const ctx: *SerializeContext = @ptrCast(@alignCast(data.?));
 
         blk: {
             const obj = object orelse break :blk;
-            const tao = TaggedOpaque.fromObject(obj) orelse break :blk;
+            const tao = TaggedOpaque.fromObject(isolate.?, obj) orelse break :blk;
+
+            if (tao.as(MessagePort)) |port| {
+                const index = std.mem.findScalar(*MessagePort, ctx.transfer, port) orelse break :blk;
+                v8.v8__ValueSerializer__WriteUint32(ctx.serializer, transferred_port_tag);
+                v8.v8__ValueSerializer__WriteUint32(ctx.serializer, @intCast(index));
+                return .{ .has_value = true, .value = true };
+            }
 
             // Serialize as the closest cloneable type: subtypes are listed
             // after their prototypes, so the last match is the closest.
@@ -637,6 +726,12 @@ const CloneDelegate = struct {
 
         var tag: u32 = undefined;
         if (v8.v8__ValueDeserializer__ReadUint32(ctx.deserializer, &tag)) {
+            if (tag == transferred_port_tag) {
+                return readTransferredPort(ctx) orelse {
+                    throwDataCloneException(local, null);
+                    return null;
+                };
+            }
             var reader = StructuredReader{ .local = local, .deserializer = ctx.deserializer };
             inline for (cloneable_types, 0..) |T, i| {
                 if (tag == i) {
@@ -650,6 +745,18 @@ const CloneDelegate = struct {
 
         throwDataCloneException(local, null);
         return null;
+    }
+
+    fn readTransferredPort(ctx: *DeserializeContext) ?*const v8.Object {
+        var index: u32 = undefined;
+        if (!v8.v8__ValueDeserializer__ReadUint32(ctx.deserializer, &index)) {
+            return null;
+        }
+        if (index >= ctx.ports.len) {
+            return null;
+        }
+        const js_obj = ctx.local.mapZigInstanceToJs(null, ctx.ports[index]) catch return null;
+        return js_obj.handle;
     }
 
     fn readCloneable(comptime T: type, reader: *StructuredReader) ?*const v8.Object {
@@ -667,8 +774,7 @@ const CloneDelegate = struct {
         const msg: ?[]const u8 = blk: {
             const handle = message orelse break :blk null;
             const str = js.String{ .local = local, .handle = handle };
-            // the exception can outlive this call; dupe onto the context arena
-            break :blk str.toSliceWithAlloc(local.ctx.arena.allocator()) catch null;
+            break :blk str.toSliceWithAlloc(local.ctx.identity_arena) catch null;
         };
         throwDataCloneException(local, msg);
     }
@@ -728,6 +834,17 @@ pub fn toObject(self: Value) js.Object {
 pub fn toArray(self: Value) js.Array {
     if (comptime lp.IS_DEBUG) {
         std.debug.assert(self.isArray());
+    }
+
+    return .{
+        .local = self.local,
+        .handle = @ptrCast(self.handle),
+    };
+}
+
+pub fn toFunction(self: Value) js.Function {
+    if (comptime lp.IS_DEBUG) {
+        std.debug.assert(self.isFunction());
     }
 
     return .{
@@ -898,13 +1015,14 @@ const Inert = struct {
 
         fn ownDataProperty(self: *State, object: *const v8.Object, key: []const u8) ?*const v8.Value {
             const local = self.local;
-            const descriptor = v8.v8__Object__GetOwnPropertyDescriptor(object, local.handle, local.isolate.initStringHandle(key)) orelse return null;
+            const key_handle = local.isolate.initStringHandle(key) catch return null;
+            const descriptor = v8.v8__Object__GetOwnPropertyDescriptor(object, local.handle, key_handle) orelse return null;
             if (v8.v8__Value__IsObject(descriptor) == false) {
                 return null;
             }
 
             // An accessor descriptor has no own `value`, and a Get would then reach Object.prototype.
-            const value_key = local.isolate.initStringHandle("value");
+            const value_key = local.isolate.initStringHandle("value") catch return null;
             var has: v8.MaybeBool = undefined;
             v8.v8__Object__HasOwnProperty(@ptrCast(descriptor), local.handle, value_key, &has);
             if (has.has_value == false or has.value == false) {
@@ -1058,7 +1176,7 @@ test "Value: persisted handle early-release swap-removes and fixes up indices" {
     frame.js.localScope(&ls);
     defer ls.deinit();
 
-    const tracker = &frame.js.page.globals;
+    const tracker = &frame.js.page.group.globals;
     const base = tracker.list.items.len;
 
     var a = try (try ls.local.exec("({a:1})", null)).persist();

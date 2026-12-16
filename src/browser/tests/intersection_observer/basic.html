@@ -1,8 +1,10 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 <div id="target" style="width: 100px; height: 100px;">Target Element</div>
 
-<script id="basic">
+<script id="basic" type=module>
+    const state = await testing.async();
     const target = document.getElementById('target');
     let callbackCalled = false;
     let entries = null;
@@ -13,8 +15,11 @@
     });
 
     observer.observe(target);
+    await testing.nextFrame();
+    observer.disconnect();
 
-    testing.onload(() => {
+    state.resolve();
+    await state.done(() => {
         testing.expectEqual(true, callbackCalled);
         testing.expectEqual(1, entries.length);
 
@@ -27,73 +32,72 @@
         testing.expectEqual('object', typeof entry.intersectionRect);
         testing.expectEqual('number', typeof entry.time);
         testing.expectEqual(true, entry.time > 0);
-
-        observer.disconnect();
     });
 </script>
 
-<script id=detached>
-  {
-    // A detached target receives an initial non-intersection.
-    let count = 0;
-    let initial = null;
-    const div = document.createElement('div');
-    const observer = new IntersectionObserver((entries) => {
-      count += 1;
-      initial = entries[0];
-    });
-    observer.observe(div);
+<script id=detached type=module>
+  const state = await testing.async();
 
-    testing.onload(() => {
-      testing.expectEqual(1, count);
-      testing.expectEqual(false, initial.isIntersecting);
-      testing.expectEqual(0, initial.intersectionRatio);
-      observer.disconnect();
-    });
-  }
+  // The first check always reports, so a target that isn't connected gets
+  // one non-intersecting entry, with zero rects (rootBounds included).
+  const neverAttached = [];
+  const div = document.createElement('div');
+  new IntersectionObserver((entries) => {
+    neverAttached.push(...entries);
+  }).observe(div);
 
-  {
-    // Having a parent outside the document still does not intersect.
-    let count = 0;
-    let initial = null;
-    const div1 = document.createElement('div');
-    const div2 = document.createElement('div');
-    const observer = new IntersectionObserver((entries) => {
-      count += 1;
-      initial = entries[0];
-    });
-    observer.observe(div1);
-    div2.appendChild(div1);
-    testing.onload(() => {
-      testing.expectEqual(1, count);
-      testing.expectEqual(false, initial.isIntersecting);
-      testing.expectEqual(0, initial.intersectionRatio);
-      observer.disconnect();
-    });
-  }
+  // has a parent, but never connected
+  const neverConnected = [];
+  const div1 = document.createElement('div');
+  const div2 = document.createElement('div');
+  new IntersectionObserver((entries) => {
+    neverConnected.push(...entries);
+  }).observe(div1);
+  div2.appendChild(div1);
 
-  {
-    // Observed in a detached subtree, then attached before delivery.
-    const seen = [];
-    const div1 = document.createElement("div");
-    const div2 = document.createElement("div");
-    div2.appendChild(div1);
-    new IntersectionObserver(entries => {
-      for (const entry of entries) seen.push(entry.isIntersecting);
-    }).observe(div1);
-    document.body.appendChild(div2);
-    testing.onload(() => {
-      testing.expectEqual([true], seen);
-    });
-  }
+  // connected when observed, removed in the same task: checked after the script
+  const removed = [];
+  const div5 = document.body.appendChild(document.createElement('div'));
+  new IntersectionObserver((entries) => {
+    for (const entry of entries) removed.push(entry.isIntersecting);
+  }).observe(div5);
+  div5.remove();
+
+  // observed inside a detached subtree, reported once the subtree is connected
+  const seen = [];
+  const div3 = document.createElement('div');
+  const div4 = document.createElement('div');
+  div4.appendChild(div3);
+  new IntersectionObserver((entries) => {
+    for (const entry of entries) seen.push(entry.isIntersecting);
+  }).observe(div3);
+  document.body.appendChild(div4);
+
+  await testing.nextFrame();
+
+  state.resolve();
+  await state.done(() => {
+    const zero = { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
+    for (const entries of [neverAttached, neverConnected]) {
+      testing.expectEqual(1, entries.length);
+      const entry = entries[0];
+      testing.expectEqual(false, entry.isIntersecting);
+      testing.expectEqual(0, entry.intersectionRatio);
+      testing.expectEqual(zero, entry.boundingClientRect.toJSON());
+      testing.expectEqual(zero, entry.intersectionRect.toJSON());
+      testing.expectEqual(zero, entry.rootBounds.toJSON());
+    }
+    testing.expectEqual(div, neverAttached[0].target);
+    testing.expectEqual(div1, neverConnected[0].target);
+    testing.expectEqual([false], removed);
+    testing.expectEqual([true], seen);
+  });
 </script>
 
 <script id=detached_document type=module>
   // connected to a document that never renders, reported once adopted into
   // this one (WPT intersection-observer/target-in-detached-document.html)
   const state = await testing.async();
-  // WPT's waitForNotification: two frames, then a task
-  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve))));
 
   const seen = [];
   const doc = document.implementation.createHTMLDocument('');
@@ -102,14 +106,34 @@
     for (const entry of entries) seen.push(entry.isIntersecting);
   }).observe(div);
 
-  await nextFrame();
+  await testing.nextFrame();
   const before = seen.slice();
   document.body.appendChild(div);
-  await nextFrame();
+  await testing.nextFrame();
 
   state.resolve();
   await state.done(() => {
     testing.expectEqual([], before);
     testing.expectEqual([true], seen);
+  });
+</script>
+
+<script id=delivered_at_rendering_update type=module>
+  // The spec delivers from the next rendering update, in a task.
+  const state = await testing.async();
+  const target = document.getElementById('target');
+  let count = 0;
+  const observer = new IntersectionObserver(() => { count += 1; });
+  observer.observe(target);
+  await Promise.resolve();
+  await Promise.resolve();
+  const in_microtasks = count;
+  await testing.nextFrame();
+  observer.disconnect();
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(0, in_microtasks);
+    testing.expectEqual(1, count);
   });
 </script>

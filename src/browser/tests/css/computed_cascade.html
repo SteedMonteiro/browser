@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<head>
+  <meta name=lp-mode content=test>
+  <script src="../testing.js"></script>
+  <link rel=stylesheet href="/styles/images.css">
+</head>
+
+<!--
+  getComputedStyle for properties layout doesn't track, declared by
+  stylesheets. Values match Chrome.
+-->
+
+<style>
+  :root { --accent: rgb(1, 2, 3); --style: italic; }
+  #outer { color: rgb(10, 20, 30); cursor: pointer; isolation: isolate; }
+  .plain { text-align: center; }
+  div.plain { text-align: right; }
+  .later { font-style: italic; }
+  .later { font-style: oblique; }
+  .strong { font-variant-caps: small-caps !important; }
+  #inner { font-variant-caps: normal; }
+  span { caret-color: rgb(7, 8, 9); }
+  [data-x] { text-decoration-style: dotted; }
+  .a, #nope, .b { list-style-position: inside; }
+  .vars { accent-color: var(--accent); font-style: var(--style); caret-color: var(--missing, rgb(4, 5, 6)); }
+  .broken { cursor: var(--missing); }
+  .keywords { color: initial; cursor: inherit; isolation: inherit; text-align: unset; }
+  .inline { cursor: help; isolation: isolate !important; }
+  :where(.plain) { text-indent: 0px; object-fit: cover; }
+  #inner::before { object-fit: contain; }
+  #inner:focus { object-fit: fill; }
+
+  @media (min-width: 1px) { .media { cursor: wait; } }
+  @media (max-width: 1px) { .media { cursor: crosshair; } }
+  @supports (display: grid) { .supports { cursor: move; } }
+  @supports (not-a-real-property: 1) { .supports { cursor: crosshair; } }
+
+  @layer base, theme;
+  @layer theme { .layered { cursor: text; isolation: isolate !important; } }
+  @layer base { .layered { cursor: cell; isolation: auto !important; } }
+  .unlayered { cursor: grab; }
+  @layer theme { .unlayered { cursor: text; } }
+
+  #box { width: 400px; }
+  .centered { width: 100px; margin: 10px auto 20px; }
+  .percent { margin-left: 25%; margin-top: 2px; }
+  .gone { display: none; margin-left: auto; margin-top: 5px; width: 75%; }
+
+  .nest { cursor: zoom-in; & > .child { cursor: zoom-out; } }
+
+  [data-mode=dark] .themed { cursor: crosshair; }
+  [data-mode=dark] { caret-color: rgb(1, 1, 1); }
+  .fw:focus-within .fw-target { cursor: not-allowed; }
+  #fw:focus-within { outline-style: solid; }
+  .first + .follows { cursor: row-resize; }
+
+  .font { font: italic small-caps 700 12px/30px Georgia, serif; }
+  .font-then-style { font: 12px serif; font-style: italic; }
+  .style-then-font { font-style: italic; font: 12px serif; }
+  .font-important { font-style: oblique !important; font: 12px serif; }
+  .font-var { --f: 13px/20px Arial; font: var(--f); }
+  .font-broken { font: var(--missing); }
+  .flex-two { flex: 2; }
+  .flex-none { flex: none; }
+  .flex-zero { flex: 1 3 0; }
+  .flow { flex-flow: column wrap; }
+  .gaps { gap: 5px 2%; }
+  .bordered { border: 2px dotted rgb(1, 2, 3); }
+  .bordered-top { border-top: dashed; }
+
+  .valid { row-gap: 10px; flex-grow: 3; order: 2; align-items: center; }
+  .valid.invalid { row-gap: -10px; flex-grow: -1; order: 1.5; align-items: filler; flex-direction: filler; text-combine-upright: digits calc(1 + 2); shape-outside: inset(-50 -50px 50px 50px); }
+  .gap-var { --neg: -5px; row-gap: var(--neg); }
+
+  .redeclared-1 { font-style: italic; font: 12px serif; font-style: oblique; }
+  .redeclared-2 { font: 12px serif; font-style: italic; font: 14px x; }
+  .redeclared-3 { border-top-color: rgb(1, 1, 1); border: 1px solid rgb(2, 2, 2); border-top-color: rgb(3, 3, 3); }
+  .border-zero { border: 0; }
+  .font-calc { font: calc(700) 12px serif; }
+  .flex-calc { flex: calc(2) calc(3); }
+
+  .bg-sheet { background: #00ff00; }
+  .bg-full { background: linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) no-repeat right 5px top / 10px fixed content-box rgb(1, 2, 3); }
+  .bg-layers { background: linear-gradient(rgb(1, 1, 1), rgb(2, 2, 2)) 0 0 repeat no-repeat, rgb(4, 5, 6) text; }
+  .bg-then-color { background: rgb(1, 1, 1); background-color: rgb(2, 2, 2); }
+  .bg-color-then { background-color: rgb(2, 2, 2); background: center; }
+  .bg-invalid { background-color: rgb(7, 7, 7); }
+  .bg-invalid.bg-invalid { background: rgb(1, 1, 1), none; }
+  .bg-var { --bg: rgb(8, 9, 10) bottom; background: var(--bg); }
+  .bg-position { background-position: right 10% bottom; }
+  .img-url { background-image: url(doc.png); }
+  .img-gradients { background-image: Linear-Gradient(to top right, RED 0 50%, #00f), radial-gradient(circle at left top, red, blue), conic-gradient(from 0.25turn, red, blue); }
+</style>
+
+<div id=outer>
+  <div id=inner class="plain later strong" data-x><span id=leaf></span></div>
+</div>
+<div id=multi class=b></div>
+<div id=vars class=vars></div>
+<div id=broken-parent style="cursor: help"><div id=broken class=broken></div></div>
+<div id=keywords-parent style="color: rgb(9, 9, 9); cursor: move; isolation: isolate; text-align: right">
+  <div id=keywords class=keywords></div>
+</div>
+<div id=inline class=inline style="cursor: progress; isolation: auto"></div>
+<div id=media class=media></div>
+<div id=supports class=supports></div>
+<div id=layered class=layered></div>
+<div id=unlayered class="unlayered"></div>
+<div id=nest class=nest><div id=nested class=child></div></div>
+<div id=dynamic></div>
+<div id=box>
+  <div id=centered class=centered></div>
+  <div id=percent class=percent></div>
+  <div id=gone class=gone></div>
+  <div id=inline-auto style="width: 200px; margin-left: auto"></div>
+</div>
+
+<div id=theme><div id=themed class=themed></div></div>
+<div id=fw class=fw><input id=fw-input><div id=fw-target class=fw-target></div></div>
+<div id=font class=font><span id=font-child></span></div>
+<div id=font-then-style class=font-then-style></div>
+<div id=style-then-font class=style-then-font></div>
+<div id=font-important class=font-important></div>
+<div id=font-inline style="font: oblique 12px monospace"></div>
+<div id=font-inline-then style="font: 12px monospace; font-family: serif"></div>
+<div id=font-var class=font-var></div>
+<div style="font-style: italic"><div id=font-broken class=font-broken></div></div>
+<div id=flex-two class=flex-two></div>
+<div id=flex-none class=flex-none></div>
+<div id=flex-zero class=flex-zero></div>
+<div id=flow class=flow></div>
+<div id=gaps class=gaps></div>
+<div id=bordered class=bordered></div>
+<div id=bordered-top class=bordered-top></div>
+<div id=invalid class="valid invalid"></div>
+<div id=gap-var class=gap-var></div>
+<div id=redeclared-1 class=redeclared-1></div>
+<div id=redeclared-2 class=redeclared-2></div>
+<div id=redeclared-3 class=redeclared-3></div>
+<div id=redeclared-js></div>
+<div id=border-zero class=border-zero></div>
+<div id=font-calc class=font-calc></div>
+<div id=flex-calc class=flex-calc></div>
+<div id=bg-sheet class=bg-sheet></div>
+<div id=bg-inline style="background: #ffffff"></div>
+<div id=bg-gradient style="background: linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"></div>
+<div id=ext-bg class=ext-bg></div>
+<div id=ext-bg-short class=ext-bg-short></div>
+<div id=img-url class=img-url></div>
+<div id=img-inline style="background-image: url('a b.png'), image-set('x.png' 2x)"></div>
+<div id=img-gradients class=img-gradients></div>
+<div id=bg-full class=bg-full></div>
+<div id=bg-layers class=bg-layers></div>
+<div id=bg-then-color class=bg-then-color></div>
+<div id=bg-color-then class=bg-color-then></div>
+<div id=bg-invalid class=bg-invalid></div>
+<div id=bg-var class=bg-var></div>
+<div id=bg-position class=bg-position></div>
+<div id=bg-js></div>
+<style id=kept-first>.kept { cursor: text; } .kept-tie { caret-color: rgb(1, 1, 1); }</style>
+<style id=kept-second>.kept { cursor: cell; } .kept-tie { caret-color: rgb(2, 2, 2); }</style>
+<div id=kept class="kept kept-tie"></div>
+<div id=siblings><div id=first class=first></div><div id=follows class=follows></div></div>
+
+<script id=selectors>
+{
+  const inner = getComputedStyle($('#inner'));
+  // the more specific selector
+  testing.expectEqual('right', inner.textAlign);
+  // the later of two equal ones
+  testing.expectEqual('oblique', inner.fontStyle);
+  // !important over an id
+  testing.expectEqual('small-caps', inner.fontVariantCaps);
+  testing.expectEqual('dotted', inner.textDecorationStyle);
+  testing.expectEqual('cover', inner.objectFit);
+  testing.expectEqual('rgb(7, 8, 9)', getComputedStyle($('#leaf')).caretColor);
+  testing.expectEqual('inside', getComputedStyle($('#multi')).listStylePosition);
+}
+</script>
+
+<script id=inheritance>
+{
+  const outer = getComputedStyle($('#outer'));
+  const inner = getComputedStyle($('#inner'));
+  const leaf = getComputedStyle($('#leaf'));
+  testing.expectEqual('rgb(10, 20, 30)', outer.color);
+  testing.expectEqual('rgb(10, 20, 30)', inner.color);
+  testing.expectEqual('rgb(10, 20, 30)', leaf.color);
+  testing.expectEqual('pointer', leaf.cursor);
+  testing.expectEqual('oblique', leaf.fontStyle);
+
+  // not inherited
+  testing.expectEqual('isolate', outer.isolation);
+  testing.expectEqual('auto', inner.isolation);
+  testing.expectEqual('none', leaf.textDecorationLine);
+}
+</script>
+
+<script id=variables>
+{
+  const vars = getComputedStyle($('#vars'));
+  testing.expectEqual('rgb(1, 2, 3)', vars.accentColor);
+  testing.expectEqual('italic', vars.fontStyle);
+  testing.expectEqual('rgb(4, 5, 6)', vars.caretColor);
+
+  // invalid at computed-value time: unset, so cursor inherits
+  testing.expectEqual('help', getComputedStyle($('#broken')).cursor);
+}
+</script>
+
+<script id=keywords>
+{
+  const cs = getComputedStyle($('#keywords'));
+  testing.expectEqual('rgb(0, 0, 0)', cs.color);
+  testing.expectEqual('move', cs.cursor);
+  testing.expectEqual('isolate', cs.isolation);
+  // unset on an inherited property inherits
+  testing.expectEqual('right', cs.textAlign);
+}
+</script>
+
+<script id=inline_style>
+{
+  const el = $('#inline');
+  // the style attribute beats the rule, an !important rule beats it
+  testing.expectEqual('progress', getComputedStyle(el).cursor);
+  testing.expectEqual('isolate', getComputedStyle(el).isolation);
+
+  el.style.setProperty('isolation', 'auto', 'important');
+  testing.expectEqual('auto', getComputedStyle(el).isolation);
+
+  el.style.cursor = '';
+  testing.expectEqual('help', getComputedStyle(el).cursor);
+}
+</script>
+
+<script id=at_rules>
+{
+  testing.expectEqual('wait', getComputedStyle($('#media')).cursor);
+  testing.expectEqual('move', getComputedStyle($('#supports')).cursor);
+
+  // the later layer wins, the earlier one for !important
+  testing.expectEqual('text', getComputedStyle($('#layered')).cursor);
+  testing.expectEqual('auto', getComputedStyle($('#layered')).isolation);
+  // unlayered beats any layer
+  testing.expectEqual('grab', getComputedStyle($('#unlayered')).cursor);
+
+  testing.expectEqual('zoom-in', getComputedStyle($('#nest')).cursor);
+  testing.expectEqual('zoom-out', getComputedStyle($('#nested')).cursor);
+}
+</script>
+
+<script id=margins>
+{
+  // used values, like width and height
+  const centered = getComputedStyle($('#centered'));
+  testing.expectEqual('10px', centered.marginTop);
+  testing.expectEqual('20px', centered.marginBottom);
+  testing.expectEqual('150px', centered.marginLeft);
+
+  const percent = getComputedStyle($('#percent'));
+  testing.expectEqual('100px', percent.marginLeft);
+  testing.expectEqual('2px', percent.marginTop);
+  testing.expectEqual('0px', percent.marginRight);
+
+  testing.expectEqual('200px', getComputedStyle($('#inline-auto')).marginLeft);
+
+  // no box: as declared
+  const gone = getComputedStyle($('#gone'));
+  testing.expectEqual('auto', gone.marginLeft);
+  testing.expectEqual('5px', gone.marginTop);
+  testing.expectEqual('75%', gone.width);
+  testing.expectEqual('auto', gone.height);
+}
+</script>
+
+<script id=changes>
+{
+  const el = $('#dynamic');
+  const cs = getComputedStyle(el);
+  testing.expectEqual('auto', cs.cursor);
+
+  // a class no layout rule reads
+  el.className = 'unlayered';
+  testing.expectEqual('grab', cs.cursor);
+  el.className = '';
+  testing.expectEqual('auto', cs.cursor);
+
+  const sheet = document.styleSheets[0];
+  const index = sheet.insertRule('#dynamic { cursor: copy; }', sheet.cssRules.length);
+  testing.expectEqual('copy', cs.cursor);
+
+  sheet.cssRules[index].style.cursor = 'alias';
+  testing.expectEqual('alias', cs.cursor);
+
+  // Declarations the rule didn't have, past its block's capacity, then one
+  // taken out from before the one read
+  const rule_style = sheet.cssRules[index].style;
+  for (const [name, value] of [['caret-color', 'rgb(5, 5, 5)'], ['outline-style', 'dashed'], ['text-decoration-style', 'wavy'], ['caption-side', 'bottom'], ['empty-cells', 'hide'], ['image-rendering', 'pixelated'], ['column-rule-style', 'dotted'], ['accent-color', 'rgb(6, 6, 6)']]) {
+    rule_style.setProperty(name, value);
+  }
+  testing.expectEqual('rgb(6, 6, 6)', cs.accentColor);
+  rule_style.removeProperty('cursor');
+  testing.expectEqual('auto', cs.cursor);
+  testing.expectEqual('rgb(6, 6, 6)', cs.accentColor);
+  rule_style.removeProperty('accent-color');
+  testing.expectEqual('auto', cs.accentColor);
+  rule_style.cursor = 'alias';
+
+  sheet.cssRules[index].selectorText = '#other';
+  testing.expectEqual('auto', cs.cursor);
+
+  // A selector rewritten more times than the page has rules, each read
+  for (let i = 0; i < 300; i++) {
+    sheet.cssRules[index].selectorText = i % 2 ? '#dynamic' : `#dynamic-${i}`;
+    testing.expectEqual(i % 2 ? 'alias' : 'auto', cs.cursor);
+  }
+
+  sheet.deleteRule(index);
+  $('#outer').id = 'renamed';
+  testing.expectEqual('rgb(0, 0, 0)', getComputedStyle($('#leaf')).color);
+}
+</script>
+
+<script id=cached_matches>
+{
+  // Each read is followed by a change only these rules see: an attribute no
+  // layout selector reads, a focus move, a sibling leaving. The next read
+  // matches again.
+  const themed = getComputedStyle($('#themed'));
+  const theme = getComputedStyle($('#theme'));
+  testing.expectEqual('auto', themed.cursor);
+  testing.expectEqual('rgb(0, 0, 0)', themed.caretColor);
+  $('#theme').dataset.mode = 'dark';
+  testing.expectEqual('crosshair', themed.cursor);
+  testing.expectEqual('rgb(1, 1, 1)', theme.caretColor);
+  // inherited from the element whose match changed
+  testing.expectEqual('rgb(1, 1, 1)', themed.caretColor);
+  $('#theme').dataset.mode = 'light';
+  testing.expectEqual('auto', themed.cursor);
+  testing.expectEqual('rgb(0, 0, 0)', themed.caretColor);
+
+  // an inline write leaves the matches alone and still wins
+  $('#theme').dataset.mode = 'dark';
+  testing.expectEqual('crosshair', themed.cursor);
+  $('#themed').style.cursor = 'wait';
+  testing.expectEqual('wait', themed.cursor);
+  $('#themed').style.cursor = '';
+  testing.expectEqual('crosshair', themed.cursor);
+
+  const fw = $('#fw');
+  testing.expectEqual(false, fw.matches(':focus-within'));
+  testing.expectEqual('none', getComputedStyle(fw).outlineStyle);
+
+  const target = getComputedStyle($('#fw-target'));
+  testing.expectEqual('auto', target.cursor);
+  $('#fw-input').focus();
+  testing.expectEqual(true, fw.matches(':focus-within'));
+  testing.expectEqual('solid', getComputedStyle(fw).outlineStyle);
+  testing.expectEqual('not-allowed', target.cursor);
+  $('#fw-input').blur();
+  testing.expectEqual(false, fw.matches(':focus-within'));
+  testing.expectEqual('none', getComputedStyle(fw).outlineStyle);
+  testing.expectEqual('auto', target.cursor);
+
+  const follows = getComputedStyle($('#follows'));
+  testing.expectEqual('row-resize', follows.cursor);
+  $('#first').remove();
+  testing.expectEqual('auto', follows.cursor);
+  $('#siblings').prepend(document.createElement('div'));
+  $('#follows').before(Object.assign(document.createElement('div'), { className: 'first' }));
+  testing.expectEqual('row-resize', follows.cursor);
+}
+</script>
+
+<script id=shorthands>
+{
+  const font = getComputedStyle($('#font'));
+  testing.expectEqual('italic', font.fontStyle);
+  testing.expectEqual('small-caps', font.fontVariantCaps);
+  testing.expectEqual('700', font.fontWeight);
+  testing.expectEqual('30px', font.lineHeight);
+  testing.expectEqual('Georgia, serif', font.fontFamily);
+  // reset by the shorthand
+  testing.expectEqual('auto', font.fontKerning);
+  testing.expectEqual('Georgia, serif', getComputedStyle($('#font-child')).fontFamily);
+
+  // the later declaration in a rule, unless the earlier is !important
+  testing.expectEqual('italic', getComputedStyle($('#font-then-style')).fontStyle);
+  testing.expectEqual('normal', getComputedStyle($('#style-then-font')).fontStyle);
+  testing.expectEqual('oblique', getComputedStyle($('#font-important')).fontStyle);
+
+  testing.expectEqual('oblique', getComputedStyle($('#font-inline')).fontStyle);
+  testing.expectEqual('monospace', getComputedStyle($('#font-inline')).fontFamily);
+  testing.expectEqual('serif', getComputedStyle($('#font-inline-then')).fontFamily);
+
+  testing.expectEqual('Arial', getComputedStyle($('#font-var')).fontFamily);
+  testing.expectEqual('20px', getComputedStyle($('#font-var')).lineHeight);
+  // invalid at computed-value time: unset, so font-style inherits
+  testing.expectEqual('italic', getComputedStyle($('#font-broken')).fontStyle);
+
+  const two = getComputedStyle($('#flex-two'));
+  testing.expectEqual('2', two.flexGrow);
+  testing.expectEqual('1', two.flexShrink);
+  testing.expectEqual('0%', two.flexBasis);
+  const none = getComputedStyle($('#flex-none'));
+  testing.expectEqual('0', none.flexGrow);
+  testing.expectEqual('0', none.flexShrink);
+  testing.expectEqual('auto', none.flexBasis);
+  testing.expectEqual('3', getComputedStyle($('#flex-zero')).flexShrink);
+  testing.expectEqual('0px', getComputedStyle($('#flex-zero')).flexBasis);
+
+  testing.expectEqual('column', getComputedStyle($('#flow')).flexDirection);
+  testing.expectEqual('wrap', getComputedStyle($('#flow')).flexWrap);
+  testing.expectEqual('5px', getComputedStyle($('#gaps')).rowGap);
+  testing.expectEqual('2%', getComputedStyle($('#gaps')).columnGap);
+
+  const bordered = getComputedStyle($('#bordered'));
+  testing.expectEqual('2px', bordered.borderLeftWidth);
+  testing.expectEqual('dotted', bordered.borderTopStyle);
+  testing.expectEqual('rgb(1, 2, 3)', bordered.borderBottomColor);
+  testing.expectEqual('dashed', getComputedStyle($('#bordered-top')).borderTopStyle);
+  testing.expectEqual('none', getComputedStyle($('#bordered-top')).borderLeftStyle);
+}
+</script>
+
+<script id=invalid_values>
+{
+  // an invalid declaration doesn't compete: the valid one it'd beat wins
+  const cs = getComputedStyle($('#invalid'));
+  testing.expectEqual('10px', cs.rowGap);
+  testing.expectEqual('3', cs.flexGrow);
+  testing.expectEqual('2', cs.order);
+  testing.expectEqual('center', cs.alignItems);
+  testing.expectEqual('row', cs.flexDirection);
+  testing.expectEqual('none', cs.textCombineUpright);
+  testing.expectEqual('none', cs.shapeOutside);
+
+  // invalid once substituted: unset
+  testing.expectEqual('normal', getComputedStyle($('#gap-var')).rowGap);
+}
+</script>
+
+<script id=redeclared>
+{
+  // A shorthand overwrites the longhands declared before it
+  testing.expectEqual('oblique', getComputedStyle($('#redeclared-1')).fontStyle);
+  testing.expectEqual('normal', getComputedStyle($('#redeclared-2')).fontStyle);
+  testing.expectEqual('rgb(3, 3, 3)', getComputedStyle($('#redeclared-3')).borderTopColor);
+
+  const el = $('#redeclared-js');
+  el.style.font = '12px serif';
+  el.style.fontStyle = 'italic';
+  testing.expectEqual('italic', getComputedStyle(el).fontStyle);
+  el.style.font = '14px a';
+  testing.expectEqual('normal', getComputedStyle(el).fontStyle);
+  testing.expectEqual('font: 14px a;', el.style.cssText);
+  // an invalid value leaves it as it was
+  el.style.font = 'italic';
+  testing.expectEqual('font: 14px a;', el.style.cssText);
+
+  testing.expectEqual('0px', getComputedStyle($('#border-zero')).borderTopWidth);
+  testing.expectEqual('serif', getComputedStyle($('#font-calc')).fontFamily);
+  testing.expectEqual('0%', getComputedStyle($('#flex-calc')).flexBasis);
+}
+</script>
+
+<script id=background_image>
+{
+  // a relative url() resolves against its sheet's url, else the document's
+  const here = (path) => new URL(path, location.href).href;
+  testing.expectEqual(`url("${here('/styles/rel.png')}")`, getComputedStyle($('#ext-bg')).backgroundImage);
+  testing.expectEqual(`url("${here('/up.png')}")`, getComputedStyle($('#ext-bg-short')).backgroundImage);
+  testing.expectEqual(`url("${here('doc.png')}")`, getComputedStyle($('#img-url')).backgroundImage);
+  testing.expectEqual(`url("${here('a%20b.png')}"), image-set(url("${here('x.png')}") 2dppx)`, getComputedStyle($('#img-inline')).backgroundImage);
+  testing.expectEqual(
+    'linear-gradient(to right top, rgb(255, 0, 0) 0px, rgb(255, 0, 0) 50%, rgb(0, 0, 255)), radial-gradient(circle at 0% 0%, rgb(255, 0, 0), rgb(0, 0, 255)), conic-gradient(from 90deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+    getComputedStyle($('#img-gradients')).backgroundImage,
+  );
+}
+</script>
+
+<script id=background>
+{
+  testing.expectEqual('rgb(0, 255, 0)', getComputedStyle($('#bg-sheet')).backgroundColor);
+  testing.expectEqual('none', getComputedStyle($('#bg-sheet')).backgroundImage);
+  testing.expectEqual('rgb(255, 255, 255)', getComputedStyle($('#bg-inline')).backgroundColor);
+  const gradient = getComputedStyle($('#bg-gradient'));
+  testing.expectEqual('linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))', gradient.backgroundImage);
+  testing.expectEqual('rgba(0, 0, 0, 0)', gradient.backgroundColor);
+
+  const full = getComputedStyle($('#bg-full'));
+  testing.expectEqual('rgb(1, 2, 3)', full.backgroundColor);
+  testing.expectEqual('linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))', full.backgroundImage);
+  testing.expectEqual('no-repeat', full.backgroundRepeat);
+  testing.expectEqual('calc(100% - 5px)', full.backgroundPositionX);
+  testing.expectEqual('0%', full.backgroundPositionY);
+  testing.expectEqual('calc(100% - 5px) 0%', full.backgroundPosition);
+  testing.expectEqual('10px auto', full.backgroundSize);
+  testing.expectEqual('fixed', full.backgroundAttachment);
+  testing.expectEqual('content-box', full.backgroundOrigin);
+  testing.expectEqual('content-box', full.backgroundClip);
+
+  // one value per layer; the color is the last layer's
+  const layers = getComputedStyle($('#bg-layers'));
+  testing.expectEqual('rgb(4, 5, 6)', layers.backgroundColor);
+  testing.expectEqual('linear-gradient(rgb(1, 1, 1), rgb(2, 2, 2)), none', layers.backgroundImage);
+  testing.expectEqual('0px 0px, 0% 0%', layers.backgroundPosition);
+  testing.expectEqual('repeat-x, repeat', layers.backgroundRepeat);
+  testing.expectEqual('padding-box, padding-box', layers.backgroundOrigin);
+  testing.expectEqual('border-box, text', layers.backgroundClip);
+
+  // the later declaration in a rule
+  testing.expectEqual('rgb(2, 2, 2)', getComputedStyle($('#bg-then-color')).backgroundColor);
+  testing.expectEqual('rgba(0, 0, 0, 0)', getComputedStyle($('#bg-color-then')).backgroundColor);
+  testing.expectEqual('50% 50%', getComputedStyle($('#bg-color-then')).backgroundPosition);
+  // a color before the last layer: invalid, so the rule it'd beat wins
+  testing.expectEqual('rgb(7, 7, 7)', getComputedStyle($('#bg-invalid')).backgroundColor);
+
+  testing.expectEqual('rgb(8, 9, 10)', getComputedStyle($('#bg-var')).backgroundColor);
+  testing.expectEqual('100%', getComputedStyle($('#bg-var')).backgroundPositionY);
+
+  const position = getComputedStyle($('#bg-position'));
+  testing.expectEqual('90%', position.backgroundPositionX);
+  testing.expectEqual('100%', position.backgroundPositionY);
+
+  const el = $('#bg-js');
+  el.style.backgroundColor = 'rgb(1, 1, 1)';
+  el.style.background = 'rgb(2, 2, 2)';
+  testing.expectEqual('rgb(2, 2, 2)', getComputedStyle(el).backgroundColor);
+  // an invalid value leaves it as it was
+  el.style.background = 'rgb(3, 3, 3), none';
+  testing.expectEqual('rgb(2, 2, 2)', getComputedStyle(el).backgroundColor);
+  el.style.backgroundColor = 'rgb(4, 4, 4)';
+  testing.expectEqual('rgb(4, 4, 4)', getComputedStyle(el).backgroundColor);
+}
+</script>
+
+<style>
+  #fs { font-size: 10px; }
+  #fs-px { font-size: 20px; }
+  #fs-em { font-size: 1.5em; }
+  #fs-percent { font-size: 150%; }
+  #fs-rem { font-size: 2rem; }
+  #fs-larger { font-size: LARGER; }
+  #fs-smaller { font-size: smaller; }
+  #fs-keyword { font-size: small; }
+  #fs-inherit { font-size: inherit; }
+  #fs-initial { font-size: initial; }
+  #fs-calc { font-size: calc(1em + 2px); }
+  #fs-calc-rem { font-size: calc(2rem + 1em); }
+  #fs-calc-percent { font-size: calc(50% + 1rem); }
+  #fs-negative-calc { font-size: calc(1px - 1em); }
+  #fs-pt { font-size: 12pt; }
+  #fs-zero { font-size: 0; }
+  #fs-var { --fs: 3em; font-size: var(--fs); }
+  #fs-missing { font-size: var(--missing); }
+  #fs-shorthand { font: 2em serif; }
+  #fs-important { font-size: 30px !important; }
+  #fs-nested { font-size: 2em; }
+  #fs-nested > div { font-size: 1.5em; }
+  .fs-low { font-size: 12px; }
+  #fs-fallback.fs-low { font-size: bogus; }
+  #fs-unitless { font-size: 1.5; }
+  #fs-deep-rem { font-size: 3rem; }
+</style>
+<div id=fs>
+  <div id=fs-px></div><div id=fs-em></div><div id=fs-percent></div><div id=fs-rem></div>
+  <div id=fs-larger></div><div id=fs-smaller></div><div id=fs-keyword></div><div id=fs-inherit></div>
+  <div id=fs-initial></div><div id=fs-calc></div><div id=fs-calc-rem></div><div id=fs-calc-percent></div>
+  <div id=fs-negative-calc></div><div id=fs-pt></div><div id=fs-zero></div><div id=fs-var></div>
+  <div id=fs-missing></div><div id=fs-shorthand></div><div id=fs-important style="font-size: 5px"></div>
+  <div id=fs-nested><div id=fs-nested-child></div></div>
+  <div id=fs-fallback class=fs-low></div><div id=fs-unitless></div>
+  <div id=fs-deep></div><div id=fs-deep-rem></div>
+</div>
+
+<script id=font_size>
+{
+  const size = (id) => getComputedStyle($('#' + id)).fontSize;
+  const expected = {
+    'fs': '10px', 'fs-px': '20px', 'fs-em': '15px', 'fs-percent': '15px', 'fs-rem': '32px',
+    'fs-larger': '12px', 'fs-smaller': '8.33333px', 'fs-keyword': '13px', 'fs-inherit': '10px',
+    'fs-initial': '16px', 'fs-calc': '12px', 'fs-calc-rem': '42px', 'fs-calc-percent': '21px',
+    'fs-negative-calc': '0px', 'fs-pt': '16px', 'fs-zero': '0px', 'fs-var': '30px', 'fs-missing': '10px',
+    'fs-shorthand': '20px', 'fs-important': '30px', 'fs-nested': '20px', 'fs-nested-child': '30px',
+    // an invalid value is dropped: the next declaration wins
+    'fs-fallback': '12px', 'fs-unitless': '10px',
+  };
+  for (const [id, value] of Object.entries(expected)) {
+    testing.expectEqual(`${id}: ${value}`, `${id}: ${size(id)}`);
+  }
+
+  // Inheriting through any number of ancestors
+  const nest = (from, levels) => {
+    let el = from;
+    for (let i = 0; i < levels; i++) {
+      el = el.appendChild(document.createElement('span'));
+    }
+    return el;
+  };
+  const deep = nest($('#fs-deep'), 40);
+  const deepRem = nest($('#fs-deep-rem'), 35);
+  testing.expectEqual('10px', getComputedStyle(deep).fontSize);
+  testing.expectEqual('48px', getComputedStyle(deepRem).fontSize);
+
+  // rem follows the root's own size, itself from a sheet
+  const root = document.createElement('style');
+  root.textContent = 'html { font-size: 62.5%; }';
+  document.head.appendChild(root);
+  testing.expectEqual('10px', getComputedStyle(document.documentElement).fontSize);
+  testing.expectEqual('20px', size('fs-rem'));
+  testing.expectEqual('30px', size('fs-calc-rem'));
+  testing.expectEqual('15px', size('fs-calc-percent'));
+  testing.expectEqual('30px', getComputedStyle(deepRem).fontSize);
+  root.remove();
+  testing.expectEqual('32px', size('fs-rem'));
+}
+</script>
+
+<style>
+  #ln { font-size: 10px; }
+  #ln-pad { display: none; padding-left: 2em; padding-top: calc(10% + 1em); }
+  #ln-hidden { display: none; width: 2em; margin-left: calc(10% - 1em); height: calc(2em - 3px); }
+  #ln-min { min-width: 1.5rem; max-width: 10%; max-height: none; }
+  #ln-spacing { text-indent: -2em; letter-spacing: 0; word-spacing: normal; }
+  #ln-inherit { letter-spacing: 1em; line-height: 2em; text-indent: 3em; }
+  #ln-number { line-height: 1.5; }
+  #ln-percent { line-height: 150%; }
+  .ln-big { font-size: 20px; }
+  #ln-no-style { border-left-width: 5px; }
+  #ln-border { border-left: 7.25px solid; border-top: thick solid; }
+  .ln-fallback { border-left: 5px solid; }
+  #ln-fallback.ln-fallback { border-left-width: 10%; }
+  #ln-outline { outline-width: thin; column-rule-width: 7.5px; column-rule-style: hidden; }
+  #ln-static { top: 10%; left: 2em; }
+  #ln-radius { border-top-left-radius: 1em 10%; }
+</style>
+<div id=ln>
+  <div id=ln-pad></div><div id=ln-hidden></div><div id=ln-min></div><div id=ln-spacing></div>
+  <div id=ln-inherit><div id=ln-inherit-child class=ln-big></div></div>
+  <div id=ln-number><div id=ln-number-child class=ln-big></div></div>
+  <div id=ln-percent><div id=ln-percent-child class=ln-big></div></div>
+  <div id=ln-no-style></div><div id=ln-border></div><div id=ln-fallback class=ln-fallback></div>
+  <div id=ln-outline></div><div id=ln-static></div><div id=ln-radius></div><div id=ln-plain></div>
+</div>
+
+<script id=lengths>
+{
+  const expected = {
+    'ln-pad': { paddingLeft: '20px', paddingTop: 'calc(10% + 10px)' },
+    'ln-hidden': { width: '20px', marginLeft: 'calc(10% - 10px)', height: '17px' },
+    'ln-min': { minWidth: '24px', maxWidth: '10%', maxHeight: 'none' },
+    'ln-spacing': { textIndent: '-20px', letterSpacing: 'normal', wordSpacing: '0px' },
+    // inherited as the parent's px
+    'ln-inherit-child': { letterSpacing: '10px', lineHeight: '20px', textIndent: '30px' },
+    // a number is inherited as it is, a percentage in px
+    'ln-number': { lineHeight: '15px' },
+    'ln-number-child': { lineHeight: '30px' },
+    'ln-percent-child': { lineHeight: '15px' },
+    'ln-no-style': { borderLeftWidth: '0px' },
+    'ln-border': { borderLeftWidth: '7px', borderTopWidth: '5px' },
+    'ln-fallback': { borderLeftWidth: '5px' },
+    // a column rule's width isn't zeroed by its style
+    'ln-outline': { outlineWidth: '1px', columnRuleWidth: '7px' },
+    'ln-static': { top: '10%', left: '20px' },
+    'ln-radius': { borderTopLeftRadius: '10px 10%' },
+    'ln-plain': { borderLeftWidth: '0px', outlineWidth: '3px', columnRuleWidth: '3px', lineHeight: 'normal' },
+  };
+  for (const [id, props] of Object.entries(expected)) {
+    const cs = getComputedStyle($('#' + id));
+    for (const [name, value] of Object.entries(props)) {
+      testing.expectEqual(`${id} ${name}: ${value}`, `${id} ${name}: ${cs[name]}`);
+    }
+  }
+}
+</script>
+
+<style>
+  /* an invalid declaration loses to the valid one before it */
+  #iv-pad { display: none; padding-left: 4px; }
+  #iv-pad { padding-left: 1; }
+  #iv-pad { padding-left: -2px; }
+  #iv-size { display: none; width: 3px; max-width: 5px; min-width: 6px; }
+  #iv-size { width: a; max-width: auto; min-width: calc(1); }
+  #iv-inset { top: 1px; letter-spacing: 2px; vertical-align: 3px; }
+  #iv-inset { top: #1; letter-spacing: "1"; vertical-align: url(1); }
+  #iv-other { border-spacing: 1px 2px; clip: rect(1px, 2px, 3px, 4px); text-indent: 5px; }
+  #iv-other { border-spacing: 1; clip: rect(1, 2, 3, 4); text-indent: hanging; }
+  #iv-ok { display: none; width: -webkit-fill-available; text-indent: 1em hanging; clip: rect(auto, auto, auto, 1em); border-spacing: calc(2 * 2px); }
+</style>
+<div id=iv style="font-size: 10px">
+  <div id=iv-pad></div><div id=iv-size></div><div id=iv-inset></div><div id=iv-other></div><div id=iv-ok></div>
+</div>
+
+<script id=invalid_lengths>
+{
+  const expected = {
+    'iv-pad': { paddingLeft: '4px' },
+    'iv-size': { width: '3px', maxWidth: '5px', minWidth: '6px' },
+    'iv-inset': { top: '1px', letterSpacing: '2px', verticalAlign: '3px' },
+    'iv-other': { borderSpacing: '1px 2px', clip: 'rect(1px, 2px, 3px, 4px)', textIndent: '5px' },
+    'iv-ok': { width: 'stretch', textIndent: '10px hanging', clip: 'rect(auto, auto, auto, 10px)', borderSpacing: '4px' },
+  };
+  for (const [id, props] of Object.entries(expected)) {
+    const cs = getComputedStyle($('#' + id));
+    for (const [name, value] of Object.entries(props)) {
+      testing.expectEqual(`${id} ${name}: ${value}`, `${id} ${name}: ${cs[name]}`);
+    }
+  }
+}
+</script>
+
+<style>
+  /* the box's padding is 40px: a percentage of it is of its padding box */
+  #rp { position: relative; width: 400px; height: 300px; padding: 20px; font-size: 10px; }
+  .rp { padding: 10% 2em calc(10% - 1em) calc(5% + 1em); }
+  #rp-negative { padding-left: calc(10% - 100px); padding-top: calc(1em - 30px); }
+</style>
+<div id=rp>
+  <div id=rp-block class=rp></div>
+  <span id=rp-inline class=rp></span>
+  <span id=rp-inline-negative style="padding-left: calc(1em - 30px)"></span>
+  <span id=rp-inline-block class=rp style="display: inline-block"></span>
+  <div id=rp-contents class=rp style="display: contents"></div>
+  <div id=rp-none class=rp style="display: none"></div>
+  <div style="display: contents"><div id=rp-under-contents class=rp></div></div>
+  <div id=rp-absolute class=rp style="position: absolute"></div>
+  <span id=rp-absolute-span class=rp style="position: absolute"></span>
+  <div id=rp-fixed class=rp style="position: fixed"></div>
+  <div style="width: 200px; float: left"><div id=rp-in-float class=rp></div></div>
+  <div id=rp-negative></div>
+  <div id=rp-inline-style style="padding-left: 25%"></div>
+  <svg id=rp-svg class=rp><rect id=rp-rect class=rp /></svg>
+</div>
+
+<script id=rendered_padding>
+{
+  // a laid out box's percentages are of its containing block's width, a
+  // plain inline box or one without a box keeps them
+  const resolved = { paddingTop: '40px', paddingRight: '20px', paddingBottom: '30px', paddingLeft: '30px' };
+  const vw = window.innerWidth;
+  const written = { paddingTop: '10%', paddingRight: '20px', paddingBottom: 'calc(10% - 10px)', paddingLeft: 'calc(5% + 10px)' };
+  const expected = {
+    'rp-block': resolved,
+    'rp-inline': written,
+    'rp-inline-negative': { paddingLeft: '0px' },
+    'rp-inline-block': resolved,
+    'rp-contents': written,
+    'rp-none': written,
+    'rp-under-contents': resolved,
+    'rp-absolute': { paddingTop: '44px', paddingRight: '20px', paddingBottom: '34px', paddingLeft: '32px' },
+    'rp-absolute-span': { paddingTop: '44px', paddingRight: '20px', paddingBottom: '34px', paddingLeft: '32px' },
+    // of the viewport
+    'rp-fixed': { paddingTop: `${vw / 10}px`, paddingRight: '20px', paddingBottom: `${vw / 10 - 10}px`, paddingLeft: `${vw / 20 + 10}px` },
+    'rp-in-float': { paddingTop: '20px', paddingRight: '20px', paddingBottom: '10px', paddingLeft: '20px' },
+    'rp-negative': { paddingTop: '0px', paddingLeft: '0px' },
+    'rp-inline-style': { paddingLeft: '100px' },
+    'rp-svg': resolved,
+    'rp-rect': written,
+  };
+  for (const [id, props] of Object.entries(expected)) {
+    const cs = getComputedStyle($('#' + id));
+    for (const [name, value] of Object.entries(props)) {
+      testing.expectEqual(`${id} ${name}: ${value}`, `${id} ${name}: ${cs[name]}`);
+    }
+  }
+}
+</script>
+
+<style>
+  /* a relative box's percentages are of the 400x300 content box, an
+     absolutely positioned one's of the 440x340 padding box */
+  #ri { position: relative; width: 400px; height: 300px; padding: 20px; font-size: 10px; }
+  .ri { top: 10%; right: 2em; bottom: calc(10% - 1em); left: calc(10% - 100px); }
+  .ri-size { width: 50px; height: 40px; }
+</style>
+<div id=ri>
+  <div id=ri-static class=ri></div>
+  <div id=ri-relative class=ri style="position: relative"></div>
+  <div id=ri-relative-auto style="position: relative"></div>
+  <div id=ri-relative-top style="position: relative; top: 10px"></div>
+  <div id=ri-relative-right style="position: relative; right: 15%"></div>
+  <span id=ri-relative-inline class=ri style="position: relative"></span>
+  <div style="display: flex; width: 300px"><div id=ri-flex-item style="position: relative; top: 10%; bottom: 5%; left: 10%"></div></div>
+  <div id=ri-sticky style="position: sticky; top: 10%; bottom: calc(10% - 1em); left: 2em"></div>
+  <div id=ri-sticky-auto style="position: sticky; top: 1em"></div>
+  <div id=ri-absolute class="ri ri-size" style="position: absolute"></div>
+  <div id=ri-absolute-top class=ri-size style="position: absolute; top: 10px"></div>
+  <div id=ri-fixed class=ri-size style="position: fixed; top: 10%; bottom: calc(10% - 1em); left: 2em; right: 3em"></div>
+  <div id=ri-none class=ri style="position: absolute; display: none"></div>
+  <div id=ri-contents class=ri style="position: relative; display: contents"></div>
+  <svg><rect id=ri-rect class=ri style="position: relative" /></svg>
+</div>
+
+<script id=rendered_insets>
+{
+  // a positioned box's insets in px; auto is the other side turned around
+  // for a relative box, where it's placed for an absolutely positioned one
+  const vh = window.innerHeight;
+  const written = { top: '10%', right: '20px', bottom: 'calc(10% - 10px)', left: 'calc(10% - 100px)' };
+  const relative = { top: '30px', right: '20px', bottom: '20px', left: '-60px' };
+  const expected = {
+    'ri-static': written,
+    'ri-relative': relative,
+    'ri-relative-auto': { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+    'ri-relative-top': { top: '10px', right: '0px', bottom: '-10px', left: '0px' },
+    'ri-relative-right': { top: '0px', right: '60px', bottom: '0px', left: '-60px' },
+    'ri-relative-inline': relative,
+    // a percentage of a height that isn't definite is auto
+    'ri-flex-item': { top: '0px', right: '-30px', bottom: '0px', left: '30px' },
+    // of the scrollport: here the viewport
+    'ri-sticky': { top: `${vh / 10}px`, right: 'auto', bottom: `${vh / 10 - 10}px`, left: '20px' },
+    'ri-sticky-auto': { top: '10px', right: 'auto', bottom: 'auto', left: 'auto' },
+    'ri-absolute': { top: '34px', right: '20px', bottom: '24px', left: '-56px' },
+    'ri-absolute-top': { top: '10px', right: '370px', bottom: '290px', left: '20px' },
+    // of the viewport (its width less a scrollbar's in a browser that draws one)
+    'ri-fixed': { top: `${vh / 10}px`, right: '30px', bottom: `${vh / 10 - 10}px`, left: '20px' },
+    'ri-none': written,
+    'ri-contents': written,
+    'ri-rect': written,
+  };
+  for (const [id, props] of Object.entries(expected)) {
+    const cs = getComputedStyle($('#' + id));
+    for (const [name, value] of Object.entries(props)) {
+      testing.expectEqual(`${id} ${name}: ${value}`, `${id} ${name}: ${cs[name]}`);
+    }
+  }
+}
+</script>
+
+<script id=kept_index>
+{
+  // Rebuilds keep the rules the index knows, and stamp their new order
+  const cs = getComputedStyle($('#kept'));
+  const first = $('#kept-first').sheet;
+  const second = $('#kept-second').sheet;
+  testing.expectEqual('cell', cs.cursor);
+
+  // a rule in between shifts the order of every rule after it
+  first.insertRule('.kept { cursor: wait; }', 1);
+  testing.expectEqual('cell', cs.cursor);
+  second.deleteRule(0);
+  testing.expectEqual('wait', cs.cursor);
+  first.insertRule('.kept { cursor: help; }', 0);
+  testing.expectEqual('wait', cs.cursor);
+  second.insertRule('.kept { cursor: move; }', 0);
+  testing.expectEqual('move', cs.cursor);
+  testing.expectEqual('rgb(2, 2, 2)', cs.caretColor);
+
+  // gone with the sheet, back with it
+  second.disabled = true;
+  testing.expectEqual('wait', cs.cursor);
+  testing.expectEqual('rgb(1, 1, 1)', cs.caretColor);
+  second.disabled = false;
+  testing.expectEqual('move', cs.cursor);
+  testing.expectEqual('rgb(2, 2, 2)', cs.caretColor);
+}
+</script>
+
+<script id="host_matching_cascaded">
+{
+  // a property the cascade resolves, with an attribute inside :host()
+  const h = document.createElement('div');
+  document.body.appendChild(h);
+  h.attachShadow({ mode: 'open' }).innerHTML = '<style>:host([data-on]) { color: green }</style>x';
+  testing.expectEqual('rgb(0, 0, 0)', getComputedStyle(h).color);
+  h.dataset.on = '';
+  testing.expectEqual('rgb(0, 128, 0)', getComputedStyle(h).color);
+  delete h.dataset.on;
+  testing.expectEqual('rgb(0, 0, 0)', getComputedStyle(h).color);
+  h.remove();
+}
+</script>
+
+<script id="last_sheet_replaced">
+{
+  // the last sheet's new text drops its old rules from the cascade too
+  const el = document.createElement('div');
+  el.className = 'replaced';
+  document.body.appendChild(el);
+  const style = document.createElement('style');
+  style.textContent = '.replaced { cursor: wait; }';
+  document.body.appendChild(style);
+  const cs = getComputedStyle(el);
+  testing.expectEqual('wait', cs.cursor);
+  el.offsetWidth;
+
+  style.textContent = '.replaced { caret-color: rgb(3, 3, 3); }';
+  testing.expectEqual('auto', cs.cursor);
+  testing.expectEqual('rgb(3, 3, 3)', cs.caretColor);
+
+  style.remove();
+  testing.expectEqual('rgb(0, 0, 0)', cs.caretColor);
+
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync('.replaced { cursor: wait; }');
+  document.adoptedStyleSheets = [sheet];
+  testing.expectEqual('wait', cs.cursor);
+  el.offsetWidth;
+  sheet.replaceSync('.replaced { cursor: move; }');
+  testing.expectEqual('move', cs.cursor);
+  sheet.replaceSync('.replaced { caret-color: rgb(3, 3, 3); }');
+  testing.expectEqual('auto', cs.cursor);
+  document.adoptedStyleSheets = [];
+  el.remove();
+}
+</script>
+
+<script id="last_sheet_replaced_with_trees">
+{
+  // a shadow tree's rules come after the document's: they stay
+  const host = document.createElement('div');
+  host.className = 'replaced-host';
+  document.body.appendChild(host);
+  host.attachShadow({ mode: 'open' }).innerHTML = '<style>:host { caret-color: rgb(4, 4, 4); }</style><span>x</span>';
+  const span = host.shadowRoot.querySelector('span');
+  const style = document.createElement('style');
+  style.textContent = '.replaced-host { cursor: wait; }';
+  document.body.appendChild(style);
+  const cs = getComputedStyle(host);
+  testing.expectEqual('wait', cs.cursor);
+  testing.expectEqual('rgb(4, 4, 4)', cs.caretColor);
+  host.offsetWidth;
+
+  style.textContent = '.replaced-host { cursor: move; }';
+  testing.expectEqual('move', cs.cursor);
+  testing.expectEqual('rgb(4, 4, 4)', cs.caretColor);
+  testing.expectEqual('rgb(4, 4, 4)', getComputedStyle(span).caretColor);
+
+  // replaced again before any read
+  style.textContent = '.replaced-host { cursor: help; }';
+  style.textContent = '.replaced-host { caret-color: rgb(5, 5, 5); }';
+  testing.expectEqual('auto', cs.cursor);
+  testing.expectEqual('rgb(5, 5, 5)', cs.caretColor);
+  host.remove();
+  style.remove();
+}
+</script>
+
+<script id="rule_appended_before_cascade_only_sheet">
+{
+  // a sheet with only rules layout doesn't read is still after the others
+  const el = document.createElement('div');
+  el.className = 'appended';
+  document.body.appendChild(el);
+  const first = document.createElement('style');
+  first.textContent = '.appended { display: block; }';
+  document.body.appendChild(first);
+  const second = document.createElement('style');
+  second.textContent = '.appended { cursor: wait; }';
+  document.body.appendChild(second);
+  const cs = getComputedStyle(el);
+  testing.expectEqual('wait', cs.cursor);
+  el.offsetWidth;
+
+  first.sheet.insertRule('.appended { cursor: move; }', 1);
+  testing.expectEqual('wait', cs.cursor);
+  second.sheet.insertRule('.appended { cursor: help; }', 1);
+  testing.expectEqual('help', cs.cursor);
+
+  // a new sheet between them
+  const between = document.createElement('style');
+  between.textContent = '.appended { cursor: move; caret-color: rgb(6, 6, 6); }';
+  document.body.insertBefore(between, second);
+  testing.expectEqual('help', cs.cursor);
+  testing.expectEqual('rgb(6, 6, 6)', cs.caretColor);
+  // and one after both
+  const third = document.createElement('style');
+  third.textContent = '.appended { caret-color: rgb(7, 7, 7); }';
+  document.body.appendChild(third);
+  testing.expectEqual('rgb(7, 7, 7)', cs.caretColor);
+  el.offsetWidth;
+
+  // a sheet before the last one, replaced: its new rules stay before it
+  second.textContent = '.appended { cursor: wait; caret-color: rgb(8, 8, 8); }';
+  testing.expectEqual('wait', cs.cursor);
+  testing.expectEqual('rgb(7, 7, 7)', cs.caretColor);
+  third.textContent = '.appended { color: red; }';
+  testing.expectEqual('rgb(8, 8, 8)', cs.caretColor);
+  second.textContent = '';
+  testing.expectEqual('move', cs.cursor);
+  testing.expectEqual('rgb(6, 6, 6)', cs.caretColor);
+
+  el.remove();
+  first.remove();
+  second.remove();
+  between.remove();
+  third.remove();
+}
+</script>

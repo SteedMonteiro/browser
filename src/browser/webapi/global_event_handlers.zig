@@ -18,7 +18,7 @@
 
 const std = @import("std");
 
-/// The event handlers (onclick, ...) of HTML elements.
+/// The event handler content attributes (onclick="...") of HTML elements.
 pub const Handler = enum {
     onabort,
     onanimationcancel,
@@ -73,6 +73,8 @@ pub const Handler = enum {
     onloadstart,
     onlostpointercapture,
     onmousedown,
+    onmouseenter,
+    onmouseleave,
     onmousemove,
     onmouseout,
     onmouseover,
@@ -108,6 +110,8 @@ pub const Handler = enum {
     onsuspend,
     ontimeupdate,
     ontoggle,
+    // Chrome without a touch screen hides the IDL attributes but still
+    // compiles the content attributes.
     ontouchcancel,
     ontouchend,
     ontouchmove,
@@ -122,7 +126,7 @@ pub const Handler = enum {
 };
 
 /// The WindowEventHandlers mixin: on Window, and on body/frameset elements.
-pub const WindowHandler = enum {
+const WindowHandler = enum {
     onafterprint,
     onbeforeprint,
     onbeforeunload,

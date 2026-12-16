@@ -19,7 +19,7 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const Element = @import("../Element.zig");
 
@@ -35,16 +35,16 @@ _proto: *HTMLCollection,
 
 // The refcount lives on the proto, but the finalizer anchors here so deinit
 // destroys the whole {HTMLCollection, self} chain from its leaf.
-pub fn deinit(self: *HTMLFormControlsCollection, page: *Page) void {
-    page.factory.destroy(self);
+pub fn deinit(self: *HTMLFormControlsCollection, group: *PageGroup) void {
+    group.factory.destroy(self);
 }
 
 pub fn acquireRef(self: *HTMLFormControlsCollection) void {
     self._proto.acquireRef();
 }
 
-pub fn releaseRef(self: *HTMLFormControlsCollection, page: *Page) void {
-    self._proto._rc.release(self, page);
+pub fn releaseRef(self: *HTMLFormControlsCollection, group: *PageGroup) void {
+    self._proto._rc.release(self, group);
 }
 
 pub fn length(self: *HTMLFormControlsCollection, frame: *Frame) u32 {
@@ -72,7 +72,7 @@ fn namedItem(self: *HTMLFormControlsCollection, name: []const u8, frame: *Frame)
     var count: u32 = 0;
     var first_element: ?*Element = null;
 
-    var it = try self.iterator();
+    var it = self.iterator();
     while (it.next()) |element| {
         if (matchesName(element, name)) {
             if (first_element == null) {
@@ -132,7 +132,7 @@ pub fn matchesName(element: *Element, name: []const u8) bool {
 }
 
 // used internally, by HTMLFormControlsCollection and RadioNodeList
-pub fn iterator(self: *HTMLFormControlsCollection) !Iterator {
+pub fn iterator(self: *HTMLFormControlsCollection) Iterator {
     const form_collection = self._proto._data.form;
     return .{
         .tw = form_collection._tw.clone(),
@@ -183,7 +183,7 @@ pub const JsApi = struct {
             return false;
         }
 
-        var it = try self.iterator();
+        var it = self.iterator();
         while (it.next()) |element| {
             if (matchesName(element, name)) {
                 return true;

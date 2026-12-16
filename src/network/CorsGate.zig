@@ -27,8 +27,6 @@ const SingleFlight = @import("SingleFlight.zig");
 const HttpClient = @import("HttpClient.zig");
 const Network = @import("Network.zig");
 
-const CorsStore = @import("CorsStore.zig");
-
 const log = lp.log;
 
 const CorsGate = @This();
@@ -142,7 +140,7 @@ fn isSafelistedLanguageValue(value: []const u8) bool {
 }
 
 // https://fetch.spec.whatwg.org/#cors-safelisted-request-header
-fn isSafelistedHeader(name: []const u8, value: []const u8) bool {
+pub fn isSafelistedHeader(name: []const u8, value: []const u8) bool {
     if (value.len > 128) return false;
 
     if (std.ascii.eqlIgnoreCase(name, "accept")) {
@@ -163,6 +161,12 @@ fn isSafelistedHeader(name: []const u8, value: []const u8) bool {
     return false;
 }
 
+// Fetch decides on the preflight before a request can be intercepted: it's for
+// the page's headers, not the ones an intercepting client replaced them with.
+fn preflightHeaders(transfer: *const Transfer) []const Transfer.RequestHeader {
+    return transfer._intercept_original_headers orelse transfer.req_headers.items;
+}
+
 fn requiresPreflight(transfer: *const Transfer) bool {
     const req = &transfer.req;
 
@@ -170,7 +174,7 @@ fn requiresPreflight(transfer: *const Transfer) bool {
         return true;
     }
 
-    for (transfer.req_headers.items) |hdr| {
+    for (preflightHeaders(transfer)) |hdr| {
         // Only authored headers can trigger a preflight
         if (hdr.source != .author) continue;
         if (!isSafelistedHeader(hdr.name, hdr.value)) return true;
@@ -252,7 +256,7 @@ pub fn check(self: *CorsGate, transfer: *Transfer) !Result {
 
 fn collectAuthoredHeaders(transfer: *Transfer, allocator: std.mem.Allocator) !std.ArrayList([]const u8) {
     var header_names: std.ArrayList([]const u8) = .empty;
-    for (transfer.req_headers.items) |hdr| {
+    for (preflightHeaders(transfer)) |hdr| {
         if (hdr.source != .author) continue;
         if (isSafelistedHeader(hdr.name, hdr.value)) continue;
         try header_names.append(allocator, try std.ascii.allocLowerString(allocator, hdr.name));
@@ -380,19 +384,17 @@ const CorsPreflightContext = struct {
             };
 
             const headers_wildcard = std.mem.eql(u8, allow_headers, "*") and !self.wants_credentials;
-
-            for (self.request_headers) |name| {
-                const is_authorization = std.ascii.eqlIgnoreCase(name, "authorization");
-                if (headers_wildcard and !is_authorization) continue;
-
-                if (!headerAllowed(allow_headers, name)) {
-                    log.debug(.cors, "preflight blocked", .{
-                        .url = self.url,
-                        .reason = "header not allowed",
-                        .allow_headers = allow_headers,
-                        .header = name,
-                    });
-                    return false;
+            if (!headers_wildcard) {
+                for (self.request_headers) |name| {
+                    if (!headerAllowed(allow_headers, name)) {
+                        log.debug(.cors, "preflight blocked", .{
+                            .url = self.url,
+                            .reason = "header not allowed",
+                            .allow_headers = allow_headers,
+                            .header = name,
+                        });
+                        return false;
+                    }
                 }
             }
         }
@@ -514,8 +516,8 @@ const CorsPreflightContext = struct {
         return .proceed;
     }
 
-    fn doneCallback(ctx_ptr: *anyopaque) anyerror!void {
-        const self: *CorsPreflightContext = @ptrCast(@alignCast(ctx_ptr));
+    fn doneCallback(transfer: *Transfer) anyerror!void {
+        const self: *CorsPreflightContext = @ptrCast(@alignCast(transfer.req.ctx));
         if (self.allowed) {
             self.cacheGrant(self.acam, self.acah, self.acma) catch |err| {
                 log.warn(.cors, "preflight cache store failed", .{ .url = self.url, .err = err });
@@ -606,6 +608,7 @@ fn fetchThenResume(self: *CorsGate, transfer: *Transfer, authored_headers: []con
         .resource_type = .fetch,
         .frame_id = transfer.req.frame_id,
         .document_frame_id = transfer.req.document_frame_id,
+        .root_frame_id = transfer.req.root_frame_id,
         .loader_id = transfer.req.loader_id,
         .notification = transfer.req.notification,
         .origin = transfer.req.origin,
@@ -648,6 +651,13 @@ fn fetchThenResume(self: *CorsGate, transfer: *Transfer, authored_headers: []con
     }
 
     fetch_transfer.submit() catch {};
+}
+
+pub fn validateIfNeeded(transfer: *Transfer) !void {
+    if (!(transfer._cors_cross_origin and transfer.req.request_mode == .cors)) {
+        return;
+    }
+    try validateResponse(transfer);
 }
 
 pub fn validateResponse(transfer: *Transfer) !void {

@@ -137,6 +137,15 @@ fn setAction(self: *Form, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("action"), .wrap(value), frame);
 }
 
+fn getRelList(self: *Form, frame: *Frame) !*collections.DOMTokenList {
+    return self.asElement().getRelList(frame);
+}
+
+fn setRelList(self: *Form, value: lp.String, frame: *Frame) !void {
+    const list = try self.getRelList(frame);
+    try list.setValue(value, frame);
+}
+
 fn getAcceptCharset(self: *Form) []const u8 {
     return self.asElement().getAttributeSafe(.wrap("accept-charset")) orelse "";
 }
@@ -200,7 +209,7 @@ pub fn reset(self: *Form, frame: *Frame) !void {
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-requestsubmit
 /// Like submit(), but fires the submit event and validates the form.
-pub fn requestSubmit(self: *Form, submitter: ?*Element, frame: *Frame) !void {
+fn requestSubmit(self: *Form, submitter: ?*Element, frame: *Frame) !void {
     const submitter_element = if (submitter) |s| blk: {
         // The submitter must be a submit button.
         if (isSubmitButton(s) == false) {
@@ -208,7 +217,7 @@ pub fn requestSubmit(self: *Form, submitter: ?*Element, frame: *Frame) !void {
         }
 
         // The submitter's form owner must be this form element.
-        const submitter_form = ownerOf(s, frame);
+        const submitter_form = ownerOf(s);
         if (submitter_form == null or submitter_form.? != self) return error.NotFound;
 
         break :blk s;
@@ -266,14 +275,14 @@ pub fn isSubmitButton(element: *Element) bool {
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
-pub fn ownerOf(element: *Element, frame: *Frame) ?*Form {
+pub fn ownerOf(element: *Element) ?*Form {
     // A form attribute is authoritative, even when it names nothing. It
     // resolves in the control's own tree (shadow root or document), not the
     // calling realm's.
     const element_node = element.asNode();
     if (element_node.isConnected()) {
         if (element.getAttributeSafe(comptime .wrap("form"))) |form_id| {
-            const form_element = frame.getElementByIdFromNode(element_node, form_id) orelse return null;
+            const form_element = Frame.getElementByIdFromNode(element_node, form_id) orelse return null;
             return form_element.is(Form);
         }
     }
@@ -349,6 +358,7 @@ pub const JsApi = struct {
     };
 
     pub const @"[int]" = bridge.indexed(Form.getAtIndex, null, .{ .null_as_undefined = true });
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     pub const @"[str]" = bridge.namedIndexed(Form.namedItem, null, null, null, struct {
         fn wrap(self: *Form, field_name: []const u8, frame: *Frame) !u32 {
             if (field_name.len == 0) {
@@ -373,10 +383,12 @@ pub const JsApi = struct {
     pub const method = bridge.accessor(Form.getMethod, Form.setMethod, .{ .ce_reactions = true });
     pub const action = bridge.accessor(Form.getAction, Form.setAction, .{ .ce_reactions = true });
     pub const target = reflect.string("target");
+    pub const rel = reflect.string("rel");
+    pub const relList = bridge.accessor(Form.getRelList, Form.setRelList, .{ .ce_reactions = true });
     pub const acceptCharset = bridge.accessor(Form.getAcceptCharset, Form.setAcceptCharset, .{ .ce_reactions = true });
     pub const enctype = bridge.accessor(Form.getEnctype, Form.setEnctype, .{ .ce_reactions = true });
     pub const noValidate = reflect.boolean("novalidate");
-    pub const elements = bridge.accessor(Form.getElements, null, .{});
+    pub const elements = bridge.accessor(Form.getElements, null, .{ .cache = .{ .internal = 1 } });
     pub const length = bridge.accessor(Form.getLength, null, .{});
     pub const submit = bridge.function(Form.submit, .{});
     pub const requestSubmit = bridge.function(Form.requestSubmit, .{});

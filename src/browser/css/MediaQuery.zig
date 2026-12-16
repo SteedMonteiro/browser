@@ -27,10 +27,15 @@
 //!               `height` / `min-height` / `max-height`,
 //!               `device-width` / `min-device-width` / `max-device-width`,
 //!               `device-height` / `min-device-height` / `max-device-height`,
-//!               `orientation` (portrait | landscape),
-//!               `prefers-reduced-motion` (reduce | no-preference).
-//!   - Length values: `<int>px`, `<int>em` (1em = 16px), `<int>rem`,
-//!     and bare `0`.
+//!               `orientation` (portrait | landscape).
+//!   - User preferences (Media Queries Level 5 §12), configurable via
+//!     `Preferences` and defaulting to a browser with none set:
+//!     `prefers-color-scheme` (light | dark), `prefers-reduced-motion`
+//!     (no-preference | reduce), and `prefers-contrast` (no-preference).
+//!   - Range form for `width` / `height` / `device-*`: `(width >= 600px)`,
+//!     `(600px < width)`, `(400px <= width < 800px)`.
+//!   - Length values: `px` and the other absolute units, `em` / `rem`
+//!     (1em = 16px), `vw` / `vh`, and bare `0`.
 //!   - Operators: `,` (OR), `and`, `not`, `only`.
 //!
 //! Per spec, any unrecognized media type, unsupported feature, or malformed
@@ -43,6 +48,10 @@
 const std = @import("std");
 
 const Viewport = @import("../Viewport.zig");
+const units = @import("units.zig");
+
+const range = @import("range.zig");
+const Tokenizer = @import("Tokenizer.zig");
 
 pub const Preferences = struct {
     reduced_motion: bool = false,
@@ -56,25 +65,49 @@ pub fn matches(query: []const u8, viewport: Viewport) bool {
 }
 
 pub fn matchesWithPreferences(query: []const u8, viewport: Viewport, preferences: Preferences) bool {
-    // Reject any input with an unbalanced `/* ...` before parsing. Every
-    // downstream scanner is comment-aware but only on the assumption that
-    // each comment is closed; an unterminated one would otherwise silently
-    // swallow the rest of the input and could flip a partially-parsed query
-    // to `true`.
-    if (hasUnterminatedComment(query)) return false;
+    if (hasUnterminatedComment(query)) {
+        // Reject any input with an unbalanced `/* ...` before parsing. Every
+        // downstream scanner is comment-aware but only on the assumption that
+        // each comment is closed; an unterminated one would otherwise silently
+        // swallow the rest of the input and could flip a partially-parsed query
+        // to `true`.
+        return false;
+    }
 
-    var rest = trimWsAndComments(query);
-    if (rest.len == 0) return false;
+    if (trimWsAndComments(query).len == 0) {
+        // An empty media query list matches everything
+        return true;
+    }
 
-    while (rest.len > 0) {
-        const cut = nextTopLevelComma(rest);
-        const piece = trimWsAndComments(rest[0..cut]);
-        if (piece.len > 0 and matchesSingle(piece, viewport, preferences)) return true;
-        if (cut == rest.len) break;
-        rest = rest[cut + 1 ..];
+    var it = ListIterator.init(query);
+    while (it.next()) |piece| {
+        if (matchesSingle(piece, viewport, preferences)) {
+            return true;
+        }
     }
     return false;
 }
+
+/// The queries of a comma-separated media query list
+pub const ListIterator = struct {
+    rest: []const u8,
+
+    pub fn init(list: []const u8) ListIterator {
+        return .{ .rest = list };
+    }
+
+    pub fn next(self: *ListIterator) ?[]const u8 {
+        while (self.rest.len > 0) {
+            const cut = nextTopLevelComma(self.rest);
+            const piece = trimWsAndComments(self.rest[0..cut]);
+            self.rest = if (cut == self.rest.len) "" else self.rest[cut + 1 ..];
+            if (piece.len > 0) {
+                return piece;
+            }
+        }
+        return null;
+    }
+};
 
 /// Returns true if `s` contains an opening `/*` without a matching `*/`.
 /// Called once at the top of `matches`; lets every other scanner trust that
@@ -281,123 +314,181 @@ fn evalFeature(text: []const u8, viewport: Viewport, preferences: Preferences) b
         return evalNameValue(name, value, viewport, preferences);
     }
 
+    for (trimmed) |c| {
+        if (!isIdentChar(c)) {
+            return evalRange(trimmed, viewport);
+        }
+    }
     return evalBoolean(trimmed, viewport, preferences);
 }
 
-const max_feature_name_len = "prefers-reduced-motion".len;
+/// The range form of Media Queries 4: `(width >= 600px)`, `(600px < width)`
+/// or `(400px <= width < 800px)`. Tailwind 4 emits its breakpoints this way.
+fn evalRange(text: []const u8, viewport: Viewport) bool {
+    var tokenizer: Tokenizer = .{ .input = text };
+    const first = range.nextSignificant(&tokenizer) orelse return false;
+    if (first == .ident) {
+        const size = viewportSize(first.ident, viewport) orelse return false;
+        const op = range.operator(&tokenizer) orelse return false;
+        const px = lengthPx(range.nextSignificant(&tokenizer) orelse return false, viewport) orelse return false;
+        if (range.nextSignificant(&tokenizer) != null) return false;
+        return op.compare(size, px);
+    }
 
-/// Map the deprecated `device-*` features onto their viewport counterparts.
-/// `device-width` is the width of the output device; we have no separate
-/// screen geometry, and `window.screen.width` already reports the viewport
-/// (see webapi/Screen.zig), so both stay consistent.
-fn stripDevice(lname: []const u8) []const u8 {
-    if (std.mem.eql(u8, lname, "device-width")) return "width";
-    if (std.mem.eql(u8, lname, "min-device-width")) return "min-width";
-    if (std.mem.eql(u8, lname, "max-device-width")) return "max-width";
-    if (std.mem.eql(u8, lname, "device-height")) return "height";
-    if (std.mem.eql(u8, lname, "min-device-height")) return "min-height";
-    if (std.mem.eql(u8, lname, "max-device-height")) return "max-height";
-    return lname;
+    const left_px = lengthPx(first, viewport) orelse return false;
+    const left_op = range.operator(&tokenizer) orelse return false;
+    const name = range.nextSignificant(&tokenizer) orelse return false;
+    if (name != .ident) return false;
+    const size = viewportSize(name.ident, viewport) orelse return false;
+    const left = left_op.flip().compare(size, left_px);
+    var probe = tokenizer;
+    if (range.nextSignificant(&probe) == null) {
+        return left;
+    }
+
+    const right_op = range.operator(&tokenizer) orelse return false;
+    if (left_op.chains(right_op) == false) return false;
+    const right_px = lengthPx(range.nextSignificant(&tokenizer) orelse return false, viewport) orelse return false;
+    if (range.nextSignificant(&tokenizer) != null) return false;
+    return left and right_op.compare(size, right_px);
 }
 
-fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport, preferences: Preferences) bool {
-    if (name.len > max_feature_name_len) {
-        return false;
-    }
+fn viewportSize(name: []const u8, viewport: Viewport) ?f64 {
+    return switch (features.get(name) orelse return null) {
+        .width => @floatFromInt(viewport.width),
+        .height => @floatFromInt(viewport.height),
+        else => null,
+    };
+}
 
-    var buf: [max_feature_name_len]u8 = undefined;
-    const lname = stripDevice(std.ascii.lowerString(&buf, name));
-    if (std.mem.eql(u8, lname, "min-width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width >= px;
-    }
-    if (std.mem.eql(u8, lname, "max-width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width <= px;
-    }
-    if (std.mem.eql(u8, lname, "width")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.width == px;
-    }
-    if (std.mem.eql(u8, lname, "min-height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height >= px;
-    }
-    if (std.mem.eql(u8, lname, "max-height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height <= px;
-    }
-    if (std.mem.eql(u8, lname, "height")) {
-        const px = parseLengthPx(value) orelse return false;
-        return viewport.height == px;
-    }
-    if (std.mem.eql(u8, lname, "orientation")) {
-        if (std.ascii.eqlIgnoreCase(value, "landscape")) return viewport.width >= viewport.height;
-        if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
-        return false;
-    }
-    if (std.mem.eql(u8, lname, "prefers-color-scheme")) {
-        if (std.ascii.eqlIgnoreCase(value, "dark")) return preferences.color_scheme == .dark;
-        if (std.ascii.eqlIgnoreCase(value, "light")) return preferences.color_scheme == .light;
-        return false;
-    }
-    if (std.mem.eql(u8, lname, "prefers-reduced-motion")) {
-        if (std.ascii.eqlIgnoreCase(value, "reduce")) return preferences.reduced_motion;
-        if (std.ascii.eqlIgnoreCase(value, "no-preference")) return !preferences.reduced_motion;
-        return false;
-    }
-    return false;
+const Feature = enum {
+    width,
+    min_width,
+    max_width,
+    height,
+    min_height,
+    max_height,
+    orientation,
+    prefers_color_scheme,
+    prefers_reduced_motion,
+    prefers_contrast,
+};
+
+// The deprecated `device-*` features map onto their viewport counterparts.
+// `device-width` is the width of the output device; we have no separate
+// screen geometry, and `window.screen.width` already reports the viewport
+// (see webapi/Screen.zig), so both stay consistent.
+const features = std.StaticStringMapWithEql(Feature, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{ "width", .width },
+    .{ "device-width", .width },
+    .{ "min-width", .min_width },
+    .{ "min-device-width", .min_width },
+    .{ "max-width", .max_width },
+    .{ "max-device-width", .max_width },
+    .{ "height", .height },
+    .{ "device-height", .height },
+    .{ "min-height", .min_height },
+    .{ "min-device-height", .min_height },
+    .{ "max-height", .max_height },
+    .{ "max-device-height", .max_height },
+    .{ "orientation", .orientation },
+    .{ "prefers-color-scheme", .prefers_color_scheme },
+    .{ "prefers-reduced-motion", .prefers_reduced_motion },
+    .{ "prefers-contrast", .prefers_contrast },
+});
+
+// User preferences report the configured values (defaulting to a browser
+// whose user has set none, as Chrome does by default).
+fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport, preferences: Preferences) bool {
+    const width: f64 = @floatFromInt(viewport.width);
+    const height: f64 = @floatFromInt(viewport.height);
+    return switch (features.get(name) orelse return false) {
+        .width => width == (parseLengthPx(value, viewport) orelse return false),
+        .min_width => width >= (parseLengthPx(value, viewport) orelse return false),
+        .max_width => width <= (parseLengthPx(value, viewport) orelse return false),
+        .height => height == (parseLengthPx(value, viewport) orelse return false),
+        .min_height => height >= (parseLengthPx(value, viewport) orelse return false),
+        .max_height => height <= (parseLengthPx(value, viewport) orelse return false),
+        .orientation => {
+            if (std.ascii.eqlIgnoreCase(value, "landscape")) return viewport.width >= viewport.height;
+            if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
+            return false;
+        },
+        .prefers_color_scheme => {
+            if (std.ascii.eqlIgnoreCase(value, "dark")) return preferences.color_scheme == .dark;
+            if (std.ascii.eqlIgnoreCase(value, "light")) return preferences.color_scheme == .light;
+            return false;
+        },
+        .prefers_reduced_motion => {
+            if (std.ascii.eqlIgnoreCase(value, "reduce")) return preferences.reduced_motion;
+            if (std.ascii.eqlIgnoreCase(value, "no-preference")) return !preferences.reduced_motion;
+            return false;
+        },
+        .prefers_contrast => std.ascii.eqlIgnoreCase(value, "no-preference"),
+    };
 }
 
 fn evalBoolean(name: []const u8, viewport: Viewport, preferences: Preferences) bool {
-    if (name.len > max_feature_name_len) {
-        return false;
-    }
-    var buf: [max_feature_name_len]u8 = undefined;
-    const lname = stripDevice(std.ascii.lowerString(&buf, name));
-
-    if (std.mem.eql(u8, lname, "width")) return viewport.width > 0;
-    if (std.mem.eql(u8, lname, "height")) return viewport.height > 0;
-    if (std.mem.eql(u8, lname, "orientation")) return true;
-    if (std.mem.eql(u8, lname, "prefers-color-scheme")) return true;
-    if (std.mem.eql(u8, lname, "prefers-reduced-motion")) return preferences.reduced_motion;
-    return false;
+    return switch (features.get(name) orelse return false) {
+        .width => viewport.width > 0,
+        .height => viewport.height > 0,
+        .orientation, .prefers_color_scheme => true,
+        // `no-preference` is the false value of these features in a boolean
+        // context (Media Queries 5 §12).
+        .prefers_reduced_motion => preferences.reduced_motion,
+        .prefers_contrast => false,
+        // A range prefix needs a value.
+        .min_width, .max_width, .min_height, .max_height => false,
+    };
 }
 
-/// Parse `<int>px`, `<int>em` (1em=16px), `<int>rem`, or bare `0`.
-/// Negative lengths are rejected per the Media Queries spec (`<length>` in
-/// media features may not be negative). Returns null on any other form.
-fn parseLengthPx(value: []const u8) ?u32 {
+/// Parse a `<length>`: a single dimension or zero number token. Negative lengths are rejected per
+/// the Media Queries spec (`<length>` in media features may not be negative).
+/// Returns null on any other form.
+fn parseLengthPx(value: []const u8, viewport: Viewport) ?f64 {
     const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] == '-') return null;
+    var tokenizer: Tokenizer = .{ .input = trimmed };
+    const px = lengthPx(tokenizer.next() orelse return null, viewport) orelse return null;
+    if (tokenizer.next() != null) return null;
+    return px;
+}
 
-    var i: usize = 0;
-    if (i < trimmed.len and trimmed[i] == '+') i += 1;
-    const num_start = i;
-    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) i += 1;
-    if (i == num_start) return null;
-
-    const num = std.fmt.parseInt(u32, trimmed[num_start..i], 10) catch return null;
-    const unit = std.mem.trim(u8, trimmed[i..], &std.ascii.whitespace);
-
-    if (unit.len == 0) {
-        return if (num == 0) 0 else null;
-    }
-    if (std.ascii.eqlIgnoreCase(unit, "px")) return num;
-    // `em` / `rem`: 1em = 16px. `std.math.mul` returns an error on u32 overflow
-    // (e.g. `268435456em` would otherwise wrap or panic in debug); treat that
-    // as an unparseable length so the query fails closed per MQ4.
-    if (std.ascii.eqlIgnoreCase(unit, "em")) return std.math.mul(u32, num, 16) catch null;
-    if (std.ascii.eqlIgnoreCase(unit, "rem")) return std.math.mul(u32, num, 16) catch null;
-    return null;
+// Viewport units resolve against the viewport (Media Queries 4 §1.3),
+// font-relative ones against the initial font size.
+fn lengthPx(token: Tokenizer.Token, viewport: Viewport) ?f64 {
+    return switch (token) {
+        .number => |n| if (n.value == 0) 0 else null,
+        .dimension => |d| {
+            if (d.value < 0) return null;
+            const v: f64 = d.value;
+            const unit = units.lookup(d.unit) orelse return null;
+            return switch (unit) {
+                .em, .rem => v * 16,
+                .vw => v * @as(f64, @floatFromInt(viewport.width)) / 100,
+                .vh => v * @as(f64, @floatFromInt(viewport.height)) / 100,
+                else => v * (units.absoluteLengthFactor(unit) orelse return null),
+            };
+        },
+        else => null,
+    };
 }
 
 const testing = std.testing;
 
-test "MediaQuery: empty query is false" {
-    try testing.expect(!matches("", Viewport.default));
-    try testing.expect(!matches("   ", Viewport.default));
+test "MediaQuery: empty query list is true" {
+    try testing.expect(matches("", Viewport.default));
+    try testing.expect(matches("   ", Viewport.default));
+    try testing.expect(matches("/* c */", Viewport.default));
+    try testing.expect(!matches(",", Viewport.default));
+    try testing.expect(!matches(" , ", Viewport.default));
+}
+
+test "MediaQuery: ListIterator" {
+    var it = ListIterator.init(" screen , (min-width: calc(1px, 2px)) /* c */,, print ");
+    try testing.expectEqualStrings("screen", it.next().?);
+    try testing.expectEqualStrings("(min-width: calc(1px, 2px))", it.next().?);
+    try testing.expectEqualStrings("print", it.next().?);
+    try testing.expect(it.next() == null);
 }
 
 test "MediaQuery: bare media types" {
@@ -553,10 +644,29 @@ test "MediaQuery: bare 0 is valid" {
 test "MediaQuery: unknown feature is false" {
     const v = Viewport.default;
     try testing.expect(!matches("(monochrome)", v));
-    try testing.expect(!matches("(prefers-color-scheme: dark)", v));
-    try testing.expect(!matches("(prefers-reduced-motion: reduce)", v));
+    try testing.expect(!matches("(prefers-reduced-transparency: reduce)", v));
     try testing.expect(!matches("(hover: hover)", v));
     try testing.expect(!matches("(color)", v));
+}
+
+test "MediaQuery: user preferences report no preference" {
+    const v = Viewport.default;
+    try testing.expect(matches("(prefers-color-scheme: light)", v));
+    try testing.expect(matches("(PREFERS-COLOR-SCHEME: Light)", v));
+    try testing.expect(matches("(prefers-color-scheme)", v));
+    try testing.expect(!matches("(prefers-color-scheme: dark)", v));
+    try testing.expect(!matches("(prefers-color-scheme: no-preference)", v));
+    try testing.expect(!matches("(prefers-color-scheme: blue)", v));
+    try testing.expect(matches("not all and (prefers-color-scheme: dark)", v));
+    try testing.expect(matches("screen and (prefers-color-scheme: light)", v));
+
+    try testing.expect(matches("(prefers-reduced-motion: no-preference)", v));
+    try testing.expect(!matches("(prefers-reduced-motion: reduce)", v));
+    try testing.expect(!matches("(prefers-reduced-motion)", v));
+
+    try testing.expect(matches("(prefers-contrast: no-preference)", v));
+    try testing.expect(!matches("(prefers-contrast: more)", v));
+    try testing.expect(!matches("(prefers-contrast)", v));
 }
 
 test "MediaQuery: malformed value is false" {
@@ -622,41 +732,135 @@ test "MediaQuery: comments are stripped" {
     try testing.expect(!matches("/* unterminated", v));
 }
 
-test "MediaQuery: em / rem overflow fails closed" {
+test "MediaQuery: huge em / rem lengths do not wrap" {
     const v = Viewport.default;
-    // 268435456 × 16 overflows u32 (would wrap to 0); the evaluator must
-    // treat the length as unparseable and the query as non-matching.
+    // 268435456 × 16 is past u32; the length stays huge instead of wrapping.
     try testing.expect(!matches("(min-width: 268435456em)", v));
     try testing.expect(!matches("(min-width: 268435456rem)", v));
-    // Just below the overflow threshold still parses (but doesn't match
-    // because 268435455 × 16 > viewport width).
-    try testing.expect(!matches("(min-width: 268435455em)", v));
+    try testing.expect(matches("(max-width: 268435456em)", v));
 }
 
-test "MediaQuery: unimplemented units fail closed" {
-    const v = Viewport.default;
-    try testing.expect(!matches("(min-width: 5cm)", v));
-    try testing.expect(!matches("(min-width: 50mm)", v));
-    try testing.expect(!matches("(min-width: 10pt)", v));
-    try testing.expect(!matches("(min-width: 1in)", v));
-    try testing.expect(!matches("(min-width: 50vw)", v));
+test "MediaQuery: absolute and viewport units" {
+    const v = Viewport.default; // 1920x1080
+    try testing.expect(matches("(min-width: 5cm)", v));
+    try testing.expect(matches("(min-width: 20in) and (max-width: 20in)", v));
+    try testing.expect(!matches("(min-width: 21in)", v));
+    try testing.expect(matches("(max-width: 51cm)", v));
+    try testing.expect(!matches("(max-width: 50cm)", v));
+    try testing.expect(matches("(max-width: 508mm)", v));
+    try testing.expect(!matches("(max-width: 507mm)", v));
+    try testing.expect(matches("(width: 1440pt)", v));
+    try testing.expect(matches("(width: 120pc)", v));
+    try testing.expect(matches("(width: 100vw)", v));
+    try testing.expect(!matches("(min-width: 101vw)", v));
+    try testing.expect(matches("(height: 100vh)", v));
+    try testing.expect(matches("(50vw < width <= 100vw)", v));
+
+    // Not lengths, or units we don't resolve: fail closed.
+    try testing.expect(!matches("(min-width: 5deg)", v));
+    try testing.expect(!matches("(min-width: 5%)", v));
+    try testing.expect(!matches("(min-width: 5foo)", v));
+    try testing.expect(!matches("(min-width: 1ex)", v));
 }
 
-test "MediaQuery: range syntax is unsupported (fails closed)" {
+test "MediaQuery: range syntax" {
     const v = Viewport.default;
-    // MQ4 range form is not implemented — should evaluate false rather than
-    // accidentally matching via the `width` boolean form.
-    try testing.expect(!matches("(width >= 600px)", v));
+    try testing.expect(matches("(width >= 600px)", v));
+    try testing.expect(matches("(width >= 1920px)", v));
+    try testing.expect(!matches("(width > 1920px)", v));
     try testing.expect(!matches("(width <= 600px)", v));
-    try testing.expect(!matches("(width < 100px)", v));
-    try testing.expect(!matches("(600px <= width <= 1200px)", v));
+    try testing.expect(matches("(width <= 1920px)", v));
+    try testing.expect(!matches("(width < 1920px)", v));
+    try testing.expect(matches("(width = 1920px)", v));
+    try testing.expect(matches("(height < 1081px)", v));
+    try testing.expect(matches("(device-width > 100px)", v));
+
+    // value on the left
+    try testing.expect(matches("(600px <= width)", v));
+    try testing.expect(!matches("(600px >= width)", v));
+    try testing.expect(matches("(1920px = width)", v));
+
+    // two-sided
+    try testing.expect(matches("(600px <= width <= 1920px)", v));
+    try testing.expect(!matches("(600px <= width < 1920px)", v));
+    try testing.expect(matches("(2000px > width > 1000px)", v));
+    try testing.expect(!matches("(1000px > width > 600px)", v));
+
+    // Tailwind 4 breakpoints, whitespace, case, comments, combined
+    try testing.expect(matches("(width >= 40rem)", v));
+    try testing.expect(!matches("(width < 40rem)", v));
+    try testing.expect(matches("(width>=40rem)", v));
+    try testing.expect(matches("(WIDTH >= 40REM)", v));
+    try testing.expect(matches("(width /* c */ >= 40rem)", v));
+    try testing.expect(matches("screen and (width >= 40rem) and (orientation: landscape)", v));
+    try testing.expect(!matches("not all and (width >= 40rem)", v));
+
+    const small = Viewport{ .width = 375, .height = 667 };
+    try testing.expect(!matches("(width >= 40rem)", small));
+    try testing.expect(matches("(width < 40rem)", small));
+    try testing.expect(matches("(320px <= width < 40rem)", small));
 }
 
-test "MediaQuery: decimal lengths are rejected" {
+test "MediaQuery: malformed range syntax is false" {
     const v = Viewport.default;
-    try testing.expect(!matches("(min-width: 600.5px)", v));
-    try testing.expect(!matches("(min-width: 0.5em)", v));
-    try testing.expect(!matches("(width: 1920.0px)", v));
+    try testing.expect(!matches("(width >= )", v));
+    try testing.expect(!matches("(width => 10px)", v));
+    try testing.expect(!matches("(width == 1920px)", v));
+    try testing.expect(!matches("(width > = 10px)", v));
+    try testing.expect(!matches("(width >= 10px 20px)", v));
+    try testing.expect(!matches("(width >= 10)", v));
+    try testing.expect(!matches("(10px <= width >= 5px)", v));
+    try testing.expect(!matches("(10px = width < 5000px)", v));
+    try testing.expect(!matches("(10px <= width <= )", v));
+    try testing.expect(!matches("(10px <= 20px)", v));
+    try testing.expect(!matches("(10px <= color)", v));
+    try testing.expect(!matches("(color >= 1px)", v));
+    try testing.expect(!matches("(orientation = landscape)", v));
+}
+
+test "MediaQuery: decimal lengths" {
+    const v = Viewport.default;
+    try testing.expect(matches("(min-width: 600.5px)", v));
+    try testing.expect(matches("(min-width: .5em)", v));
+    try testing.expect(matches("(width: 1920.0px)", v));
+    try testing.expect(!matches("(min-width: 1920.01px)", v));
+    try testing.expect(!matches("(max-width: 1919.98px)", v));
+    try testing.expect(!matches("(min-width: 120.0625em)", v)); // 1921px
+}
+
+test "MediaQuery: exponent lengths" {
+    const v = Viewport.default;
+    try testing.expect(matches("(min-width: 1e2px)", v));
+    try testing.expect(matches("(min-width: 1E2px)", v));
+    try testing.expect(matches("(min-width: +1e2px)", v));
+    try testing.expect(matches("(width: 1.92e3px)", v));
+    try testing.expect(matches("(width: 19200e-1px)", v));
+}
+
+test "MediaQuery: malformed numbers fail closed" {
+    const v = Viewport.default;
+    try testing.expect(!matches("(min-width: 600.px)", v));
+    try testing.expect(!matches("(min-width: 1.2.3px)", v));
+    try testing.expect(!matches("(min-width: 1e)", v));
+    try testing.expect(!matches("(min-width: 1e+px)", v));
+    try testing.expect(!matches("(min-width: e2px)", v));
+    try testing.expect(!matches("(min-width: -1e2px)", v));
+    // A number, whitespace, then an ident: not a dimension.
+    try testing.expect(!matches("(min-width: 600.5 px)", v));
+}
+
+test "MediaQuery: negative zero is zero" {
+    const v = Viewport.default;
+    try testing.expect(matches("(min-width: -0px)", v));
+    try testing.expect(matches("(min-width: -0)", v));
+}
+
+test "MediaQuery: breakpoint ranges with .98 / .02 maxima" {
+    // Bootstrap writes `max-width: 767.98px`; @artsy/fresnel writes
+    // `(min-width: Npx) and (max-width: M - 0.02px)`.
+    const v = Viewport{ .width = 1024, .height = 768 };
+    try testing.expect(matches("(min-width:1023px) and (max-width:1199.98px)", v));
+    try testing.expect(!matches("(min-width:992px) and (max-width:1022.98px)", v));
 }
 
 test "MediaQuery: whitespace-tight and -loose features" {
@@ -679,11 +883,8 @@ test "MediaQuery: additional comment placements" {
     try testing.expect(matches("(min-width: 600px /* ) ( */ )", v));
 }
 
-test "MediaQuery: u32 boundaries on length" {
+test "MediaQuery: large lengths" {
     const v = Viewport.default;
-    // u32 max parses; the viewport (1920) doesn't reach it.
-    try testing.expect(!matches("(min-width: 4294967295px)", v));
-    // Beyond u32 max overflows parseInt and fails closed.
     try testing.expect(!matches("(min-width: 4294967296px)", v));
     try testing.expect(!matches("(min-width: 9999999999px)", v));
 }

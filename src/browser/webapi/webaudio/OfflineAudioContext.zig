@@ -22,7 +22,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const Factory = @import("../../Factory.zig");
 
@@ -97,7 +97,7 @@ fn constructor(first: OptionsOrChannels, length_: ?u32, sample_rate_: ?f32, fram
     return self;
 }
 
-pub fn deinit(self: *OfflineAudioContext, page: *Page) void {
+pub fn deinit(self: *OfflineAudioContext, group: *PageGroup) void {
     if (self._complete) |resolver| {
         resolver.release();
     }
@@ -105,16 +105,12 @@ pub fn deinit(self: *OfflineAudioContext, page: *Page) void {
         s.resolver.release();
     }
     if (self._rendered) |buffer| {
-        buffer.releaseRef(page);
+        buffer.releaseRef(group);
     }
 }
 
 pub fn asEventTarget(self: *OfflineAudioContext) *EventTarget {
     return self._proto._proto;
-}
-
-fn getLength(self: *const OfflineAudioContext) u32 {
-    return self._length;
 }
 
 fn startRendering(self: *OfflineAudioContext, frame: *Frame) !js.Promise {
@@ -126,7 +122,7 @@ fn startRendering(self: *OfflineAudioContext, frame: *Frame) !js.Promise {
     const local = frame.js.local.?;
     const buffer = try AudioBuffer.create(self._channels, self._length, base._sample_rate, local, frame.page);
     buffer.acquireRef();
-    errdefer buffer.releaseRef(frame.page);
+    errdefer buffer.releaseRef(frame.page_group);
 
     const resolver = local.createPromiseResolver();
     const global = try resolver.persist();
@@ -196,11 +192,12 @@ fn scheduleRender(self: *OfflineAudioContext) !void {
         return;
     }
     const base = self._proto;
-    const frame = base._frame;
+    // Nothing renders for a document that is gone.
+    const frame = base._frame.get() orelse return error.InvalidStateError;
     const task = try frame._factory.create(RenderTask{ .context = self });
     errdefer frame._factory.destroy(task);
     base.acquireRef();
-    errdefer base.releaseRef(frame.page);
+    errdefer base.releaseRef(frame.page_group);
     try frame.js.scheduler.add(task, RenderTask.run, 0, .{
         .name = "OfflineAudioContext.render",
         .finalizer = RenderTask.cancelled,
@@ -215,12 +212,12 @@ const RenderTask = struct {
         const task: *RenderTask = @ptrCast(@alignCast(ctx));
         const self = task.context;
         const base = self._proto;
-        const frame = base._frame;
-        frame._factory.destroy(task);
-        defer base.releaseRef(frame.page);
+        const group = base._page_group;
+        group.factory.destroy(task);
+        defer base.releaseRef(group);
 
         self._render_scheduled = false;
-        if (base._state != .running) {
+        if (base._state != .running or base._frame.get() == null) {
             return null;
         }
 
@@ -242,10 +239,10 @@ const RenderTask = struct {
         const task: *RenderTask = @ptrCast(@alignCast(ctx));
         const self = task.context;
         const base = self._proto;
-        const frame = base._frame;
-        frame._factory.destroy(task);
+        const group = base._page_group;
+        group.factory.destroy(task);
         self._render_scheduled = false;
-        base.releaseRef(frame.page);
+        base.releaseRef(group);
     }
 };
 
@@ -253,8 +250,9 @@ const Outcome = enum { more, suspended, done };
 
 fn renderSome(self: *OfflineAudioContext) !Outcome {
     const base = self._proto;
+    const frame = base._frame.get() orelse return error.InvalidStateError;
     var ls: js.Local.Scope = undefined;
-    base._frame.js.localScope(&ls);
+    frame.js.localScope(&ls);
     defer ls.deinit();
     const local = &ls.local;
 
@@ -292,8 +290,9 @@ fn suspendNow(self: *OfflineAudioContext) void {
     const s = self._suspends.orderedRemove(0);
     defer s.resolver.release();
 
+    const frame = base._frame.get() orelse return;
     var ls: js.Local.Scope = undefined;
-    base._frame.js.localScope(&ls);
+    frame.js.localScope(&ls);
     defer ls.deinit();
     s.resolver.local(&ls.local).resolve("OfflineAudioContext.suspend", js.Undefined{});
 }
@@ -301,9 +300,9 @@ fn suspendNow(self: *OfflineAudioContext) void {
 // The context closes, `complete` fires, then the promise resolves.
 fn complete(self: *OfflineAudioContext) void {
     const base = self._proto;
-    const frame = base._frame;
     base.setState(.closed);
 
+    const frame = base._frame.get() orelse return;
     const buffer = self._rendered.?;
     const target = base.asEventTarget();
     if (frame._event_manager.hasDirectListeners(target, "complete")) blk: {
@@ -334,8 +333,9 @@ fn fail(self: *OfflineAudioContext, err: anyerror) void {
     self._complete = null;
     defer resolver.release();
 
+    const frame = base._frame.get() orelse return;
     var ls: js.Local.Scope = undefined;
-    base._frame.js.localScope(&ls);
+    frame.js.localScope(&ls);
     defer ls.deinit();
     const rejection: anyerror = if (err == error.OutOfMemory) error.NotSupported else error.InvalidStateError;
     resolver.local(&ls.local).rejectError("OfflineAudioContext.startRendering", .{ .dom_exception = .{ .err = rejection } });
@@ -350,7 +350,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(OfflineAudioContext.constructor, .{});
-    pub const length = bridge.accessor(OfflineAudioContext.getLength, null, .{});
+    pub const length = bridge.fastAccessor("_length", null);
     pub const oncomplete = EventTarget.handlerAccessor(OfflineAudioContext, "complete");
     pub const startRendering = bridge.function(OfflineAudioContext.startRendering, .{});
     pub const @"suspend" = bridge.function(OfflineAudioContext.suspendContext, .{});

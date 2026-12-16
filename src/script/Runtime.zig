@@ -37,27 +37,45 @@ env: lp.js.Env,
 context: v8.Global,
 has_context: bool,
 call_arena: std.heap.ArenaAllocator,
-primitive_data: [recorded_tool_count]PrimitiveData,
+primitive_data: [scriptable_tool_count]PrimitiveData,
 console_data: [std.enums.values(ConsoleMethod).len]ConsoleData,
 /// Notified before each `console.*` line is written. The REPL uses it to
 /// clear the live spinner so script output starts on a clean line instead
-/// of colliding with the indicator; the line still goes to stdout/stderr.
+/// of colliding with the indicator; MCP streams the line to the caller.
 console_observer: ?ConsoleObserver = null,
 /// When set, every console line writes here — stderr-bound methods included.
 console_sink: ?*std.Io.Writer = null,
+/// When set, the script's return value writes here instead of as a console
+/// line, so a caller can cap console output without losing it.
+result_sink: ?*std.Io.Writer = null,
 /// In-flight async `goto`s; emptied before each `runSource` returns.
 pending_gotos: std.ArrayList(PendingGoto),
-/// Restarted per `runSource`; backs `PendingGoto.deadline_ms`.
+/// In-flight `evaluate`s whose page promise hasn't settled; emptied before each
+/// `runSource` returns.
+pending_evaluates: std.ArrayList(PendingEvaluate),
+/// Restarted per `runSource`; backs the pending entries' `deadline_ms`.
 run_timer: std.Io.Timestamp,
+/// Cancels a run that outlives it. Null runs without a deadline.
+timeout_ms: ?u32 = null,
+timed_out: bool = false,
+/// Refuses every tool `BrowserTool.replaySafe` rules out, throwing at the call,
+/// so a check replay can't repeat an act on the world.
+read_only: bool = false,
+/// The first tool `read_only` refused in the last run.
+refused: ?BrowserTool = null,
+cancelled: std.atomic.Value(bool) = .init(false),
+/// The `$LP_*` names this run's tool calls had substituted, in `call_arena`.
+/// What a run reports to a model or MCP client has their values put back as
+/// placeholders, since the client may have written the script.
+substituted_env: std.ArrayList([]const u8) = .empty,
 
-/// The runtime installs exactly the recorded browser tools as script
-/// primitives — the same set the recorder writes — so every recorded call
-/// replays. `buildArgs` adapts each tool's JS calling convention to the JSON
+/// The runtime installs the scriptable browser tools as script primitives — a
+/// superset of what the recorder writes — so every recorded call replays. `buildArgs` adapts each tool's JS calling convention to the JSON
 /// `browser_tools.call` expects.
-const recorded_tool_count = blk: {
+const scriptable_tool_count = blk: {
     var n: usize = 0;
     for (std.enums.values(BrowserTool)) |t| {
-        if (t.isRecorded()) n += 1;
+        if (t.isScriptable()) n += 1;
     }
     break :blk n;
 };
@@ -85,14 +103,50 @@ const PendingGoto = struct {
     }
 };
 
-const ConsoleMethod = enum {
+/// An `evaluate` waiting on its page promise.
+const PendingEvaluate = struct {
+    handle: browser_tools.EvaluateHandle,
+    resolver: v8.Global,
+    /// Owns the call's arguments and, later, its result text.
+    arena: std.heap.ArenaAllocator,
+    call: EvaluateCall,
+    /// `run_timer` reading (ms) past which the promise is given up on.
+    deadline_ms: u64,
+
+    fn deinit(self: *PendingEvaluate) void {
+        v8.v8__Global__Reset(&self.resolver);
+        self.arena.deinit();
+    }
+};
+
+/// What reporting an evaluate needs once it settles.
+const EvaluateCall = struct {
+    frame_id: u32,
+    args: ?std.json.Value,
+    /// `datetime.milliTimestamp(.awake)` at start, for telemetry.
+    started_ms: u64,
+};
+
+/// Why `failAllPending` gives up on what is still in flight, as the message
+/// each kind of call rejects with.
+const Abandon = struct {
+    goto: []const u8,
+    evaluate: []const u8,
+
+    const cancelled: Abandon = .{ .goto = "navigation cancelled", .evaluate = "promise: cancelled" };
+    const abandoned: Abandon = .{ .goto = "navigation abandoned", .evaluate = "promise: the script ended before it settled" };
+    const failed: Abandon = .{ .goto = "navigation failed", .evaluate = "promise: tick failed" };
+    const out_of_memory: Abandon = .{ .goto = "out of memory", .evaluate = "out of memory" };
+};
+
+pub const ConsoleMethod = enum {
     debug,
     @"error",
     info,
     log,
     warn,
 
-    fn writesStderr(self: ConsoleMethod) bool {
+    pub fn writesStderr(self: ConsoleMethod) bool {
         return switch (self) {
             .@"error", .warn => true,
             .debug, .info, .log => false,
@@ -107,7 +161,7 @@ const ConsoleData = struct {
 
 const ConsoleObserver = struct {
     context: *anyopaque,
-    notify: *const fn (context: *anyopaque) void,
+    notify: *const fn (context: *anyopaque, method: ConsoleMethod, line: []const u8) void,
 };
 
 const InitError = error{
@@ -141,6 +195,7 @@ pub fn init(
         .primitive_data = undefined,
         .console_data = undefined,
         .pending_gotos = .empty,
+        .pending_evaluates = .empty,
         .run_timer = undefined,
     };
     errdefer self.call_arena.deinit();
@@ -158,10 +213,14 @@ pub fn init(
 }
 
 pub fn deinit(self: *Runtime) void {
+    // A cancel that lands after the run returned leaves the isolate terminating.
+    self.env.cancelTerminate();
     // Free leftover Globals while the isolate is still alive (a run terminated
     // mid-flight can leave some).
     for (self.pending_gotos.items) |*pending| pending.reset();
     self.pending_gotos.deinit(self.allocator);
+    self.dropPendingEvaluates();
+    self.pending_evaluates.deinit(self.allocator);
     self.resetContext();
     self.env.deinit();
     self.call_arena.deinit();
@@ -169,12 +228,17 @@ pub fn deinit(self: *Runtime) void {
     allocator.destroy(self);
 }
 
-pub fn terminate(self: *Runtime) void {
-    self.env.terminate();
+/// Stops the run in flight, from any thread: script JS, page JS it is waiting
+/// on, and session waits (`goto`, `waitForSelector`, …).
+pub fn cancel(self: *Runtime) void {
+    self.cancelled.store(true, .release);
+    self.session.browser.env.requestTerminate();
+    self.env.requestTerminate();
 }
 
-pub fn cancelTerminate(self: *Runtime) void {
-    self.env.cancelTerminate();
+fn checkCancel(context: *anyopaque) bool {
+    const self: *Runtime = @ptrCast(@alignCast(context));
+    return self.cancelled.load(.acquire);
 }
 
 fn createContext(self: *Runtime) InitError!void {
@@ -199,10 +263,10 @@ fn createContext(self: *Runtime) InitError!void {
     const global = v8.v8__Context__Global(context) orelse return error.RuntimeInitFailed;
 
     // `Page` is the only global verb; `new Page()` attaches a method for each
-    // recorded tool, reusing these `primitive_data` entries — so fill them here.
+    // scriptable tool, reusing these `primitive_data` entries — so fill them here.
     var i: usize = 0;
     for (std.enums.values(BrowserTool)) |t| {
-        if (!t.isRecorded()) continue;
+        if (!t.isScriptable()) continue;
         self.primitive_data[i] = .{ .runtime = self, .tool = t };
         i += 1;
     }
@@ -261,11 +325,48 @@ fn setObjectProperty(
     v8.v8__Object__Set(
         object,
         context,
-        @ptrCast(self.env.isolate.initStringHandle(name)),
+        @ptrCast(self.env.isolate.initStringHandle(name) catch return error.RuntimeInitFailed),
         value,
         &out,
     );
     if (!out.has_value or !out.value) return error.RuntimeInitFailed;
+}
+
+/// What a captured run printed and returned, in the caller's arena.
+pub const Captured = struct {
+    /// Every console line, capped, ending in a note when the cap dropped some.
+    console: []const u8,
+    /// Kept apart from the console, so the cap can't drop it.
+    returned: []const u8,
+    /// The thrown error, formatted; null when the run completed.
+    message: ?[]const u8,
+    timed_out: bool,
+};
+
+/// `runSource` with the console capped at `console_cap` bytes and the return
+/// value captured, as the MCP `run` tool and the `--save` check replay report it.
+pub fn runCaptured(self: *Runtime, arena: std.mem.Allocator, source: []const u8, name: []const u8, console_cap: u32) RunError!Captured {
+    var console: std.Io.Writer.Allocating = .init(arena);
+    var capped: lp.LimitedWriter = .init(&console.writer, console_cap);
+    var returned: std.Io.Writer.Allocating = .init(arena);
+    const sinks = .{ self.console_sink, self.result_sink };
+    self.console_sink = &capped.writer;
+    self.result_sink = &returned.writer;
+    defer self.console_sink, self.result_sink = sinks;
+
+    const message = try self.runSource(source, name);
+    var printed = console.toArrayList();
+    if (capped.truncated) {
+        if (!std.mem.endsWith(u8, printed.items, "\n")) try printed.append(arena, '\n');
+        try printed.print(arena, "[console output truncated at {d} bytes]\n", .{console_cap});
+    }
+    const names = self.substituted_env.items;
+    return .{
+        .console = printed.items,
+        .returned = try browser_tools.restorePlaceholders(arena, returned.written(), names),
+        .message = if (message) |m| try browser_tools.restorePlaceholders(arena, try arena.dupe(u8, m), names) else null,
+        .timed_out = self.timed_out,
+    };
 }
 
 /// Run script source in the agent context. Returns null on success; on a JS
@@ -273,6 +374,44 @@ fn setObjectProperty(
 /// runtime's call arena and valid until deinit or the next run.
 pub fn runSource(self: *Runtime, source: []const u8, name: []const u8) RunError!?[]const u8 {
     _ = self.call_arena.reset(.retain_capacity);
+    self.substituted_env = .empty;
+    self.timed_out = false;
+    self.refused = null;
+
+    const previous_hook = self.session.cancel_hook;
+    self.session.cancel_hook = .{ .context = @ptrCast(self), .check = checkCancel };
+    defer self.session.cancel_hook = previous_hook;
+
+    var done: std.Io.Event = .unset;
+    const deadline = if (self.timeout_ms) |ms|
+        std.Thread.spawn(.{}, cancelAtDeadline, .{ self, &done, ms }) catch
+            return try self.dupeError("could not start the script timer")
+    else
+        null;
+    const result = self.evaluate(source, name);
+    if (deadline) |thread| {
+        done.set(lp.io);
+        thread.join();
+    }
+    if (self.cancelled.swap(false, .acq_rel)) {
+        self.env.cancelTerminate();
+        self.session.browser.env.cancelTerminate();
+    }
+    return result;
+}
+
+fn cancelAtDeadline(self: *Runtime, done: *std.Io.Event, timeout_ms: u32) void {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(lp.io, .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake });
+    // Spurious wakeups also report Timeout; only the deadline counts.
+    while (true) {
+        if (done.waitTimeout(lp.io, .{ .deadline = deadline })) |_| return else |_| {}
+        if (deadline.compare(.lte, .now(lp.io, .awake))) break;
+    }
+    self.timed_out = true;
+    self.cancel();
+}
+
+fn evaluate(self: *Runtime, source: []const u8, name: []const u8) RunError!?[]const u8 {
     self.run_timer = .now(lp.io, .boot);
 
     var hs: lp.js.HandleScope = undefined;
@@ -288,7 +427,8 @@ pub fn runSource(self: *Runtime, source: []const u8, name: []const u8) RunError!
     v8.v8__TryCatch__CONSTRUCT(&try_catch, self.env.isolate.handle);
     defer v8.v8__TryCatch__DESTRUCT(&try_catch);
 
-    const script_name = self.env.isolate.initStringHandle(name);
+    const script_name = self.env.isolate.initStringHandle(name) catch
+        return try self.dupeError("RangeError: Invalid string length");
     // Wrap in an async IIFE so the source can use top-level `await` (e.g.
     // `await page.goto(...)`). The wrapper evaluates to a Promise; a top-level
     // `return <expr>` becomes that Promise's value, which we echo. (A bare
@@ -296,7 +436,8 @@ pub fn runSource(self: *Runtime, source: []const u8, name: []const u8) RunError!
     // completion value are mutually exclusive in JS.)
     const wrapped = self.call_arena.allocator().print("(async () => {{\n{s}\n}})()", .{source}) catch
         return try self.dupeError("out of memory");
-    const script_source = self.env.isolate.initStringHandle(wrapped);
+    const script_source = self.env.isolate.initStringHandle(wrapped) catch
+        return try self.dupeError("RangeError: Invalid string length");
 
     var origin: v8.ScriptOrigin = undefined;
     v8.v8__ScriptOrigin__CONSTRUCT(&origin, script_name);
@@ -354,7 +495,7 @@ fn formatRejection(self: *Runtime, context: *const v8.Context, reason: *const v8
 /// Error-like object — in which case the caller stringifies the value itself.
 fn errorMessage(self: *Runtime, context: *const v8.Context, reason: *const v8.Value) ?*const v8.Value {
     if (!v8.v8__Value__IsObject(reason)) return null;
-    const key: *const v8.Value = @ptrCast(self.env.isolate.initStringHandle("message"));
+    const key: *const v8.Value = @ptrCast(self.env.isolate.initStringHandle("message") catch return null);
     const message = v8.v8__Object__Get(@ptrCast(reason), context, key) orelse return null;
     return if (v8.v8__Value__IsString(message)) message else null;
 }
@@ -368,6 +509,10 @@ fn printCompletion(self: *Runtime, context: *const v8.Context, value: *const v8.
     var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
     defer arena_state.deinit();
     const text = self.displayString(arena_state.allocator(), context, value) catch return;
+    if (self.result_sink) |sink| {
+        sink.print("{s}\n", .{text}) catch {};
+        return;
+    }
     self.writeConsoleLine(.log, text);
 }
 
@@ -401,7 +546,7 @@ fn closeCallback(info_handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void
     self.invokeClose(info);
 }
 
-/// `new Page()`: attach a method for every recorded tool (including `goto`) plus
+/// `new Page()`: attach a method for every scriptable tool (including `goto`) plus
 /// `close`. `__lpFrameId` is left unset until the first `goto` navigates the page.
 fn construct(self: *Runtime, info: *const v8.FunctionCallbackInfo) void {
     if (!v8.v8__FunctionCallbackInfo__IsConstructCall(info)) {
@@ -416,9 +561,24 @@ fn construct(self: *Runtime, info: *const v8.FunctionCallbackInfo) void {
         self.installFunction(context, this, @tagName(data.tool), primitiveCallback, data) catch
             return self.throwError("failed to construct page");
     }
-    self.installFunction(context, this, "close", closeCallback, self) catch
-        return self.throwError("failed to construct page");
+    for (page_methods) |m| {
+        self.installFunction(context, this, m.name, m.callback, self) catch
+            return self.throwError("failed to construct page");
+    }
 }
+
+const PageMethod = struct {
+    name: []const u8,
+    callback: Callback,
+    /// Rendered by `zig build docs`.
+    summary: []const u8,
+    returns: []const u8,
+};
+
+/// The page methods besides the scriptable tools.
+pub const page_methods = [_]PageMethod{
+    .{ .name = "close", .callback = closeCallback, .summary = "Stales the handle, so later calls on it fail. The page itself is reclaimed on the next `goto` or at script end.", .returns = "Nothing" },
+};
 
 /// Property carrying a page handle's claim on a live frame. Numeric while the
 /// page is navigated; absent/undefined once never-navigated or closed.
@@ -445,20 +605,20 @@ fn invoke(self: *Runtime, tool: BrowserTool, info: *const v8.FunctionCallbackInf
         return;
     };
 
-    const args = self.buildArgs(arena, context, tool, info) catch |err| switch (err) {
-        error.OutOfMemory => return self.throwError("out of memory"),
-        error.JsException => return,
-        error.InvalidArguments => return self.throwTypeError("invalid arguments"),
-    };
+    if (self.read_only and !tool.replaySafe()) {
+        if (self.refused == null) self.refused = tool;
+        return self.throwError("this run only reads pages; it doesn't click, type keys, run page JavaScript, log in or write files");
+    }
+
+    // Its arguments go in an arena that can outlive this call.
+    if (tool == .evaluate) return self.invokeEvaluate(context, info);
+
+    const args = self.checkedArgs(arena, context, tool, info) catch return;
 
     if (tool == .goto) return self.invokeGoto(arena, context, info, args);
+    std.debug.assert(!tool.isAsync());
 
-    // Route the call at the receiver's own frame: sibling pages may coexist, so
-    // `pages[0]` is not necessarily this handle's page.
-    const frame_id = self.receiverFrameId(context, info) orelse
-        return self.throwError("page is not navigated or has been closed; call page.goto(url) first");
-    if (self.session.findFrameByFrameId(frame_id) == null)
-        return self.throwError("page handle is no longer valid; the page was closed");
+    const frame_id = self.checkedReceiverFrame(context, info) catch return;
 
     self.session.setToolFrameOverride(frame_id);
     defer self.session.setToolFrameOverride(null);
@@ -468,14 +628,12 @@ fn invoke(self: *Runtime, tool: BrowserTool, info: *const v8.FunctionCallbackInf
     };
 
     switch (result) {
-        .ok => |text| switch (tool) {
-            .extract => {
-                const normalized = self.normalizeExtractReturnJson(arena, text) catch |err| switch (err) {
-                    error.OutOfMemory => return self.throwError("out of memory"),
-                };
-                self.setReturnJson(context, info, normalized);
-            },
-            else => self.setReturnString(info, text),
+        .ok => |text| {
+            if (!tool.returnsJson()) return self.setReturnString(info, text);
+            const json = if (tool == .extract) self.normalizeExtractReturnJson(arena, text) catch |err| switch (err) {
+                error.OutOfMemory => return self.throwError("out of memory"),
+            } else text;
+            self.setReturnJson(context, info, json);
         },
         .fail => |message| self.throwError(message),
     }
@@ -511,16 +669,22 @@ fn invokeGoto(
         defer self.session.browser.env.isolate.exit();
         break :blk browser_tools.startGoto(arena, self.session, self.registry, args, receiver_frame_id);
     };
-    const started = maybe_started catch |err| {
+    const started = switch (maybe_started catch |err| {
         self.recordGoto(browser_tools.errorOutcome(err), started_ms);
         return self.rejectResolver(context, resolver, "navigation failed");
+    }) {
+        .started => |started| started,
+        .invalid => |message| {
+            self.recordGoto(browser_tools.errorOutcome(error.InvalidParams), started_ms);
+            return self.rejectResolver(context, resolver, message);
+        },
     };
 
     var pending: PendingGoto = .{
         .frame_id = started.frame_id,
         .resolver = undefined,
         .receiver = undefined,
-        .deadline_ms = @as(u64, @intCast(self.run_timer.untilNow(lp.io, .boot).toMilliseconds())) + started.timeout_ms,
+        .deadline_ms = self.elapsedMs() + started.timeout_ms,
         .until = started.until,
         .started_ms = started_ms,
     };
@@ -532,11 +696,156 @@ fn invokeGoto(
     };
 }
 
-/// Drive every in-flight `goto` to completion: each pass ticks the browser over
-/// the pending frames, settles those that finished, then drains microtasks so
-/// awaiting continuations run (and may start more gotos). Ends when the root
-/// Promise settles, no gotos remain, or the script is cancelled.
+/// Run the receiver Page's `evaluate` and return a Promise of its result. Page
+/// code that returns a still-pending promise leaves it to `driveAsync`, which
+/// is what lets `Promise.all([page.evaluate(a), page.evaluate(b)])` overlap
+/// their fetches.
+fn invokeEvaluate(self: *Runtime, context: *const v8.Context, info: *const v8.FunctionCallbackInfo) void {
+    // Moves into `pending_evaluates` when the page promise is still pending.
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    var keep_arena = false;
+    defer if (!keep_arena) arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const args = self.checkedArgs(arena, context, .evaluate, info) catch return;
+    const frame_id = self.checkedReceiverFrame(context, info) catch return;
+
+    const resolver = v8.v8__Promise__Resolver__New(context) orelse
+        return self.throwError("internal: resolver alloc failed");
+    const promise = v8.v8__Promise__Resolver__GetPromise(resolver) orelse
+        return self.throwError("internal: promise alloc failed");
+    self.setReturnValue(info, @ptrCast(promise));
+
+    var call: EvaluateCall = .{ .frame_id = frame_id, .args = args, .started_ms = lp.datetime.milliTimestamp(.awake) };
+    // Settle the resolver only after the block, as in `invokeGoto`.
+    const maybe_started: browser_tools.ToolError!browser_tools.StartedEvaluate = blk: {
+        self.session.setToolFrameOverride(frame_id);
+        defer self.session.setToolFrameOverride(null);
+        self.session.browser.env.isolate.enter();
+        defer self.session.browser.env.isolate.exit();
+        break :blk browser_tools.startEvaluate(arena, self.session, self.registry, args);
+    };
+    const started = maybe_started catch |err|
+        return self.settleEvaluate(context, resolver, arena, call, err);
+
+    switch (started) {
+        .done => |result| self.settleEvaluate(context, resolver, arena, call, result),
+        .pending => |handle| {
+            call.frame_id = handle.frame_id;
+            var pending: PendingEvaluate = .{
+                .handle = handle,
+                .resolver = undefined,
+                .arena = arena_state,
+                .call = call,
+                .deadline_ms = self.elapsedMs() + handle.timeout_ms,
+            };
+            v8.v8__Global__New(self.env.isolate.handle, resolver, &pending.resolver);
+            self.pending_evaluates.append(self.allocator, pending) catch {
+                v8.v8__Global__Reset(&pending.resolver);
+                self.abandonEvaluate(&handle);
+                return self.settleEvaluate(context, resolver, arena, call, error.OutOfMemory);
+            };
+            keep_arena = true;
+        },
+    }
+}
+
+/// Resolve or reject one evaluate's Promise with its result, and report the
+/// call: it settles here, outside `browser_tools.call`.
+fn settleEvaluate(
+    self: *Runtime,
+    context: *const v8.Context,
+    resolver: *const v8.PromiseResolver,
+    arena: std.mem.Allocator,
+    call: EvaluateCall,
+    result: browser_tools.ToolError!browser_tools.ToolResult,
+) void {
+    {
+        self.session.setToolFrameOverride(call.frame_id);
+        defer self.session.setToolFrameOverride(null);
+        browser_tools.reportCall(self.session, .evaluate, "evaluate", call.args, .script, result, call.started_ms);
+    }
+    const r = result catch |err| return self.rejectResolver(context, resolver, toolErrorMessage(arena, .evaluate, err));
+    if (r.is_error) return self.rejectResolver(context, resolver, r.text);
+    const text = self.env.isolate.initStringHandle(r.text) catch
+        return self.rejectResolver(context, resolver, "RangeError: Invalid string length");
+    self.resolveResolver(context, resolver, @ptrCast(text));
+}
+
+fn settlePendingEvaluate(self: *Runtime, context: *const v8.Context, pending: *PendingEvaluate, result: browser_tools.ToolError!browser_tools.ToolResult) void {
+    const resolver: *const v8.PromiseResolver = @ptrCast(v8.v8__Global__Get(&pending.resolver, self.env.isolate.handle));
+    self.settleEvaluate(context, resolver, pending.arena.allocator(), pending.call, result);
+}
+
+/// The result of a pending evaluate that settled, lost its document or ran past
+/// its deadline, null while it is still waiting.
+fn pollPending(self: *Runtime, pending: *PendingEvaluate, now_ms: u64) browser_tools.ToolError!?browser_tools.ToolResult {
+    // Browser-side work, under the browser's isolate and aimed at the
+    // evaluate's own page: finishing reads `session.currentFrame()`.
+    self.session.setToolFrameOverride(pending.handle.frame_id);
+    defer self.session.setToolFrameOverride(null);
+    self.session.browser.env.isolate.enter();
+    defer self.session.browser.env.isolate.exit();
+
+    if (try browser_tools.pollEvaluate(pending.arena.allocator(), self.session, self.registry, &pending.handle)) |result| return result;
+    if (now_ms < pending.deadline_ms) return null;
+    browser_tools.abandonEvaluate(self.session, &pending.handle);
+    return .{ .text = "promise: timed out waiting for resolution", .is_error = true };
+}
+
+/// Settle each pending evaluate whose page promise settled, whose document went
+/// away or whose deadline passed, compacting survivors back in place. Returns
+/// whether any settled.
+fn settleEvaluates(self: *Runtime, context: *const v8.Context) bool {
+    if (self.pending_evaluates.items.len == 0) return false;
+    const now_ms = self.elapsedMs();
+    var write: usize = 0;
+    for (self.pending_evaluates.items) |*pending| {
+        const settled: browser_tools.ToolError!browser_tools.ToolResult = if (self.pollPending(pending, now_ms)) |polled|
+            polled orelse {
+                self.pending_evaluates.items[write] = pending.*;
+                write += 1;
+                continue;
+            }
+        else |err|
+            err;
+        self.settlePendingEvaluate(context, pending, settled);
+        pending.deinit();
+    }
+    const settled_any = write != self.pending_evaluates.items.len;
+    self.pending_evaluates.shrinkRetainingCapacity(write);
+    return settled_any;
+}
+
+fn abandonEvaluate(self: *Runtime, handle: *const browser_tools.EvaluateHandle) void {
+    self.session.browser.env.isolate.enter();
+    defer self.session.browser.env.isolate.exit();
+    browser_tools.abandonEvaluate(self.session, handle);
+}
+
+/// Free every still-pending evaluate without settling its Promise.
+fn dropPendingEvaluates(self: *Runtime) void {
+    for (self.pending_evaluates.items) |*pending| {
+        self.abandonEvaluate(&pending.handle);
+        pending.deinit();
+    }
+    self.pending_evaluates.clearRetainingCapacity();
+}
+
+fn toolErrorMessage(arena: std.mem.Allocator, tool: BrowserTool, err: browser_tools.ToolError) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.FrameNotLoaded => "no page loaded - run page.goto(url) first",
+        else => arena.print("{s} failed: {s}", .{ @tagName(tool), browser_tools.errorMessage(err) }) catch "out of memory",
+    };
+}
+
+/// Drive every in-flight `goto` and `evaluate` to completion: each pass ticks
+/// the browser over their frames, settles those that finished, then drains
+/// microtasks so awaiting continuations run (and may start more). Ends when the
+/// root Promise settles, nothing is in flight, or the script is cancelled.
 fn driveAsync(self: *Runtime, context: *const v8.Context, try_catch: *const v8.TryCatch, root: *const v8.Promise) void {
+    const tick_ms = 50;
     var runner = self.session.runner(.{});
 
     var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
@@ -549,55 +858,99 @@ fn driveAsync(self: *Runtime, context: *const v8.Context, try_catch: *const v8.T
         const state = promiseState(root);
         if (state == v8.kFulfilled or state == v8.kRejected) break;
         if (v8.v8__TryCatch__HasCaught(try_catch)) break;
-        if (self.pending_gotos.items.len == 0) break;
+        if (self.pending_gotos.items.len == 0 and self.pending_evaluates.items.len == 0) break;
         if (self.session.isCancelled()) {
-            self.failAllPending(context, "navigation cancelled");
+            self.failAllPending(context, .cancelled);
             break;
         }
 
+        // The gotos' conditions come first, lined up with `pending_gotos`. An
+        // evaluate's only keeps its page ticking: without a condition the tick
+        // doesn't pump HTTP, and its fetches would never land.
+        const goto_count = self.pending_gotos.items.len;
         _ = arena_state.reset(.retain_capacity);
-        const conditions = arena_state.allocator().alloc(lp.Session.Runner.WaitCondition, self.pending_gotos.items.len) catch {
-            self.failAllPending(context, "out of memory");
+        const conditions = arena_state.allocator().alloc(lp.Session.Runner.WaitCondition, goto_count + self.pending_evaluates.items.len) catch {
+            self.failAllPending(context, .out_of_memory);
             break;
         };
-        for (self.pending_gotos.items, conditions) |pending, *condition| {
+        var soonest: u64 = std.math.maxInt(u64);
+        for (self.pending_gotos.items, conditions[0..goto_count]) |pending, *condition| {
             condition.* = .{ .frame_id = pending.frame_id, .until = pending.until };
+            soonest = @min(soonest, pending.deadline_ms);
         }
+        for (self.pending_evaluates.items, conditions[goto_count..]) |pending, *condition| {
+            condition.* = .{ .frame_id = pending.handle.frame_id };
+            soonest = @min(soonest, pending.deadline_ms);
+        }
+        const until_soonest_ms = soonest -| self.elapsedMs();
 
         // Browser-side tick: run under the browser's isolate, exit before the
         // agent-side settling below (the Runtime owns a separate isolate).
         var tick_failed = false;
+        // How long the page has nothing due for, when the tick didn't wait.
+        var idle_ms: u64 = 0;
         {
+            // Publish the soonest pending deadline as the http client's sync
+            // deadline: a parser-blocking subresource fetched during this tick
+            // spins inside `submitSync` on the same stack and would otherwise
+            // hold the tick past every deadline (see HttpClient.wait_deadline_ms).
+            const http_client = &self.session.browser.http_client;
+            http_client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + until_soonest_ms);
+            defer http_client.setWaitDeadline(null);
+
             self.session.browser.env.isolate.enter();
             defer self.session.browser.env.isolate.exit();
-            _ = runner.tick(50, conditions) catch {
+            if (runner.tick(tick_ms, conditions)) |ticked| {
+                idle_ms = switch (ticked) {
+                    .done => tick_ms,
+                    .ok => |next_ms| next_ms,
+                };
+            } else |_| {
                 tick_failed = true;
-            };
+            }
         }
         if (tick_failed) {
-            self.failAllPending(context, "navigation failed");
+            self.failAllPending(context, .failed);
             break;
         }
 
-        self.settleCompleted(context, conditions);
+        self.settleCompleted(context, conditions[0..goto_count]);
+        const settled_evaluate = self.settleEvaluates(context);
         self.env.performIsolateMicrotasks();
+
+        // Only page promises left, and none moved: the tick returns at once
+        // when the page has nothing due, so wait here rather than spin, as
+        // `Runner.waitUntil` does.
+        if (!settled_evaluate and goto_count == 0 and self.pending_evaluates.items.len > 0) {
+            const sleep_ms: u32 = @intCast(@min(until_soonest_ms, idle_ms));
+            if (sleep_ms > 0) lp.io.sleep(.fromMilliseconds(sleep_ms), .awake) catch {};
+        }
     }
 
-    // Reject anything still in flight (fire-and-forget goto, or a broken-out loop).
-    self.failAllPending(context, "navigation abandoned");
+    // Reject anything still in flight (fire-and-forget call, or a broken-out loop).
+    self.failAllPending(context, .abandoned);
 }
 
 /// Settle each pending goto that finished or timed out, compacting survivors back
 /// in place. `conditions[i]` lines up with `pending_gotos.items[i]` (same pass).
 fn settleCompleted(self: *Runtime, context: *const v8.Context, conditions: []const lp.Session.Runner.WaitCondition) void {
-    const now_ms: u64 = @intCast(self.run_timer.untilNow(lp.io, .boot).toMilliseconds());
+    const now_ms = self.elapsedMs();
     var write: usize = 0;
     for (conditions, 0..) |condition, i| {
         const pending = &self.pending_gotos.items[i];
-        const outcome: ?Outcome = switch (condition.status) {
-            .complete => .loaded,
-            .err => .failed,
-            .pending => if (now_ms >= pending.deadline_ms) .timed_out else null,
+        // Deadline first for pending and complete conditions: a complete set
+        // during the deadline tick itself (e.g. the sync deadline aborted the
+        // parser-blocking subresource and let the document finish) must still
+        // settle as a timeout — the caller's bound already elapsed. A genuine
+        // error keeps reporting .failed regardless.
+        const outcome: ?Outcome = blk: {
+            if (condition.status == .err) break :blk .failed;
+            if (now_ms >= pending.deadline_ms) break :blk .timed_out;
+            break :blk switch (condition.status) {
+                .complete => .loaded,
+                .pending => null,
+                .err => unreachable,
+            };
         };
         if (outcome) |o| {
             self.settlePending(context, pending, o);
@@ -651,15 +1004,26 @@ fn recordGoto(self: *Runtime, outcome: TelemetryOutcome, started_ms: u64) void {
     self.app.telemetry.recordTool(BrowserTool.goto.telemetryId(), .script, outcome, started_ms);
 }
 
-/// Reject every still-pending goto and clear the list, freeing all Globals.
-fn failAllPending(self: *Runtime, context: *const v8.Context, message: []const u8) void {
+/// Reject every still-pending goto and evaluate and clear both lists, freeing
+/// all Globals.
+fn failAllPending(self: *Runtime, context: *const v8.Context, why: Abandon) void {
     for (self.pending_gotos.items) |*pending| {
         const resolver: *const v8.PromiseResolver = @ptrCast(v8.v8__Global__Get(&pending.resolver, self.env.isolate.handle));
-        self.rejectResolver(context, resolver, message);
+        self.rejectResolver(context, resolver, why.goto);
         self.recordGoto(.cancelled, pending.started_ms);
         pending.reset();
     }
     self.pending_gotos.clearRetainingCapacity();
+
+    for (self.pending_evaluates.items) |*pending| {
+        self.settlePendingEvaluate(context, pending, .{ .text = why.evaluate, .is_error = true });
+    }
+    self.dropPendingEvaluates();
+}
+
+/// Milliseconds since the Runtime started, the clock deadlines are kept on.
+fn elapsedMs(self: *const Runtime) u64 {
+    return @intCast(self.run_timer.untilNow(lp.io, .boot).toMilliseconds());
 }
 
 fn resolveResolver(_: *Runtime, context: *const v8.Context, resolver: *const v8.PromiseResolver, value: *const v8.Value) void {
@@ -680,11 +1044,25 @@ fn bindFrameId(self: *Runtime, context: *const v8.Context, this: *const v8.Objec
     return self.setObjectProperty(context, this, frame_id_key, @ptrCast(value));
 }
 
+/// The receiver's own frame, or a thrown error when it has none: sibling pages
+/// may coexist, so `pages[0]` is not necessarily this handle's page.
+fn checkedReceiverFrame(self: *Runtime, context: *const v8.Context, info: *const v8.FunctionCallbackInfo) error{Thrown}!u32 {
+    const frame_id = self.receiverFrameId(context, info) orelse {
+        self.throwError("page is not navigated or has been closed; call page.goto(url) first");
+        return error.Thrown;
+    };
+    if (self.session.findFrameByFrameId(frame_id) == null) {
+        self.throwError("page handle is no longer valid; the page was closed");
+        return error.Thrown;
+    }
+    return frame_id;
+}
+
 /// Frame id a method's receiver was bound to (`this.__lpFrameId`), or null when
 /// the page was never navigated or has been closed.
 fn receiverFrameId(self: *Runtime, context: *const v8.Context, info: *const v8.FunctionCallbackInfo) ?u32 {
     const this = v8.v8__FunctionCallbackInfo__This(info) orelse return null;
-    const key: *const v8.Value = @ptrCast(self.env.isolate.initStringHandle(frame_id_key));
+    const key: *const v8.Value = @ptrCast(self.env.isolate.initStringHandle(frame_id_key) catch return null);
     const prop = v8.v8__Object__Get(this, context, key) orelse return null;
     if (!v8.v8__Value__IsNumber(prop)) return null;
     var out: v8.MaybeU32 = undefined;
@@ -719,9 +1097,15 @@ fn writeConsoleLine(self: *Runtime, method: ConsoleMethod, line: []const u8) voi
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     defer arena.deinit();
     const safe_line = self.session.secret_guard.scrubText(arena.allocator(), line) catch "[redacted]";
-    if (self.console_observer) |obs| obs.notify(obs.context);
+    // The observer and the sink reach a model or an MCP client; stdout is the
+    // user's own terminal.
+    const reported = if (self.console_observer != null or self.console_sink != null)
+        browser_tools.restorePlaceholders(self.call_arena.allocator(), safe_line, self.substituted_env.items) catch "out of memory"
+    else
+        safe_line;
+    if (self.console_observer) |obs| obs.notify(obs.context, method, reported);
     if (self.console_sink) |sink| {
-        sink.print("{s}\n", .{safe_line}) catch {};
+        sink.print("{s}\n", .{reported}) catch {};
         return;
     }
     var buf: [4096]u8 = undefined;
@@ -745,14 +1129,36 @@ fn callTool(
     self.session.browser.env.isolate.enter();
     defer self.session.browser.env.isolate.exit();
 
-    const result = browser_tools.call(arena, self.session, self.registry, @tagName(tool), args, .{ .source = .script }) catch |err| switch (err) {
+    const result = browser_tools.call(arena, self.session, self.registry, @tagName(tool), args, .{ .source = .script, .structured = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FrameNotLoaded => return .{ .fail = "no page loaded - run page.goto(url) first" },
-        else => return .{ .fail = arena.print("{s} failed: {s}", .{ @tagName(tool), @errorName(err) }) catch return error.OutOfMemory },
+        else => return .{ .fail = toolErrorMessage(arena, tool, err) },
     };
 
     if (result.is_error) return .{ .fail = result.text };
     return .{ .ok = result.text };
+}
+
+/// `buildArgs`, with its failures already thrown into the script.
+fn checkedArgs(
+    self: *Runtime,
+    arena: std.mem.Allocator,
+    context: *const v8.Context,
+    tool: BrowserTool,
+    info: *const v8.FunctionCallbackInfo,
+) error{Thrown}!?std.json.Value {
+    const args = self.buildArgs(arena, context, tool, info) catch |err| {
+        switch (err) {
+            error.OutOfMemory => self.throwError("out of memory"),
+            error.JsException => {},
+            error.InvalidArguments => self.throwTypeError("invalid arguments"),
+        }
+        return error.Thrown;
+    };
+    browser_tools.collectSubstitutedNames(self.call_arena.allocator(), tool, args, &self.substituted_env) catch {
+        self.throwError("out of memory");
+        return error.Thrown;
+    };
+    return args;
 }
 
 const BuildArgsError = error{
@@ -771,6 +1177,7 @@ fn buildArgs(
     const argc: usize = @intCast(v8.v8__FunctionCallbackInfo__Length(info));
     return switch (tool) {
         .extract => try self.extractArgs(arena, context, info, argc),
+        .classify => try self.classifyArgs(arena, context, info, argc),
         else => try self.marshalArgs(arena, context, info, argc, Schema.positionalFor(tool)),
     };
 }
@@ -839,6 +1246,54 @@ fn extractArgs(
     return try objectWith(arena, "schema", .{ .string = schema });
 }
 
+fn classifyArgs(
+    self: *Runtime,
+    arena: std.mem.Allocator,
+    context: *const v8.Context,
+    info: *const v8.FunctionCallbackInfo,
+    argc: usize,
+) BuildArgsError!std.json.Value {
+    if (argc < 1 or argc > 2) return error.InvalidArguments;
+    var questions = try self.argJson(arena, context, info, 0);
+    var options: ?std.json.Value = if (argc == 2) try self.argJson(arena, context, info, 1) else null;
+    if (argc == 1 and questions == .object and isClassifyWrapper(questions.object)) {
+        options = questions;
+        questions = questions.object.get("questions").?;
+    }
+
+    var args = try objectWith(arena, "questions", switch (questions) {
+        .string, .array, .object => questions,
+        else => return error.InvalidArguments,
+    });
+    switch (options orelse return args) {
+        .string => |selector| try args.object.put(arena, "selector", .{ .string = selector }),
+        .object => |opts| {
+            if (opts.get("selector")) |s| if (s == .string) try args.object.put(arena, "selector", s);
+            if (opts.get("presets")) |p| if (p == .bool) try args.object.put(arena, "presets", p);
+        },
+        else => return error.InvalidArguments,
+    }
+    return args;
+}
+
+/// `{ questions, selector?, presets? }` rather than a question set that has
+/// a question keyed `questions`: alone, a `questions` key whose value reads
+/// as one question is the question.
+fn isClassifyWrapper(obj: std.json.ObjectMap) bool {
+    const inner = obj.get("questions") orelse return false;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.eql(u8, key, "questions") and !std.mem.eql(u8, key, "selector") and !std.mem.eql(u8, key, "presets")) return false;
+    }
+    if (obj.count() > 1) return true;
+    return switch (inner) {
+        .string => false,
+        .object => |o| o.get("question") == null,
+        else => true,
+    };
+}
+
 fn extractSchemaString(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}![]const u8 {
     return switch (value) {
         .string => |str| normalizeExtractSchemaString(arena, str),
@@ -903,7 +1358,11 @@ fn normalizeExtractReturnJson(_: *Runtime, arena: std.mem.Allocator, value: []co
 }
 
 fn setReturnString(self: *Runtime, info: *const v8.FunctionCallbackInfo, value: []const u8) void {
-    self.setReturnValue(info, @ptrCast(self.env.isolate.initStringHandle(value)));
+    const str = self.env.isolate.initStringHandle(value) catch {
+        self.throwRangeError("Invalid string length");
+        return;
+    };
+    self.setReturnValue(info, @ptrCast(str));
 }
 
 fn setReturnJson(self: *Runtime, context: *const v8.Context, info: *const v8.FunctionCallbackInfo, value: []const u8) void {
@@ -911,7 +1370,10 @@ fn setReturnJson(self: *Runtime, context: *const v8.Context, info: *const v8.Fun
         self.setReturnValue(info, self.env.isolate.initUndefined());
         return;
     }
-    const json = self.env.isolate.initStringHandle(value);
+    const json = self.env.isolate.initStringHandle(value) catch {
+        self.throwRangeError("Invalid string length");
+        return;
+    };
     const parsed = v8.v8__JSON__Parse(context, json) orelse {
         self.throwError("extract returned invalid JSON");
         return;
@@ -927,6 +1389,10 @@ fn setReturnValue(_: *Runtime, info: *const v8.FunctionCallbackInfo, value: *con
 
 fn throwError(self: *Runtime, message: []const u8) void {
     _ = v8.v8__Isolate__ThrowException(self.env.isolate.handle, self.env.isolate.createError(message));
+}
+
+fn throwRangeError(self: *Runtime, message: []const u8) void {
+    _ = v8.v8__Isolate__ThrowException(self.env.isolate.handle, self.env.isolate.createRangeError(message));
 }
 
 fn throwTypeError(self: *Runtime, message: []const u8) void {
@@ -1026,9 +1492,9 @@ fn runTestScript(runtime: *Runtime, source: []const u8) !void {
     }
 }
 
-fn terminateRuntimeSoon(runtime: *Runtime) void {
+fn cancelRuntimeSoon(runtime: *Runtime) void {
     lp.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    runtime.terminate();
+    runtime.cancel();
 }
 
 test "agent script runtime: goto and evaluate dispatch through browser tools" {
@@ -1044,12 +1510,124 @@ test "agent script runtime: goto and evaluate dispatch through browser tools" {
         \\const page = new Page();
         \\const same = await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
         \\if (same !== page) throw new Error("page.goto should resolve the same page object");
-        \\const text = page.evaluate("document.getElementById('btn').textContent");
+        \\const text = await page.evaluate("document.getElementById('btn').textContent");
         \\if (text !== "Click Me") throw new Error("evaluate ran in the wrong context: " + text);
     );
 
     const frame = testing.test_session.currentFrame().?;
     try testing.expect(std.mem.find(u8, frame.url, "/src/browser/tests/mcp_actions.html") != null);
+}
+
+test "agent script runtime: page.getCookies returns cookie objects, also in a read-only run" {
+    defer testing.test_session.closeAllPages();
+    defer testing.test_session.cookie_jar.clearRetainingCapacity();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+    runtime.read_only = true;
+
+    try testing.test_session.cookie_jar.populateFromResponse("http://localhost:9582", "session=abc; Path=/; HttpOnly");
+    try testing.test_session.cookie_jar.populateFromResponse("http://other.test/", "tracking=xyz; Path=/");
+    // Expired after it was stored, on a host the script never requests, so only
+    // `getCookies` itself can purge it.
+    try testing.test_session.cookie_jar.populateFromResponse("http://other.test/", "stale=old; Path=/");
+    var it = testing.test_session.cookie_jar.iterator();
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c.name, "stale")) c.expires = 1;
+    }
+
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\const own = page.getCookies();
+        \\if (!Array.isArray(own) || own.length !== 1) throw new Error("own: " + JSON.stringify(own));
+        \\const c = own[0];
+        \\if (c.name !== "session" || c.value !== "abc" || c.domain !== "localhost" || c.path !== "/" || c.httpOnly !== true)
+        \\  throw new Error("cookie: " + JSON.stringify(c));
+        \\const other = page.getCookies({ url: "http://other.test/" });
+        \\if (other.length !== 1 || other[0].name !== "tracking") throw new Error("other: " + JSON.stringify(other));
+        \\if (page.getCookies({ all: true }).length !== 2) throw new Error("all");
+        \\const none = page.getCookies({ url: "http://nope.test/" });
+        \\if (!Array.isArray(none) || none.length !== 0) throw new Error("none: " + JSON.stringify(none));
+    );
+}
+
+test "agent script runtime: page.classify executes presets, categories and structured questions" {
+    defer testing.test_session.closeAllPages();
+
+    const mock = try testing.MockDecisions.start(testing.arena_allocator);
+    defer mock.stop();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\
+        \\const presets = await page.classify({ isBlocked: true, isCaptcha: true });
+        \\if (typeof presets !== "object" || presets === null) throw new Error("expected presets to return an object");
+        \\if (presets.isBlocked !== 0.95) throw new Error("expected isBlocked === 0.95, got " + presets.isBlocked);
+        \\if (presets.isCaptcha !== 0.05) throw new Error("expected isCaptcha === 0.05, got " + presets.isCaptcha);
+        \\
+        \\// An empty object asks every preset; the mock answers isBlocked and isCaptcha only.
+        \\const all = await page.classify({});
+        \\if (all.isBlocked !== 0.95) throw new Error("expected all.isBlocked === 0.95, got " + all.isBlocked);
+        \\if (all.isConsentWall !== null) throw new Error("expected all.isConsentWall === null, got " + all.isConsentWall);
+        \\if (!("isEmptyCatalog" in all)) throw new Error("expected every preset key in the answer");
+        \\
+        \\const category = await page.classify(["product", "catalog"]);
+        \\if (category !== "product") throw new Error("expected category === 'product', got " + category);
+        \\
+        \\const checks = await page.classify({ is_blocked: "Is it blocked?" });
+        \\if (checks.is_blocked !== 0.95) throw new Error("expected is_blocked === 0.95, got " + checks.is_blocked);
+        \\const named = await page.classify({ questions: "Is it blocked?" });
+        \\if (!("questions" in named)) throw new Error("expected a question keyed questions, got " + JSON.stringify(named));
+        \\
+        \\const details = await page.classify({ page_type: { question: "What is it?", options: ["product", "catalog"] } });
+        \\if (details.page_type.choice !== "product") throw new Error("expected details.page_type.choice === 'product'");
+        \\if (details.page_type.confidence !== 0.9) throw new Error("expected details.page_type.confidence === 0.9");
+        \\
+        \\const both = await page.classify({ page_type: { question: "What is it?", options: ["product", "catalog"] } }, { presets: true });
+        \\if (both.page_type.choice !== "product") throw new Error("expected page_type beside the presets");
+        \\if (both.isBlocked !== 0.95) throw new Error("expected isBlocked among the presets, got " + both.isBlocked);
+        \\
+        \\const scored = await page.classify({ completeness: { question: "How complete?", levels: ["empty", "partial", "full"] } });
+        \\if (scored.completeness.level !== "full") throw new Error("expected level === 'full', got " + scored.completeness.level);
+        \\if (scored.completeness.probabilities.full !== 0.85) throw new Error("expected probabilities keyed by level label");
+    );
+}
+
+test "agent script runtime: page.classify missing API key throws" {
+    defer testing.test_session.closeAllPages();
+
+    const mock = testing.MockDecisions.startWithoutKey();
+    defer mock.stop();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\let caught = false;
+        \\try {
+        \\  await page.classify({ isBlocked: true });
+        \\} catch (err) {
+        \\  caught = true;
+        \\  if (!err.message.includes("TYPESAFE_API_KEY")) throw new Error("unexpected error: " + err.message);
+        \\}
+        \\if (!caught) throw new Error("expected classify without API key to throw");
+    );
 }
 
 test "agent script runtime: Page must be called with new" {
@@ -1121,6 +1699,186 @@ test "agent script runtime: parallel gotos coexist and route per page" {
     );
 }
 
+test "agent script runtime: evaluates awaited together overlap their fetches" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    // Each counts how many are in flight at once: one after the other, the
+    // most would be 1.
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\const one = () => page.evaluate(`
+        \\  window.inFlight = (window.inFlight || 0) + 1;
+        \\  window.most = Math.max(window.most || 0, window.inFlight);
+        \\  const response = await fetch(location.href);
+        \\  window.inFlight--;
+        \\  return response.status + ":" + window.most;
+        \\`);
+        \\const got = await Promise.all([one(), one(), one(), one()]);
+        \\if (got.join() !== "200:4,200:4,200:4,200:4") throw new Error("evaluates did not overlap: " + got.join());
+    );
+}
+
+test "agent script runtime: concurrent evaluates keep each other's lp keys" {
+    defer testing.test_session.closeAllPages();
+    defer {
+        const store = &testing.test_session.bridge_store;
+        var it = store.iterator();
+        while (it.next()) |kv| {
+            testing.test_app.allocator.free(kv.key_ptr.*);
+            testing.test_app.allocator.free(kv.value_ptr.*);
+        }
+        store.clearRetainingCapacity();
+    }
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const a = new Page();
+        \\const b = new Page();
+        \\await Promise.all([
+        \\  a.goto("http://localhost:9582/src/browser/tests/mcp_actions.html"),
+        \\  b.goto("http://localhost:9582/src/browser/tests/runner/runner1.html"),
+        \\]);
+        \\await a.evaluate("lp.kept = 1; lp.dropped = 1");
+        \\const wait = (ms) => `await new Promise((resolve) => setTimeout(resolve, ${ms}));`;
+        \\
+        \\// Both start from the same store; b finishes last, without a's keys.
+        \\await Promise.all([
+        \\  a.evaluate(`lp.from_a = "a"; delete lp.dropped; ${wait(5)}`),
+        \\  b.evaluate(`lp.from_b = "b"; ${wait(20)}`),
+        \\]);
+        \\const across = JSON.parse(await a.evaluate("JSON.stringify(lp)"));
+        \\if (across.kept !== 1 || across.from_a !== "a" || across.from_b !== "b" || "dropped" in across) throw new Error("across pages: " + JSON.stringify(across));
+        \\
+        \\// On one page, the second evaluate must not reset what the first wrote.
+        \\await Promise.all([
+        \\  a.evaluate(`lp.first = 1; ${wait(10)} lp.late = 1;`),
+        \\  a.evaluate(`lp.second = 2;`),
+        \\]);
+        \\const lp = JSON.parse(await b.evaluate("JSON.stringify(lp)"));
+        \\if (lp.first !== 1 || lp.late !== 1 || lp.second !== 2 || lp.kept !== 1 || "dropped" in lp) throw new Error("one page: " + JSON.stringify(lp));
+    );
+}
+
+test "agent script runtime: goto and evaluate name the argument they reject" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const location = "http://localhost:9582/src/browser/tests/mcp_actions.html";
+        \\const page = new Page();
+        \\await page.goto(location);
+        \\const message = (call) => call().then(() => "resolved", (e) => e.message);
+        \\const missing = await message(() => page.evaluate({}));
+        \\if (missing !== "missing required argument 'script'") throw new Error(missing);
+        \\const mistyped = await message(() => page.evaluate({ script: 5 }));
+        \\if (mistyped !== "argument 'script' must be a string, got integer 5") throw new Error(mistyped);
+        \\if (await page.evaluate({ Script: "1 + 1" }) !== "2") throw new Error("PascalCase key");
+        \\const no_url = await message(() => new Page().goto({}));
+        \\if (no_url !== "missing required argument 'url'") throw new Error(no_url);
+        \\const bad_timeout = await message(() => page.goto(location, { timeout: "soon" }));
+        \\if (!bad_timeout.startsWith("argument 'timeout' must be")) throw new Error(bad_timeout);
+        \\if (!(await page.evaluate("location.pathname")).endsWith("/mcp_actions.html")) throw new Error("a rejected goto replaced the page");
+    );
+}
+
+test "agent script runtime: pending evaluates settle on their own page" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const a = new Page();
+        \\const b = new Page();
+        \\await Promise.all([
+        \\  a.goto("http://localhost:9582/src/browser/tests/mcp_actions.html"),
+        \\  b.goto("http://localhost:9582/src/browser/tests/runner/runner1.html"),
+        \\]);
+        \\const later = "new Promise((resolve) => setTimeout(() => resolve(location.pathname), 20))";
+        \\const [pa, pb] = await Promise.all([a.evaluate(later), b.evaluate(later)]);
+        \\if (!pa.endsWith("/mcp_actions.html")) throw new Error("page a: " + pa);
+        \\if (!pb.endsWith("/runner1.html")) throw new Error("page b: " + pb);
+        \\// An object comes back as JSON text, as it does from a value that isn't a promise.
+        \\const obj = await a.evaluate("new Promise((resolve) => setTimeout(() => resolve({ n: 1 }), 5))");
+        \\if (obj !== '{"n":1}') throw new Error("object: " + obj);
+    );
+}
+
+test "agent script runtime: a pending evaluate rejects with the page's reason, or when its page goes away" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\const rejected = await page.evaluate("new Promise((_, reject) => setTimeout(() => reject(new Error('page said no')), 5))").then(() => null, (e) => e.message);
+        \\if (rejected === null || !rejected.includes("page said no")) throw new Error("rejection: " + rejected);
+        \\
+        \\const never = page.evaluate("new Promise(() => {})");
+        \\await page.goto("http://localhost:9582/src/browser/tests/runner/runner1.html");
+        \\const gone = await never.then(() => null, (e) => e.message);
+        \\if (gone === null || !gone.includes("navigated or closed")) throw new Error("navigation: " + gone);
+        \\if (await page.evaluate("location.pathname.split('/').pop()") !== "runner1.html") throw new Error("page unusable after the rejection");
+        \\
+        \\const timedOut = await page.evaluate("new Promise(() => {})", { timeout: 50 }).then(() => null, (e) => e.message);
+        \\if (timedOut === null || !timedOut.includes("timed out")) throw new Error("timeout: " + timedOut);
+    );
+}
+
+test "agent script runtime: a script can end with an evaluate still pending" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    var returned: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    runtime.result_sink = &returned.writer;
+
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\page.evaluate("new Promise(() => {})");
+        \\return "done";
+    );
+    try testing.expectString("done\n", returned.written());
+    try testing.expectEqual(0, runtime.pending_evaluates.items.len);
+
+    // And the next run starts clean.
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\if (await page.evaluate("Promise.resolve(2)") !== "2") throw new Error("second run");
+    );
+}
+
 test "agent script runtime: goto resolves $LP_* placeholders" {
     defer testing.test_session.closeAllPages();
 
@@ -1154,12 +1912,12 @@ test "agent script runtime: goto with invalid arguments rejects instead of crash
     defer runtime.deinit();
 
     // A goto that fails to start (vs. mid-flight) settles on the startGoto
-    // error path.
+    // path, with the argument diagnostic a blocking call would give.
     try runTestScript(runtime,
         \\const page = new Page();
         \\let caught = "";
         \\try { await page.goto(null); } catch (e) { caught = String(e); }
-        \\if (!caught.toLowerCase().includes("navigation")) throw new Error("expected a navigation rejection, got: " + caught);
+        \\if (caught !== "Error: missing required argument 'url'") throw new Error("expected the missing url, got: " + caught);
     );
 }
 
@@ -1178,7 +1936,7 @@ test "agent script runtime: a tool-triggered navigation keeps the handle routabl
         \\const page = new Page();
         \\await page.goto("http://localhost:9582/src/browser/tests/mcp_nav.html");
         \\page.click("#navlink");
-        \\const href = page.evaluate("location.href");
+        \\const href = await page.evaluate("location.href");
         \\if (href !== "about:blank") throw new Error("expected about:blank, got: " + href);
     );
 }
@@ -1216,11 +1974,60 @@ test "agent script runtime: a failed navigation rejects the goto promise" {
     try runTestScript(runtime,
         \\let caught = "";
         \\try {
-        \\  await new Page().goto("http://localhost:1/", { timeout: 2000 });
+        \\  await new Page().goto("http://localhost:65534/", { timeout: 2000 });
         \\} catch (e) {
         \\  caught = String(e);
         \\}
         \\if (!caught.toLowerCase().includes("navigation")) throw new Error("expected a navigation rejection, got: " + caught);
+    );
+}
+
+test "agent script runtime: goto timeout bounds a navigation blocked on a slow parser-blocking script" {
+    testing.silenceLog(&.{ .frame, .http });
+
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    // The page's <script src> answers after 3s and the goto deadline is 300ms:
+    // the fetch is in flight inside the tick, so without the sync deadline the
+    // wait only ends at the script's response.
+    try runTestScript(runtime,
+        \\const t0 = Date.now();
+        \\let caught = "";
+        \\try {
+        \\  await new Page().goto("http://localhost:9582/goto_timeout/page.html?delay_ms=3000", { timeout: 300 });
+        \\} catch (e) {
+        \\  caught = String(e);
+        \\}
+        \\const elapsed = Date.now() - t0;
+        \\if (!caught.toLowerCase().includes("timed out")) throw new Error("expected a timeout rejection, got: " + caught);
+        \\if (elapsed < 250) throw new Error("goto rejected too early: " + elapsed + "ms");
+        \\if (elapsed > 2000) throw new Error("goto deadline not honored, rejected at " + elapsed + "ms");
+    );
+}
+
+test "agent script runtime: goto resolves when the load completes within the timeout" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    // The same blocking-script page, but the script answers well inside the
+    // deadline: the navigation must resolve and the blocking script must have
+    // run before the promise settled.
+    try runTestScript(runtime,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/goto_timeout/page.html?delay_ms=100", { timeout: 15000 });
+        \\const status = await page.evaluate("document.getElementById('status').textContent");
+        \\if (status !== "script ran") throw new Error("blocking script did not run before load: '" + status + "'");
     );
 }
 
@@ -1319,7 +2126,7 @@ test "agent script runtime: strict-mode scripts can call primitives" {
         \\"use strict";
         \\const page = new Page();
         \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
-        \\const text = page.evaluate("document.getElementById('btn').textContent");
+        \\const text = await page.evaluate("document.getElementById('btn').textContent");
         \\if (text !== "Click Me") throw new Error("strict-mode evaluate failed: " + text);
     );
 }
@@ -1358,18 +2165,18 @@ test "agent script runtime: primitives re-entered from argument callbacks stay i
     try runTestScript(runtime,
         \\const page = new Page();
         \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
-        \\// toJSON re-enters evaluate mid-marshal; the outer extract must still see "#btn".
-        \\const data = page.extract({ button: { toJSON() { return page.evaluate("'#btn'"); } } });
+        \\// toJSON re-enters a primitive mid-marshal; the outer extract must still see "#btn".
+        \\const data = page.extract({ button: { toJSON() { page.waitForSelector("#btn"); return "#btn"; } } });
         \\if (data.button !== "Click Me") throw new Error("re-entrant extract corrupted: " + JSON.stringify(data));
         \\// toString re-enters a primitive mid-loop; the console buffer must survive.
         \\let probed = 0;
-        \\console.log("value", { toString() { probed += 1; return page.evaluate("'ok'"); } }, "tail");
+        \\console.log("value", { toString() { probed += 1; page.waitForSelector("#btn"); return "ok"; } }, "tail");
         \\if (probed !== 1) throw new Error("console toString re-entry not exercised");
     );
     try testing.expectString("value ok tail\n", sink.written());
 }
 
-test "agent script runtime: terminate interrupts local JavaScript" {
+test "agent script runtime: cancel interrupts local JavaScript" {
     defer testing.test_session.closeAllPages();
 
     var registry = NodeRegistry.init(testing.allocator);
@@ -1378,12 +2185,108 @@ test "agent script runtime: terminate interrupts local JavaScript" {
     const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
     defer runtime.deinit();
 
-    const thread = try std.Thread.spawn(.{}, terminateRuntimeSoon, .{runtime});
-    defer runtime.cancelTerminate();
-    defer thread.join();
+    // After an `await` the loop runs inside a microtask checkpoint.
+    for ([_][]const u8{ "while (true) {}", "await null;\nwhile (true) {}" }) |source| {
+        const thread = try std.Thread.spawn(.{}, cancelRuntimeSoon, .{runtime});
+        defer thread.join();
+        try testing.expect(try runtime.runSource(source, "agent-runtime-cancel-test.js") != null);
+    }
 
-    const message = try runtime.runSource("while (true) {}", "agent-runtime-terminate-test.js");
+    var returned: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    runtime.result_sink = &returned.writer;
+    try testing.expectEqual(null, try runtime.runSource("return 'ok';", "agent-runtime-cancel-test.js"));
+    try testing.expectString("ok\n", returned.written());
+}
+
+test "agent script runtime: read_only refuses tools that act, and names the first" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+    runtime.read_only = true;
+
+    // Reads run; the click throws before it reaches the page, however it is spelled.
+    const message = try runtime.runSource(
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
+        \\if (page.extract({ btn: "#btn" }).btn !== "Click Me") throw new Error("read failed");
+        \\try { page["click"]("#btn"); } catch {}
+        \\page.press("Enter");
+    , "read-only-test.js");
     try testing.expect(message != null);
+    try testing.expectEqual(BrowserTool.click, runtime.refused.?);
+
+    var returned: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    runtime.result_sink = &returned.writer;
+    runtime.read_only = false;
+    try testing.expectEqual(null, try runtime.runSource("return 1;", "read-only-test.js"));
+    try testing.expectString("1\n", returned.written());
+    try testing.expectEqual(null, runtime.refused);
+}
+
+test "agent script runtime: runCaptured puts back the $LP_* values its calls substituted" {
+    defer testing.test_session.closeAllPages();
+    _ = testing.setenv(@constCast("LP_RUN_SCRUB"), @constCast("hunter22"), 1);
+    defer _ = testing.unsetenv(@constCast("LP_RUN_SCRUB"));
+    _ = testing.setenv(@constCast("LP_RUN_UNUSED"), @constCast("Page tools"), 1);
+    defer _ = testing.unsetenv(@constCast("LP_RUN_UNUSED"));
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    var stream: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const Observer = struct {
+        fn notify(context: *anyopaque, _: ConsoleMethod, line: []const u8) void {
+            const w: *std.Io.Writer.Allocating = @ptrCast(@alignCast(context));
+            w.writer.print("{s}\n", .{line}) catch {};
+        }
+    };
+    runtime.console_observer = .{ .context = &stream, .notify = Observer.notify };
+
+    // The script itself sees the value; what it reports doesn't.
+    const ok = try runtime.runCaptured(testing.arena_allocator,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_RUN_SCRUB");
+        \\const url = await page.evaluate("location.href");
+        \\if (!url.endsWith("hunter22")) throw new Error("not substituted");
+        \\console.log(url, "Page tools");
+        \\return url;
+    , "scrub-test.js", 4096);
+    try testing.expectEqual(null, ok.message);
+    try testing.expectString("http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_RUN_SCRUB Page tools\n", ok.console);
+    try testing.expectString(ok.console, stream.written());
+    try testing.expectString("http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_RUN_SCRUB\n", ok.returned);
+
+    const failed = try runtime.runCaptured(testing.arena_allocator,
+        \\const page = new Page();
+        \\await page.goto("http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_RUN_SCRUB");
+        \\throw new Error(await page.evaluate("location.href"));
+    , "scrub-test.js", 4096);
+    try testing.expect(std.mem.find(u8, failed.message.?, "?k=$LP_RUN_SCRUB") != null);
+    try testing.expect(std.mem.find(u8, failed.message.?, "hunter22") == null);
+}
+
+test "agent script runtime: timeout_ms cancels a run that outlives it" {
+    defer testing.test_session.closeAllPages();
+
+    var registry = NodeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const runtime = try Runtime.init(testing.allocator, testing.test_app, testing.test_session, &registry);
+    defer runtime.deinit();
+
+    runtime.timeout_ms = 50;
+    try testing.expect(try runtime.runSource("while (true) {}", "agent-runtime-timeout-test.js") != null);
+    try testing.expect(runtime.timed_out);
+
+    try testing.expectEqual(null, try runtime.runSource("void 0;", "agent-runtime-timeout-test.js"));
+    try testing.expect(!runtime.timed_out);
 }
 
 test "agent script runtime: agent variables persist and page globals are isolated" {
@@ -1423,9 +2326,9 @@ test "agent script runtime: page evaluate cannot see agent primitives or binding
         \\const agentOnly = "secret";
         \\const page = new Page();
         \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
-        \\if (page.evaluate("typeof Page") !== "undefined") throw new Error("agent primitive leaked to page evaluate");
-        \\if (page.evaluate("typeof agentOnly") !== "undefined") throw new Error("agent binding leaked to page evaluate");
-        \\if (page.evaluate("typeof document") !== "object") throw new Error("page evaluate did not run in the page context");
+        \\if (await page.evaluate("typeof Page") !== "undefined") throw new Error("agent primitive leaked to page evaluate");
+        \\if (await page.evaluate("typeof agentOnly") !== "undefined") throw new Error("agent binding leaked to page evaluate");
+        \\if (await page.evaluate("typeof document") !== "object") throw new Error("page evaluate did not run in the page context");
     );
 }
 
@@ -1489,8 +2392,8 @@ test "agent script runtime: mousedown focus follows mouse-focusability rules" {
         \\const page = new Page();
         \\await page.goto("http://localhost:9582/src/browser/tests/mcp_actions.html");
         \\const active = () => page.evaluate("document.activeElement === document.body ? 'body' : document.activeElement.id");
-        \\const expectActive = (id, what) => { const got = active(); if (got !== id) throw new Error(what + " (active: " + got + ")"); };
-        \\page.evaluate(`
+        \\const expectActive = async (id, what) => { const got = await active(); if (got !== id) throw new Error(what + " (active: " + got + ")"); };
+        \\await page.evaluate(`
         \\  const add = (tag, id, attrs = {}, parent = document.body, ns = null) => {
         \\    const e = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
         \\    e.id = id;
@@ -1514,36 +2417,36 @@ test "agent script runtime: mousedown focus follows mouse-focusability rules" {
         \\  add('rect', 'dynSvgRect', { tabindex: '0', width: '100', height: '40' }, add('svg', 'dynSvg', {}, document.body, SVG), SVG);
         \\`);
         \\page.click("#dynChild");
-        \\expectActive("dynFocus", "child click did not focus tabindex ancestor");
+        \\await expectActive("dynFocus", "child click did not focus tabindex ancestor");
         \\page.click("#dynNeg");
-        \\expectActive("dynNeg", "tabindex=-1 was not mouse-focusable");
+        \\await expectActive("dynNeg", "tabindex=-1 was not mouse-focusable");
         \\page.click("#dynBad");
-        \\expectActive("body", "unparsable tabindex was mouse-focusable");
+        \\await expectActive("body", "unparsable tabindex was mouse-focusable");
         \\page.click("#dynBadBtn");
-        \\expectActive("dynBadBtn", "unparsable tabindex on a native button lost native mousedown focusability");
+        \\await expectActive("dynBadBtn", "unparsable tabindex on a native button lost native mousedown focusability");
         \\// Toolbar idiom: preventDefault() on mousedown preserves existing focus.
         \\page.click("#inp");
-        \\expectActive("inp", "setup failed");
+        \\await expectActive("inp", "setup failed");
         \\page.click("#toolbarBtn");
-        \\expectActive("inp", "preventDefault on mousedown did not protect focus");
+        \\await expectActive("inp", "preventDefault on mousedown did not protect focus");
         \\// Label click focuses its labeled control.
         \\page.click("#dynLabel");
-        \\expectActive("dynLabInp", "clicking label did not focus its control");
+        \\await expectActive("dynLabInp", "clicking label did not focus its control");
         \\// Verified against Chrome.
         \\page.click("#dynHostSpan");
-        \\expectActive("dynHost", "span inside contenteditable did not focus host");
+        \\await expectActive("dynHost", "span inside contenteditable did not focus host");
         \\page.click("#dynInnerSpan");
-        \\expectActive("dynOuter", "nested contenteditable did not focus the outer host");
+        \\await expectActive("dynOuter", "nested contenteditable did not focus the outer host");
         \\page.click("#dynGapSpan");
-        \\expectActive("dynGapOuter", "an ancestor without contenteditable split the editable region");
+        \\await expectActive("dynGapOuter", "an ancestor without contenteditable split the editable region");
         \\page.click("#dynIslandSpan");
-        \\expectActive("dynIsland", "contenteditable=false island did not take its own focus");
+        \\await expectActive("dynIsland", "contenteditable=false island did not take its own focus");
         \\page.click("#dynReentrySpan");
-        \\expectActive("dynReentry", "contenteditable inside a false island did not focus its own host");
+        \\await expectActive("dynReentry", "contenteditable inside a false island did not focus its own host");
         \\// An explicit tabindex is focusable on a non-HTML element too.
         \\page.click("#inp");
         \\page.click("#dynSvgRect");
-        \\expectActive("dynSvgRect", "svg [tabindex] click did not focus the svg element");
+        \\await expectActive("dynSvgRect", "svg [tabindex] click did not focus the svg element");
     );
 }
 
@@ -1566,23 +2469,23 @@ test "agent script runtime: builtin argument marshalling (positional + options)"
         \\await page.goto({ url: "http://localhost:9582/src/browser/tests/mcp_actions.html", timeout: 5000 });
         \\// Single selector positional.
         \\page.click("#btn");
-        \\if (page.evaluate("String(window.clicked)") !== "true") throw new Error("click positional failed");
+        \\if (await page.evaluate("String(window.clicked)") !== "true") throw new Error("click positional failed");
         \\// Two positionals: selector, value.
         \\page.fill("#inp", "hello");
-        \\if (page.evaluate("window.inputVal") !== "hello") throw new Error("fill two-positional failed");
+        \\if (await page.evaluate("window.inputVal") !== "hello") throw new Error("fill two-positional failed");
         \\page.selectOption("#sel", "opt2");
-        \\if (page.evaluate("window.selChanged") !== "opt2") throw new Error("selectOption two-positional failed");
+        \\if (await page.evaluate("window.selChanged") !== "opt2") throw new Error("selectOption two-positional failed");
         \\// Bool positional, and the default-true shorthand when omitted.
         \\if (!page.setChecked("#chk").includes("to checked")) throw new Error("setChecked default-true failed");
-        \\if (page.evaluate("String(document.getElementById('chk').checked)") !== "true") throw new Error("setChecked(true) did not check the box");
+        \\if (await page.evaluate("String(document.getElementById('chk').checked)") !== "true") throw new Error("setChecked(true) did not check the box");
         \\if (!page.setChecked("#chk", false).includes("to unchecked")) throw new Error("setChecked bool positional failed");
-        \\if (page.evaluate("String(document.getElementById('chk').checked)") !== "false") throw new Error("setChecked(false) did not uncheck the box");
+        \\if (await page.evaluate("String(document.getElementById('chk').checked)") !== "false") throw new Error("setChecked(false) did not uncheck the box");
         \\// Repeat call to the same state is an idempotent no-op, not a toggle.
         \\page.setChecked("#chk", false);
-        \\if (page.evaluate("String(document.getElementById('chk').checked)") !== "false") throw new Error("setChecked no-op toggled the box");
+        \\if (await page.evaluate("String(document.getElementById('chk').checked)") !== "false") throw new Error("setChecked no-op toggled the box");
         \\// Selector-first press, and a null selector for a page/focused key press.
         \\page.press("#keyTarget", "Enter");
-        \\if (page.evaluate("window.keyPressed") !== "Enter") throw new Error("selector-first press failed");
+        \\if (await page.evaluate("window.keyPressed") !== "Enter") throw new Error("selector-first press failed");
         \\page.press(null, "a");
     );
 
@@ -1648,7 +2551,7 @@ test "agent script runtime: secret guard scrubs console stream and thrown errors
 
     var notified: usize = 0;
     const Obs = struct {
-        fn notify(ctx: *anyopaque) void {
+        fn notify(ctx: *anyopaque, _: ConsoleMethod, _: []const u8) void {
             const c: *usize = @ptrCast(@alignCast(ctx));
             c.* += 1;
         }

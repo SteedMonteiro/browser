@@ -231,22 +231,31 @@ pub const HttpVersion = enum {
     @"1.1",
 };
 
-pub const LoadResources = packed struct(u5) {
+pub const LoadResources = packed struct(u7) {
     image: bool = false,
     iframe: bool = false,
     worker: bool = false,
     stylesheet: bool = false,
+    // navigator.sendBeacon sends its request (otherwise it only validates).
+    beacon: bool = false,
+    // <audio>/<video> sources are requested, for their status and duration.
+    media: bool = false,
     // Only marks the option as given, so `--load-resources none` turns off a
     // mode's default.
     none: bool = false,
 };
 
-pub const ExperimentalFeatures = packed struct(u2) {
+pub const ExperimentalFeatures = packed struct(u7) {
     cors: bool = false, // ignored, kept only for backward compatibility.
     serviceworker: bool = false,
+    privatecache: bool = false,
+    animation: bool = false,
+    webgl: bool = false,
+    computedstyle: bool = false, // ignored, always on. Kept for backward compatibility.
+    sharedbrowser: bool = false, // serve only
 };
 
-pub const DisabledFeatures = packed struct(u1) {
+const DisabledFeatures = packed struct(u1) {
     cors: bool = false,
 };
 
@@ -257,7 +266,7 @@ const CommonOptions = .{
     .{ .name = "cors_store_entry_limit", .type = ?u32, .default = 1000 },
     .{ .name = "proxy_bearer_token", .type = ?[:0]const u8 },
     .{ .name = "http_proxy", .type = ?[:0]const u8 },
-    .{ .name = "http_max_concurrent", .type = ?u8 },
+    .{ .name = "http_max_concurrent", .type = ?u16 },
     .{ .name = "http_max_host_open", .type = ?u8 },
     .{ .name = "http_nav_delay", .type = ?u32 },
     .{ .name = "http_nav_burst", .type = ?u32 },
@@ -299,7 +308,11 @@ const CommonOptions = .{
     .{ .name = "experimental_features", .type = ExperimentalFeatures, .default = ExperimentalFeatures{} },
     .{ .name = "load_resources", .type = LoadResources, .default = LoadResources{} },
     .{ .name = "v8_flags_unsafe", .type = ?[]const u8 },
+    .{ .name = "v8_gc_auto_min_mb", .type = ?u16 },
+    .{ .name = "v8_gc_request_min_mb", .type = ?u16 },
+    .{ .name = "v8_gc_hint_floor_mb", .type = ?u16, .deprecated = "use --v8-gc-request-min-mb" },
     .{ .name = "v8_max_heap_mb", .type = ?u32 },
+    .{ .name = "v8_maglev_invocation_count", .type = ?u16, .validator = maglevInvocationCountValidator },
     .{ .name = "watchdog_ms", .type = ?u32 },
     .{
         .name = "ca_cert",
@@ -349,14 +362,68 @@ fn dumpValidator(_: Allocator, args: *std.process.Args.Iterator, target: *?DumpF
     target.* = .html;
 }
 
-pub const AiProvider = std.meta.Tag(zenai.provider.Client);
+const McpTools = lp.mcp.tools.Enabled;
+
+/// A repeated `--tools` adds to the list.
+fn toolsValidator(_: Allocator, args: *std.process.Args.Iterator, target: *?McpTools) !void {
+    const str = args.next() orelse return error.MissingArgument;
+    var enabled = try lp.mcp.tools.parseEnabled(str);
+    if (target.*) |earlier| enabled.setUnion(earlier);
+    target.* = enabled;
+}
+
+/// What `--provider`, `/provider` and `.lp-agent.zon` name: every zenai client,
+/// plus `lightpanda`, which runs one of them through the Lightpanda Cloud
+/// gateway.
+pub const AiProvider = blk: {
+    const zenai_names = std.meta.fieldNames(zenai.provider.Tag);
+    const len = zenai_names.len + 1;
+    const Int = std.math.IntFittingRange(0, len - 1);
+    var names: [len][:0]const u8 = undefined;
+    for (zenai_names, 0..) |name, i| names[i] = name;
+    names[len - 1] = "lightpanda";
+    break :blk @Enum(Int, .exhaustive, &names, &std.simd.iota(Int, len));
+};
+
+/// The zenai client for `provider`; null for `lightpanda`, whose client the
+/// gateway names.
+pub fn zenaiProvider(provider: AiProvider) ?zenai.provider.Tag {
+    return switch (provider) {
+        .lightpanda => null,
+        inline else => |p| @field(zenai.provider.Tag, @tagName(p)),
+    };
+}
+
+pub fn aiProvider(tag: zenai.provider.Tag) AiProvider {
+    return switch (tag) {
+        inline else => |t| @field(AiProvider, @tagName(t)),
+    };
+}
 
 /// Per-turn reasoning budget for `agent` mode, mirroring Claude's effort
 /// levels. Maps to each provider's native thinking/reasoning knob. Resolved
 /// in `Agent.init` (explicit flag > remembered > mode default), so there is
 /// no Config-level accessor like `agentVerbosity`.
-pub const Effort = zenai.provider.Effort;
-pub const SearchEngine = @import("browser/tools.zig").SearchEngine;
+pub const Effort = enum {
+    /// Send no effort field; the model default applies. Explicit, unlike an
+    /// unset `--effort`, which falls back to the provider or mode default.
+    null,
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+    xhigh,
+
+    /// The wire level for zenai, or null to send none.
+    pub fn level(self: Effort) ?zenai.provider.Effort {
+        return switch (self) {
+            .null => null,
+            inline else => |e| @field(zenai.provider.Effort, @tagName(e)),
+        };
+    }
+};
+const SearchEngine = @import("browser/tools/search.zig").Engine;
 
 /// Controls how chatty `agent` mode is on stderr.
 pub const AgentVerbosity = enum {
@@ -413,6 +480,7 @@ pub const Commands = cli.Builder(.{
             .{ .name = "advertise_host", .type = ?[]const u8 },
             // Repeatable; one server can speak several on the same port.
             .{ .name = "protocol", .type = Protocol, .multiple = true },
+            .{ .name = "cdp_allow_timezone_override", .type = bool },
             .{ .name = "cdp_max_connections", .type = u16, .default = 16 },
             .{ .name = "cdp_max_pending_connections", .type = u16, .default = 128 },
             .{ .name = "cdp_max_message_size", .type = u32, .default = 1024 * 1024 },
@@ -434,6 +502,7 @@ pub const Commands = cli.Builder(.{
             .{ .name = "strip_mode", .type = dump.Opts.Strip, .default = dump.Opts.Strip{} },
             .{ .name = "dump_selector", .type = ?[:0]const u8 },
             .{ .name = "dump_max_bytes", .type = ?u32 },
+            .{ .name = "png_mode", .type = lp.screenshot.Mode, .default = .layout },
             .{ .name = "fail_on_http_error", .type = bool },
             .{ .name = "markdown_alternate", .type = bool },
             .{ .name = "wait_ms", .type = u32, .default = 5_000 },
@@ -468,6 +537,8 @@ pub const Commands = cli.Builder(.{
             .{ .name = "host", .type = []const u8, .default = "127.0.0.1" },
             .{ .name = "cdp_port", .type = ?u16 },
             .{ .name = "http_session_timeout", .type = u32, .default = 0 },
+            .{ .name = "tools", .type = ?McpTools, .validator = toolsValidator, .choices = &lp.mcp.tools.tool_names },
+            .{ .name = "list_tools", .type = bool },
         },
         .shared_options = CommonOptions,
     },
@@ -480,6 +551,7 @@ pub const Commands = cli.Builder(.{
             .{ .name = "base_url", .type = ?[:0]const u8 },
             .{ .name = "system_prompt", .type = ?[:0]const u8 },
             .{ .name = "task", .type = ?[]const u8 },
+            .{ .name = "temperature", .type = ?f32 },
             .{ .name = "trace", .type = ?[]const u8, .path = true },
             .{ .name = "trace_results", .type = bool },
             .{ .name = "capture_dir", .type = ?[]const u8, .path = true },
@@ -518,7 +590,6 @@ pub const Commands = cli.Builder(.{
 const RunMode = Commands.Enum;
 pub const Mode = Commands.Union;
 pub const Agent = @FieldType(Mode, "agent");
-const Serve = @FieldType(Mode, "serve");
 
 mode: Mode,
 // The command as typed. Mirrors `mode`, except `run` normalizes to `.agent`
@@ -530,7 +601,7 @@ http_headers: HttpHeaders,
 fn modeNeedsHttp(mode: Mode) bool {
     return switch (mode) {
         .help => false,
-        .version => |opts| opts.check,
+        .version => |*opts| opts.check,
         else => true,
     };
 }
@@ -579,21 +650,21 @@ pub fn interactive(self: *const Config) bool {
     return switch (self.mode) {
         .fetch => false,
         .serve, .mcp => true,
-        .agent => |opts| opts.script_file == null,
+        .agent => |*opts| opts.script_file == null,
         else => unreachable,
     };
 }
 
 pub fn tlsSpkiPins(self: *const Config) ?[:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.tls_spki_pins,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.tls_spki_pins,
         else => null,
     };
 }
 
 pub fn tlsVerifyHost(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.tls_spki_pins != null or !opts.insecure_disable_tls_host_verification,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.tls_spki_pins != null or !opts.insecure_disable_tls_host_verification,
         // `version --check` talks to the release endpoint; always verify.
         .version => true,
         else => unreachable,
@@ -602,49 +673,49 @@ pub fn tlsVerifyHost(self: *const Config) bool {
 
 pub fn obeyCors(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.disable_features.cors == false,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.disable_features.cors == false,
         else => unreachable,
     };
 }
 
 pub fn obeyRobots(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.obey_robots,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.obey_robots,
         else => unreachable,
     };
 }
 
 pub fn robotStoreEntryLimit(self: *const Config) u32 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.robot_store_entry_limit.?,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.robot_store_entry_limit.?,
         else => 1000,
     };
 }
 
 pub fn corsStoreEntryLimit(self: *const Config) u32 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.cors_store_entry_limit.?,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.cors_store_entry_limit.?,
         else => 1000,
     };
 }
 
 pub fn httpVersion(self: *const Config) HttpVersion {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_version,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_version,
         else => unreachable,
     };
 }
 
 pub fn experimentalFeatures(self: *const Config) ExperimentalFeatures {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.experimental_features,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.experimental_features,
         else => unreachable,
     };
 }
 
 pub fn watchdogMs(self: *const Config) ?u32 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| {
+        inline .serve, .fetch, .mcp, .agent => |*opts| {
             const ms = opts.watchdog_ms orelse 30000;
             return if (ms == 0) null else ms;
         },
@@ -654,28 +725,53 @@ pub fn watchdogMs(self: *const Config) ?u32 {
 
 pub fn loadResources(self: *const Config) LoadResources {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.load_resources,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.load_resources,
         else => unreachable,
     };
 }
 
 pub fn v8Flags(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.v8_flags_unsafe,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.v8_flags_unsafe,
         else => unreachable,
     };
 }
 
+pub fn v8GCAutoMinMb(self: *const Config) ?u16 {
+    const mb = switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.v8_gc_auto_min_mb orelse 32,
+        else => unreachable,
+    };
+    return if (mb == 0) null else mb;
+}
+
+pub fn v8GCRequestMin(self: *const Config) ?u64 {
+    const mb = switch (self.mode) {
+        .fetch => |*opts| opts.v8_gc_request_min_mb orelse opts.v8_gc_hint_floor_mb,
+        inline .serve, .mcp, .agent => |*opts| opts.v8_gc_request_min_mb orelse opts.v8_gc_hint_floor_mb orelse 1,
+        else => unreachable,
+    } orelse return null;
+
+    return 1024 * 1024 * @as(u64, @intCast(mb));
+}
+
 pub fn v8MaxHeapMb(self: *const Config) ?u32 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.v8_max_heap_mb,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.v8_max_heap_mb,
+        else => unreachable,
+    };
+}
+
+pub fn v8MaglevInvocationCount(self: *const Config) u16 {
+    return switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.v8_maglev_invocation_count orelse 2000,
         else => unreachable,
     };
 }
 
 pub fn httpProxy(self: *const Config) ?[:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_proxy,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_proxy,
         .version => null,
         else => unreachable,
     };
@@ -683,35 +779,36 @@ pub fn httpProxy(self: *const Config) ?[:0]const u8 {
 
 pub fn httpHeaders(self: *const Config) []const HttpHeader {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_header.items,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_header.items,
         else => &.{},
     };
 }
 
 fn proxyBearerToken(self: *const Config) ?[:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.proxy_bearer_token,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.proxy_bearer_token,
         else => null,
     };
 }
 
-pub fn httpMaxConcurrent(self: *const Config) u8 {
+pub fn httpMaxConcurrent(self: *const Config) u16 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_max_concurrent orelse 40,
+        .serve => |*opts| opts.http_max_concurrent orelse std.math.clamp(opts.cdp_max_connections *| 8, 40, 256),
+        inline .fetch, .mcp, .agent => |*opts| opts.http_max_concurrent orelse 40,
         else => unreachable,
     };
 }
 
 pub fn httpMaxHostOpen(self: *const Config) u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_max_host_open orelse 6,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_max_host_open orelse 6,
         else => unreachable,
     };
 }
 
 pub fn httpNavDelay(self: *const Config) ?u32 {
     const ms = switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_nav_delay,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_nav_delay,
         else => unreachable,
     } orelse return null;
     return if (ms == 0) null else ms;
@@ -719,7 +816,7 @@ pub fn httpNavDelay(self: *const Config) ?u32 {
 
 pub fn httpNavBurst(self: *const Config) u32 {
     const burst = switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_nav_burst,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_nav_burst,
         else => unreachable,
     } orelse 1;
     return @max(burst, 1);
@@ -727,7 +824,7 @@ pub fn httpNavBurst(self: *const Config) u32 {
 
 pub fn httpConnectTimeout(self: *const Config) u31 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_connect_timeout orelse 8000,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_connect_timeout orelse 8000,
         .version => 0,
         else => unreachable,
     };
@@ -735,7 +832,7 @@ pub fn httpConnectTimeout(self: *const Config) u31 {
 
 pub fn httpTimeout(self: *const Config) u31 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_timeout orelse 15000,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_timeout orelse 15000,
         .version => 5000,
         else => unreachable,
     };
@@ -749,14 +846,14 @@ pub fn httpMaxRedirects(_: *const Config) u8 {
 
 pub fn httpMaxResponseSize(self: *const Config) ?usize {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_max_response_size,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_max_response_size,
         else => unreachable,
     };
 }
 
 pub fn wsMaxConcurrent(self: *const Config) u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.ws_max_concurrent orelse 8,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.ws_max_concurrent orelse 8,
         else => unreachable,
     };
 }
@@ -786,85 +883,85 @@ pub fn stderrIsTty() bool {
 
 fn userAgentSuffix(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.user_agent_suffix,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.user_agent_suffix,
         else => null,
     };
 }
 
 pub fn userAgent(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.user_agent,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.user_agent,
         else => null,
     };
 }
 
 pub fn locale(self: *const Config) [:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.locale,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.locale,
         else => HttpHeaders.default_locale,
     };
 }
 
 pub fn timezone(self: *const Config) ?[:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.timezone,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.timezone,
         else => null,
     };
 }
 
 pub fn httpCacheDir(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_cache_dir,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_cache_dir,
         else => null,
     };
 }
 
 pub fn httpDebug(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_debug,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_debug,
         else => false,
     };
 }
 
 pub fn httpCurves(self: *const Config) ?[:0]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_curves,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_curves,
         else => null,
     };
 }
 
 pub fn renderFonts(self: *const Config) []const []const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.render_font.items,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.render_font.items,
         else => &.{},
     };
 }
 
 pub fn httpCacheEntryLimit(self: *const Config) u32 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.http_cache_entry_limit.?,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.http_cache_entry_limit.?,
         else => 1000,
     };
 }
 
 pub fn cookieFile(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.cookie,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.cookie,
         else => null,
     };
 }
 
 pub fn cookieJarFile(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .fetch, .mcp, .agent => |opts| opts.cookie_jar,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.cookie_jar,
         else => null,
     };
 }
 
 pub fn port(self: *const Config) u16 {
     return switch (self.mode) {
-        .serve => |opts| opts.port orelse 9222,
-        .mcp => |opts| opts.cdp_port orelse 0,
+        .serve => |*opts| opts.port orelse 9222,
+        .mcp => |*opts| opts.cdp_port orelse 0,
         else => unreachable,
     };
 }
@@ -876,7 +973,7 @@ pub fn serveHost(self: *const Config) []const u8 {
 
 pub fn advertiseHost(self: *const Config) []const u8 {
     return switch (self.mode) {
-        .serve => |opts| opts.advertise_host orelse advertiseHostFallback(self.serveHost()),
+        .serve => |*opts| opts.advertise_host orelse advertiseHostFallback(self.serveHost()),
         .mcp => "127.0.0.1",
         else => unreachable,
     };
@@ -884,10 +981,10 @@ pub fn advertiseHost(self: *const Config) []const u8 {
 
 // The --advertise-host value when the operator set one. Unlike
 // advertiseHost() there is no fallback: only an explicit choice may widen the
-// WebSocket Host check (see isAllowedHost in server/http.zig).
+// Host check (see isAllowedHost in server/http.zig).
 pub fn explicitAdvertiseHost(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        .serve => |opts| opts.advertise_host,
+        .serve => |*opts| opts.advertise_host,
         else => null,
     };
 }
@@ -896,7 +993,7 @@ pub fn explicitAdvertiseHost(self: *const Config) ?[]const u8 {
 // the same name. Empty, any Origin is rejected.
 pub fn remoteAllowOrigins(self: *const Config) []const []const u8 {
     return switch (self.mode) {
-        .serve => |opts| opts.remote_allow_origins.items,
+        .serve => |*opts| opts.remote_allow_origins.items,
         else => &.{},
     };
 }
@@ -914,7 +1011,7 @@ fn advertiseHostFallback(host: []const u8) []const u8 {
 // resolvable, but the caller still benefits from emitting a guidance log.
 pub fn bindIsWildcard(self: *const Config) bool {
     return switch (self.mode) {
-        .serve => |opts| opts.advertise_host == null and isHostWildcard(self.serveHost()),
+        .serve => |*opts| opts.advertise_host == null and isHostWildcard(self.serveHost()),
         else => false,
     };
 }
@@ -925,7 +1022,7 @@ fn isHostWildcard(host: []const u8) bool {
 
 pub fn webBotAuth(self: *const Config) ?WebBotAuthConfig {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| WebBotAuthConfig{
+        inline .serve, .fetch, .mcp, .agent => |*opts| WebBotAuthConfig{
             .key_file = opts.web_bot_auth_key_file orelse return null,
             .keyid = opts.web_bot_auth_keyid orelse return null,
             .domain = opts.web_bot_auth_domain orelse return null,
@@ -937,28 +1034,28 @@ pub fn webBotAuth(self: *const Config) ?WebBotAuthConfig {
 /// Public-browser hosts require an address-pinned CDP decision before every send.
 pub fn requireNetworkInterception(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.require_network_interception,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.require_network_interception,
         else => false,
     };
 }
 
 pub fn blockPrivateNetworks(self: *const Config) bool {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.block_private_networks,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.block_private_networks,
         else => unreachable,
     };
 }
 
 pub fn blockCidrs(self: *const Config) ?[]const u8 {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.block_cidrs,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.block_cidrs,
         else => unreachable,
     };
 }
 
 pub fn blockedUrlPatterns(self: *const Config) ?std.mem.SplitIterator(u8, .scalar) {
     const patterns = switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.block_urls,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.block_urls,
         else => unreachable,
     } orelse return null;
     return std.mem.splitScalar(u8, patterns, ',');
@@ -966,7 +1063,7 @@ pub fn blockedUrlPatterns(self: *const Config) ?std.mem.SplitIterator(u8, .scala
 
 pub fn adblockLists(self: *const Config) ?std.mem.SplitIterator(u8, .scalar) {
     const paths = switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| opts.adblock_lists,
+        inline .serve, .fetch, .mcp, .agent => |*opts| opts.adblock_lists,
         else => unreachable,
     } orelse return null;
     return std.mem.splitScalar(u8, paths, ',');
@@ -979,7 +1076,7 @@ pub const Protocol = enum {
 
 pub fn protocols(self: *const Config) []const Protocol {
     return switch (self.mode) {
-        .serve => |opts| if (opts.protocol.items.len == 0) &.{.cdp} else opts.protocol.items,
+        .serve => |*opts| if (opts.protocol.items.len == 0) &.{.cdp} else opts.protocol.items,
         .mcp => &.{.cdp},
         else => unreachable,
     };
@@ -987,7 +1084,7 @@ pub fn protocols(self: *const Config) []const Protocol {
 
 pub fn maxConnections(self: *const Config) u16 {
     return switch (self.mode) {
-        .serve => |opts| opts.cdp_max_connections,
+        .serve => |*opts| opts.cdp_max_connections,
         .mcp => 16,
         .fetch, .agent => 0,
         else => unreachable,
@@ -997,43 +1094,60 @@ pub fn maxConnections(self: *const Config) u16 {
 // Null disables the reaper: sessions then only end on DELETE.
 pub fn httpSessionTimeout(self: *const Config) ?u64 {
     return switch (self.mode) {
-        inline .serve, .mcp => |opts| if (opts.http_session_timeout == 0) null else @as(u64, opts.http_session_timeout) * 1000,
+        inline .serve, .mcp => |*opts| if (opts.http_session_timeout == 0) null else @as(u64, opts.http_session_timeout) * 1000,
         else => unreachable,
+    };
+}
+
+/// The tools the MCP server exposes: every one unless `--tools` named some.
+pub fn mcpTools(self: *const Config) McpTools {
+    return switch (self.mode) {
+        .mcp => |*opts| opts.tools orelse .full,
+        else => .full,
     };
 }
 
 pub fn maxPendingConnections(self: *const Config) u31 {
     return switch (self.mode) {
-        .serve => |opts| opts.cdp_max_pending_connections,
+        .serve => |*opts| opts.cdp_max_pending_connections,
         .mcp, .agent => 128,
         else => unreachable,
     };
 }
 
+/// Off by default: the override moves the time zone of the whole process, so
+/// every connection sees it, not only the one that asked.
+pub fn cdpAllowTimezoneOverride(self: *const Config) bool {
+    return switch (self.mode) {
+        .serve => |*opts| opts.cdp_allow_timezone_override,
+        else => false,
+    };
+}
+
 pub fn cdpMaxMessageSize(self: *const Config) u32 {
     return switch (self.mode) {
-        .serve => |opts| opts.cdp_max_message_size,
+        .serve => |*opts| opts.cdp_max_message_size,
         else => unreachable,
     };
 }
 
 pub fn metricsEndpointEnabled(self: *const Config) bool {
     return switch (self.mode) {
-        .serve => |opts| !opts.disable_metrics,
+        .serve => |*opts| !opts.disable_metrics,
         else => unreachable,
     };
 }
 
 pub fn dumpMetricsOnExit(self: *const Config) bool {
     return switch (self.mode) {
-        .fetch => |opts| opts.metrics,
+        .fetch => |*opts| opts.metrics,
         else => false,
     };
 }
 
 pub fn cdpMaxHTTPMessageSize(self: *const Config) u32 {
     return switch (self.mode) {
-        .serve => |opts| opts.cdp_max_http_message_size,
+        .serve => |*opts| opts.cdp_max_http_message_size,
         else => unreachable,
     };
 }
@@ -1042,7 +1156,7 @@ pub fn cdpMaxHTTPMessageSize(self: *const Config) u32 {
 /// if any was loaded during argument parsing. The caller takes ownership.
 pub fn customCertStore(self: *const Config) ?*crypto.X509_STORE {
     return switch (self.mode) {
-        inline .serve, .fetch, .mcp, .agent => |opts| {
+        inline .serve, .fetch, .mcp, .agent => |*opts| {
             const store = opts.cert.store orelse return null;
             // Validators guarantee a created store loaded something.
             lp.assert(opts.cert.count > 0, "empty custom cert store", .{});
@@ -1070,6 +1184,7 @@ pub const WaitUntil = enum {
     domcontentloaded,
     networkalmostidle,
     networkidle,
+    settled,
     done,
 };
 
@@ -1439,6 +1554,37 @@ test "Config: parseArgs refuses a mozilla user-agent" {
     try std.testing.expectError(error.InvalidArgument, parseArgs(std.testing.allocator, proc_args));
 }
 
+test "Config: parseArgs --v8-maglev-invocation-count" {
+    // parseArgs allocations live for the process; an arena stands in for main's.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "fetch", "https://example.com" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(2000, config.v8MaglevInvocationCount());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "serve", "--v8-maglev-invocation-count", "1" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(1, config.v8MaglevInvocationCount());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "serve", "--v8-maglev-invocation-count", "16000" };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(16000, config.v8MaglevInvocationCount());
+    }
+    for ([_][*:0]const u8{ "0", "16001", "70000", "x" }) |value| {
+        log.expectLog(&.{.app});
+        const argv = [_][*:0]const u8{ "lightpanda", "fetch", "--v8-maglev-invocation-count", value };
+        const proc_args: std.process.Args = .{ .vector = &argv };
+        try std.testing.expectError(error.InvalidArgument, parseArgs(arena.allocator(), proc_args));
+    }
+}
+
 test "Config: parseArgs --http-version" {
     // parseArgs allocations live for the process; an arena stands in for main's.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1499,6 +1645,64 @@ test "Config: parseArgs --http-session-timeout" {
         const proc_args: std.process.Args = .{ .vector = &argv };
         const config = try parseArgs(arena.allocator(), proc_args);
         try std.testing.expectEqual(null, config.httpSessionTimeout());
+    }
+}
+
+test "Config: mcp --tools and --list-tools" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp" };
+        const config = try parseArgs(arena.allocator(), .{ .vector = &argv });
+        try std.testing.expectEqual(McpTools.full, config.mcpTools());
+        try std.testing.expectEqual(false, config.mode.mcp.list_tools);
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--tools", "goto,tree" };
+        const config = try parseArgs(arena.allocator(), .{ .vector = &argv });
+        try std.testing.expectEqual(try lp.mcp.tools.parseEnabled("tree,goto"), config.mcpTools());
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--tools", "goto", "--tools", "tree,goto" };
+        const config = try parseArgs(arena.allocator(), .{ .vector = &argv });
+        try std.testing.expectEqual(try lp.mcp.tools.parseEnabled("goto,tree"), config.mcpTools());
+    }
+    {
+        log.expectLog(&.{.app});
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--tools", "goto,markdwon" };
+        try std.testing.expectError(error.InvalidArgument, parseArgs(arena.allocator(), .{ .vector = &argv }));
+    }
+    {
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--list-tools" };
+        const config = try parseArgs(arena.allocator(), .{ .vector = &argv });
+        try std.testing.expectEqual(true, config.mode.mcp.list_tools);
+    }
+    {
+        log.expectLog(&.{.app});
+        const argv = [_][*:0]const u8{ "lightpanda", "mcp", "--tools" };
+        try std.testing.expectError(error.MissingArgument, parseArgs(arena.allocator(), .{ .vector = &argv }));
+    }
+}
+
+test "Config: httpMaxConcurrent default scales with --cdp-max-connections on serve" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const cases = [_]struct { argv: []const [*:0]const u8, expected: u16 }{
+        .{ .argv = &.{ "lightpanda", "serve" }, .expected = 128 },
+        .{ .argv = &.{ "lightpanda", "serve", "--cdp-max-connections", "2" }, .expected = 40 },
+        .{ .argv = &.{ "lightpanda", "serve", "--cdp-max-connections", "100" }, .expected = 256 },
+        .{ .argv = &.{ "lightpanda", "serve", "--cdp-max-connections", "65535" }, .expected = 256 },
+        .{ .argv = &.{ "lightpanda", "serve", "--cdp-max-connections", "100", "--http-max-concurrent", "1000" }, .expected = 1000 },
+        .{ .argv = &.{ "lightpanda", "serve", "--http-max-concurrent", "10" }, .expected = 10 },
+        .{ .argv = &.{ "lightpanda", "fetch", "https://example.com" }, .expected = 40 },
+        .{ .argv = &.{ "lightpanda", "mcp" }, .expected = 40 },
+    };
+    for (cases) |case| {
+        const proc_args: std.process.Args = .{ .vector = case.argv };
+        const config = try parseArgs(arena.allocator(), proc_args);
+        try std.testing.expectEqual(case.expected, config.httpMaxConcurrent());
     }
 }
 
@@ -1787,6 +1991,21 @@ fn timezoneValidator(allocator: Allocator, args: *std.process.Args.Iterator, fie
     field.* = try allocator.dupeSentinel(u8, str, 0);
 }
 
+// V8 keeps the tier-up budget (call count x bytecode length) in an int, and
+// uses INT_MAX / 2 as "never" for its largest optimizable functions (60KB of
+// bytecode); 16000 calls stays below that.
+const max_maglev_invocation_count = 16000;
+
+fn maglevInvocationCountValidator(_: Allocator, args: *std.process.Args.Iterator, field: *?u16) !void {
+    const str = args.next() orelse return error.MissingArgument;
+    const count = std.fmt.parseInt(u16, str, 10) catch 0;
+    if (count == 0 or count > max_maglev_invocation_count) {
+        log.fatal(.app, "invalid option value", .{ .arg = "--v8-maglev-invocation-count", .value = str, .hint = "must be an integer from 1 to 16000" });
+        return error.InvalidArgument;
+    }
+    field.* = count;
+}
+
 // libcurl only stores the string; BoringSSL parses it at handshake time, so
 // a bad name would fail every request with a misleading SslCipher error.
 fn spkiPinsValidator(allocator: Allocator, args: *std.process.Args.Iterator, field: *?[:0]const u8) !void {
@@ -1899,18 +2118,20 @@ test "Config: parseArgs --load-resources defaults stylesheets on for mcp and age
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const cases = [_]struct { argv: []const [*:0]const u8, stylesheet: bool, image: bool }{
+    const cases = [_]struct { argv: []const [*:0]const u8, stylesheet: bool, image: bool, beacon: bool = false }{
         .{ .argv = &.{ "lightpanda", "mcp" }, .stylesheet = true, .image = false },
         .{ .argv = &.{ "lightpanda", "agent", "--no-llm" }, .stylesheet = true, .image = false },
         .{ .argv = &.{ "lightpanda", "fetch", "https://example.com" }, .stylesheet = false, .image = false },
         .{ .argv = &.{ "lightpanda", "mcp", "--load-resources", "none" }, .stylesheet = false, .image = false },
         .{ .argv = &.{ "lightpanda", "mcp", "--load-resources", "image" }, .stylesheet = false, .image = true },
+        .{ .argv = &.{ "lightpanda", "fetch", "--load-resources", "beacon", "https://example.com" }, .stylesheet = false, .image = false, .beacon = true },
     };
     for (cases) |case| {
         const config = try parseArgs(arena.allocator(), .{ .vector = case.argv });
         const resources = config.loadResources();
         try std.testing.expectEqual(case.stylesheet, resources.stylesheet);
         try std.testing.expectEqual(case.image, resources.image);
+        try std.testing.expectEqual(case.beacon, resources.beacon);
     }
 }
 

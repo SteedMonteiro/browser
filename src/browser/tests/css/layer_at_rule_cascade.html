@@ -1,4 +1,6 @@
 <!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
 <head>
   <script src="../testing.js"></script>
 </head>
@@ -179,8 +181,8 @@
 
 <script id=layer_replaceSync>
 {
-  // The cssRules path also fires through replaceSync.
-  $('#dyn2').sheet.replaceSync(
+  // A layer added through the cssRules path reaches the cascade.
+  $('#dyn2').sheet.insertRule(
     '@layer utilities { #dyn2-target { display: none; } }'
   );
   testing.expectFalse($('#dyn2-target').checkVisibility());
@@ -192,12 +194,14 @@
   // 50 levels of `@layer a { ... }` around a `display:none` rule. The depth
   // guard (MAX_AT_RULE_NESTING in StyleManager.zig) must short-circuit
   // before the Zig stack is exhausted — and the inner rule sits beyond the
-  // cap, so the element stays visible.
+  // cap, so the element stays visible. Chrome has no such cap.
   let css = '';
   for (let i = 0; i < 50; i++) css += '@layer a { ';
   css += '#deep-nest-target { display: none; }';
   for (let i = 0; i < 50; i++) css += ' }';
-  $('#deep-nest-style').sheet.replaceSync(css);
-  testing.expectTrue($('#deep-nest-target').checkVisibility());
+  $('#deep-nest-style').sheet.insertRule(css);
+  testing.diverges('at-rule nesting capped at MAX_AT_RULE_NESTING; Chrome applies the rule', () => {
+    testing.expectTrue($('#deep-nest-target').checkVisibility());
+  });
 }
 </script>

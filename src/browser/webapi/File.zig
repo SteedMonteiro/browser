@@ -20,6 +20,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Factory = @import("../Factory.zig");
 
 const Blob = @import("Blob.zig");
@@ -71,12 +72,12 @@ pub fn init(
     return file;
 }
 
-pub fn deinit(self: *File, page: *Page) void {
-    self._proto.deinit(page);
+pub fn deinit(self: *File, group: *PageGroup) void {
+    self._proto.deinit(group);
 }
 
-pub fn releaseRef(self: *File, page: *Page) void {
-    self._proto.releaseRef(page);
+pub fn releaseRef(self: *File, group: *PageGroup) void {
+    self._proto.releaseRef(group);
 }
 
 pub fn acquireRef(self: *File) void {
@@ -85,7 +86,7 @@ pub fn acquireRef(self: *File) void {
 
 pub fn structuredSerialize(self: *const File, writer: *js.StructuredWriter) !void {
     try self._proto.structuredSerialize(writer);
-    writer.writeBytes(self._name);
+    try writer.writeBytes(self._name);
     writer.writeUint64(@bitCast(self._last_modified));
 }
 

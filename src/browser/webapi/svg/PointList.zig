@@ -21,15 +21,16 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const DOMPoint = @import("../DOMPoint.zig");
 const DOMPointReadOnly = @import("../DOMPointReadOnly.zig");
 const Element = @import("../Element.zig");
 const reflected_list = @import("reflected_list.zig");
+const NumberScanner = @import("NumberScanner.zig");
 
 const PointList = @This();
 
-_frame: *Frame,
+_frame: js.FrameHandle,
 _element: *Element,
 _read_only: bool,
 _synced: bool = false,
@@ -62,11 +63,11 @@ pub fn getOrCreate(element: *Element, kind: Kind, frame: *Frame) !*PointList {
         .kind = kind,
     };
     const page = frame.page;
-    const gop = try page._svg_point_lists.getOrPut(page.arena, key);
+    const gop = try page.group._svg_point_lists.getOrPut(page.arena, key);
     if (!gop.found_existing) {
-        errdefer _ = page._svg_point_lists.remove(key);
+        errdefer _ = page.group._svg_point_lists.remove(key);
         gop.value_ptr.* = try frame._factory.create(PointList{
-            ._frame = frame,
+            ._frame = frame.handle(),
             ._element = element,
             ._read_only = kind == .animated,
         });
@@ -111,8 +112,8 @@ fn detachItem(point: *DOMPoint, owner: *PointList) void {
     point._proto.detach(owner);
 }
 
-fn releaseItem(point: *DOMPoint, page: *Page) void {
-    point._proto.releaseRef(page);
+fn releaseItem(point: *DOMPoint, group: *PageGroup) void {
+    point._proto.releaseRef(group);
 }
 
 fn mutatePoint(
@@ -122,7 +123,12 @@ fn mutatePoint(
     value: f64,
 ) anyerror!void {
     const self: *PointList = @ptrCast(@alignCast(context));
-    const frame = self._frame;
+    const frame = self._frame.get() orelse {
+        // The point still changes, the attribute it reflected is no longer
+        // kept in sync.
+        point.setCoordinateRaw(coordinate, value);
+        return;
+    };
     try M.sync(self, frame);
 
     // An external attribute mutation detaches the old item during sync. The
@@ -149,7 +155,7 @@ fn mutatePoint(
 fn parse(raw: []const u8, frame: *Frame) !std.ArrayList(*DOMPoint) {
     var scanner = NumberScanner{ .input = raw };
     var parsed: std.ArrayList(*DOMPoint) = .empty;
-    errdefer for (parsed.items) |point| point._proto.releaseRef(frame.page);
+    errdefer for (parsed.items) |point| point._proto.releaseRef(frame.page_group);
 
     while (try scanner.next()) |x| {
         // A trailing coordinate with no pair truncates the list; only a
@@ -158,7 +164,7 @@ fn parse(raw: []const u8, frame: *Frame) !std.ArrayList(*DOMPoint) {
         const point = try DOMPoint.create(x, y, 0, 1, frame.page);
         point._proto.acquireRef();
         parsed.append(frame.local_arena, point) catch |err| {
-            point._proto.releaseRef(frame.page);
+            point._proto.releaseRef(frame.page_group);
             return err;
         };
     }
@@ -187,54 +193,6 @@ fn setAttributeWithOverride(
     try M.commitAttribute(self, serialized.written(), frame);
 }
 
-const NumberScanner = struct {
-    input: []const u8,
-    index: usize = 0,
-    first: bool = true,
-
-    fn next(self: *NumberScanner) !?f64 {
-        var had_whitespace = false;
-        while (self.index < self.input.len and std.ascii.isWhitespace(self.input[self.index])) {
-            had_whitespace = true;
-            self.index += 1;
-        }
-
-        if (!self.first and self.index < self.input.len and self.input[self.index] == ',') {
-            self.index += 1;
-            while (self.index < self.input.len and std.ascii.isWhitespace(self.input[self.index])) self.index += 1;
-        } else if (!self.first and self.index < self.input.len and !had_whitespace and
-            self.input[self.index] != '+' and self.input[self.index] != '-')
-        {
-            return error.SyntaxError;
-        }
-
-        if (self.index == self.input.len) return null;
-        const start = self.index;
-        if (self.input[self.index] == '+' or self.input[self.index] == '-') self.index += 1;
-
-        var digits: usize = 0;
-        while (self.index < self.input.len and std.ascii.isDigit(self.input[self.index])) : (self.index += 1) digits += 1;
-        if (self.index < self.input.len and self.input[self.index] == '.') {
-            self.index += 1;
-            while (self.index < self.input.len and std.ascii.isDigit(self.input[self.index])) : (self.index += 1) digits += 1;
-        }
-        if (digits == 0) return error.SyntaxError;
-
-        if (self.index < self.input.len and (self.input[self.index] == 'e' or self.input[self.index] == 'E')) {
-            self.index += 1;
-            if (self.index < self.input.len and (self.input[self.index] == '+' or self.input[self.index] == '-')) self.index += 1;
-            const exponent_start = self.index;
-            while (self.index < self.input.len and std.ascii.isDigit(self.input[self.index])) self.index += 1;
-            if (self.index == exponent_start) return error.SyntaxError;
-        }
-
-        const value = std.fmt.parseFloat(f64, self.input[start..self.index]) catch return error.SyntaxError;
-        if (!std.math.isFinite(value)) return error.SyntaxError;
-        self.first = false;
-        return value;
-    }
-};
-
 pub const JsApi = struct {
     pub const bridge = js.Bridge(PointList);
 
@@ -248,6 +206,14 @@ pub const JsApi = struct {
     pub const clear = bridge.function(PointList.clear, .{});
     pub const initialize = bridge.function(PointList.initialize, .{});
     pub const getItem = bridge.function(PointList.getItem, .{});
+    pub const @"[]" = bridge.indexed(_indexed, null, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
+    fn _indexed(self: *PointList, index: u32, frame: *Frame) !*DOMPoint {
+        if (index >= try self.getLength(frame)) {
+            return error.NotHandled;
+        }
+        return self.getItem(index, frame);
+    }
     pub const insertItemBefore = bridge.function(PointList.insertItemBefore, .{});
     pub const replaceItem = bridge.function(PointList.replaceItem, .{});
     pub const removeItem = bridge.function(PointList.removeItem, .{});

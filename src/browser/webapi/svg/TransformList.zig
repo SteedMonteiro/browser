@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const DOMMatrixReadOnly = @import("../DOMMatrixReadOnly.zig");
 const Element = @import("../Element.zig");
 const Transform = @import("Transform.zig");
@@ -29,7 +29,7 @@ const reflected_list = @import("reflected_list.zig");
 
 const TransformList = @This();
 
-_frame: *Frame,
+_frame: js.FrameHandle,
 _attr_name: lp.String,
 _read_only: bool,
 _element: *Element,
@@ -50,7 +50,7 @@ const M = reflected_list.Mixin(TransformList, Transform, .{
 
 pub fn createForAttribute(element: *Element, attr_name: lp.String, read_only: bool, frame: *Frame) !*TransformList {
     return frame._factory.create(TransformList{
-        ._frame = frame,
+        ._frame = frame.handle(),
         ._element = element,
         ._attr_name = attr_name,
         ._read_only = read_only,
@@ -91,7 +91,7 @@ fn consolidate(self: *TransformList, frame: *Frame) !?*Transform {
         .is_2d = true,
     }, frame);
     consolidated.acquireRef();
-    errdefer consolidated.releaseRef(frame.page);
+    errdefer consolidated.releaseRef(frame.page_group);
 
     try M.retireAll(self, frame);
     try self._items.ensureTotalCapacity(frame.page_arena, 1);
@@ -122,13 +122,18 @@ fn detachItem(transform: *Transform, owner: *TransformList) void {
     transform.detach(owner);
 }
 
-fn releaseItem(transform: *Transform, page: *Page) void {
-    transform.releaseRef(page);
+fn releaseItem(transform: *Transform, group: *PageGroup) void {
+    transform.releaseRef(group);
 }
 
 fn mutateTransform(context: *anyopaque, transform: *Transform, state: Transform.State) anyerror!void {
     const self: *TransformList = @ptrCast(@alignCast(context));
-    const frame = self._frame;
+    const frame = self._frame.get() orelse {
+        // The transform still changes, the attribute it reflected is no longer
+        // kept in sync.
+        transform.applyStateRaw(state);
+        return;
+    };
     try M.sync(self, frame);
     if (!transform.isAttachedTo(self)) {
         transform.applyStateRaw(state);
@@ -143,7 +148,7 @@ fn mutateTransform(context: *anyopaque, transform: *Transform, state: Transform.
 
 fn parse(raw: []const u8, frame: *Frame) !std.ArrayList(*Transform) {
     var parsed: std.ArrayList(*Transform) = .empty;
-    errdefer for (parsed.items) |transform| transform.releaseRef(frame.page);
+    errdefer for (parsed.items) |transform| transform.releaseRef(frame.page_group);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "none")) return parsed;
 
@@ -153,7 +158,7 @@ fn parse(raw: []const u8, frame: *Frame) !std.ArrayList(*Transform) {
         const transform = try Transform.fromParsed(value, frame);
         transform.acquireRef();
         parsed.append(frame.local_arena, transform) catch |err| {
-            transform.releaseRef(frame.page);
+            transform.releaseRef(frame.page_group);
             return err;
         };
     }
@@ -187,6 +192,14 @@ pub const JsApi = struct {
     pub const clear = bridge.function(TransformList.clear, .{});
     pub const initialize = bridge.function(TransformList.initialize, .{});
     pub const getItem = bridge.function(TransformList.getItem, .{});
+    pub const @"[]" = bridge.indexed(_indexed, null, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
+    fn _indexed(self: *TransformList, index: u32, frame: *Frame) !*Transform {
+        if (index >= try self.getLength(frame)) {
+            return error.NotHandled;
+        }
+        return self.getItem(index, frame);
+    }
     pub const insertItemBefore = bridge.function(TransformList.insertItemBefore, .{});
     pub const replaceItem = bridge.function(TransformList.replaceItem, .{});
     pub const removeItem = bridge.function(TransformList.removeItem, .{});

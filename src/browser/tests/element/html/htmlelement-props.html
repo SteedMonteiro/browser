@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../../testing.js"></script>
 
 <div id="d1" hidden>Hidden div</div>
@@ -140,5 +141,28 @@
       testing.expectEqual('small', element.localName);
       testing.expectEqual(element, document.querySelector('small#' + element.id));
     }
+  }
+</script>
+
+<div id="sc-off" spellcheck="false"><span id="sc-inherit">x</span></div>
+
+<script id="spellcheck">
+  {
+    const div = document.createElement('div');
+    testing.expectEqual(true, div.spellcheck);
+    testing.expectEqual(false, $('#sc-off').spellcheck);
+    testing.expectEqual(false, $('#sc-inherit').spellcheck);
+
+    div.setAttribute('spellcheck', 'FALSE');
+    testing.expectEqual(false, div.spellcheck);
+    div.setAttribute('spellcheck', '');
+    testing.expectEqual(true, div.spellcheck);
+    div.setAttribute('spellcheck', 'maybe');
+    testing.expectEqual(true, div.spellcheck);
+
+    div.spellcheck = false;
+    testing.expectEqual('false', div.getAttribute('spellcheck'));
+    div.spellcheck = true;
+    testing.expectEqual('true', div.getAttribute('spellcheck'));
   }
 </script>

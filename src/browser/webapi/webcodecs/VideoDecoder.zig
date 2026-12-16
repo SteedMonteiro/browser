@@ -22,9 +22,8 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const codec = @import("codec.zig");
-const common = @import("common.zig");
 
 const EventTarget = @import("../EventTarget.zig");
 const VideoColorSpace = @import("VideoColorSpace.zig");
@@ -65,7 +64,7 @@ pub const Config = struct {
         if (pairIsInvalid(self.codedWidth, self.codedHeight)) return false;
         if (pairIsInvalid(self.displayAspectWidth, self.displayAspectHeight)) return false;
         if (self.description) |d| {
-            if (codec.isDetachedBuffer(d)) return false;
+            if (d.isDetachedBufferSource()) return false;
         }
         return true;
     }
@@ -88,9 +87,9 @@ fn init(callbacks: codec.Init, exec: *Execution) !*VideoDecoder {
     });
 }
 
-pub fn deinit(self: *VideoDecoder, page: *Page) void {
+pub fn deinit(self: *VideoDecoder, group: *PageGroup) void {
     self._core.deinit();
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
@@ -98,8 +97,8 @@ pub fn acquireRef(self: *VideoDecoder) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *VideoDecoder, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *VideoDecoder, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn asEventTarget(self: *VideoDecoder) *EventTarget {

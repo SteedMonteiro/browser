@@ -21,12 +21,14 @@ const lp = @import("lightpanda");
 
 const js = @import("js/js.zig");
 const Frame = @import("Frame.zig");
+const URL = @import("URL.zig");
 const Browser = @import("Browser.zig");
 const Session = @import("Session.zig");
 const HttpClient = @import("../network/HttpClient.zig");
 
 const Node = @import("webapi/Node.zig");
 const Selector = @import("webapi/selector/Selector.zig");
+const SelectorParser = @import("webapi/selector/Parser.zig");
 
 const log = lp.log;
 
@@ -51,6 +53,10 @@ pub fn init(session: *Session, _: Opts) Runner {
 pub const WaitCondition = struct {
     frame_id: u32,
     until: lp.Config.WaitUntil = .done,
+    /// Also complete once the page's popup count exceeds this. A
+    /// navigation's replacement page starts with no popups, so there `until`
+    /// alone bounds the wait.
+    popups_above: ?usize = null,
     status: Status = .pending,
 
     const Status = union(enum) {
@@ -64,10 +70,16 @@ const WaitForFrameOpts = struct {
     until: lp.Config.WaitUntil = .done,
 };
 pub fn waitForFrame(self: *Runner, frame_id: u32, timeout_ms: u32, opts: WaitForFrameOpts) !void {
+    _ = try self.waitForFrameResult(frame_id, timeout_ms, opts);
+}
+
+/// `waitForFrame`, telling a met condition from a timeout.
+pub fn waitForFrameResult(self: *Runner, frame_id: u32, timeout_ms: u32, opts: WaitForFrameOpts) !WaitResult {
     const condition = WaitCondition{ .frame_id = frame_id, .until = opts.until };
     var conditions = [_]WaitCondition{condition};
-    _ = try self._wait(false, timeout_ms, &conditions);
+    const result = try self._wait(false, timeout_ms, &conditions);
     try firstConditionError(&conditions);
+    return result;
 }
 
 pub fn waitForFrameCDP(self: *Runner, frame_id: u32, timeout_ms: u32, until: lp.Config.WaitUntil) !void {
@@ -120,6 +132,11 @@ fn _wait(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
 
     const timer: std.Io.Timestamp = .now(io, .boot);
 
+    defer if (comptime is_cdp == false) {
+        // reset it (this is never set when is_cdp == true)
+        self.http_client.setWaitDeadline(null);
+    };
+
     // Periodic V8 GC hint during long waits. V8 is otherwise only nudged on
     // session/page teardown (Session.zig, Page.zig), so a page that stays
     // alive for seconds while running heavy JS accumulates wrappers and
@@ -150,10 +167,17 @@ fn _wait(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
         }
         session.processDestroyQueues();
 
+        if (comptime is_cdp == false) {
+            const elapsed_ms: u32 = @intCast(timer.untilNow(io, .boot).toMilliseconds());
+            const remaining_ms = timeout_ms -| elapsed_ms;
+            self.http_client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + remaining_ms);
+        }
+
         const tick_result = self._tick(is_cdp, 200, conditions) catch |err| {
             switch (err) {
                 error.JsError => {}, // already logged (with hopefully more context)
                 error.ClientDisconnected => {}, // CDP layer already logged this
+                error.WaitDeadlineExceeded => return .timeout,
                 else => log.err(.browser, "session wait", .{ .err = err }),
             }
             return err;
@@ -281,10 +305,17 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
             continue;
         };
 
+        if (condition.popups_above) |count| {
+            if (page.popups.items.len > count) {
+                condition.status = .complete;
+                continue;
+            }
+        }
+
         const frame = &page.frame;
         switch (frame._parse_state) {
             .err => |err| {
-                frame._parse_state = .{ .raw_done = @errorName(err) };
+                frame._parse_state = .raw_done;
                 condition.status = .{ .err = err };
             },
             .raw_done => {
@@ -299,12 +330,15 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 }
             },
             .html, .complete => {
+                const no_root_navigation = frame._queued_navigation == null;
+                const page_done = is_done and no_root_navigation;
                 const met = switch (condition.until) {
-                    .done => is_done,
+                    .done => page_done,
                     .domcontentloaded => frame._load_state == .load or frame._load_state == .complete,
                     .load => frame._load_state == .complete,
                     .networkidle => network_idle_held,
                     .networkalmostidle => network_almost_idle_held,
+                    .settled => frame._load_state == .complete and page.settle.pending == 0 and no_root_navigation,
                 };
 
                 // `met` resolves the condition. Otherwise, as long as there's
@@ -312,7 +346,7 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 // ticking. `is_done` means the page went fully idle without
                 // reaching the goal — there's nothing left to wait on, so
                 // resolve rather than spin forever.
-                if (met or is_done) {
+                if (met or page_done) {
                     condition.status = .complete;
                 } else {
                     want_http_tick = true;
@@ -355,50 +389,77 @@ fn _tick(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
     return .done;
 }
 
-pub fn waitForSelector(self: *Runner, frame_id: u32, input: [:0]const u8, timeout_ms: u32) !*Node.Element {
-    const session = self.session;
-    const arena = try session.getArena(.small, "Runner.waitForSelector");
-    defer arena.release();
-
+/// Ticks `frame_id` until `condition.met()` returns true: once up front, then
+/// after each tick. Between ticks it sleeps until the next timer is due (at
+/// most 50 ms when idle), never past `timeout_ms`.
+pub fn waitUntil(self: *Runner, frame_id: u32, timeout_ms: u32, condition: anytype) !void {
+    if (try condition.met()) {
+        return;
+    }
     const timer: std.Io.Timestamp = .now(lp.io, .boot);
-    const selector = try Selector.parseLeaky(arena.allocator(), input);
-    for (selector) |s| {
-        if (!s.hasPseudoElement()) break;
-    } else return error.InvalidSelector;
-
     while (true) {
-        if (session.isCancelled()) {
+        // The tick doesn't poll the cancel hook. Don't move this check into
+        // it: Session.idleSlice ticks through a Ctrl-C to keep transfers going.
+        if (self.session.isCancelled()) {
             return error.Cancelled;
         }
-
-        const page = session.pendingOrLivePage(frame_id) orelse {
-            return error.FrameNotFound;
-        };
-        const frame = &page.frame;
-
-        if (try Selector.query(selector, frame.document.asNode(), frame)) |el| {
-            return el;
-        }
-
         const elapsed: u32 = @intCast(timer.untilNow(lp.io, .boot).toMilliseconds());
         if (elapsed >= timeout_ms) {
             return error.Timeout;
         }
-        switch (try self.tickForFrame(frame_id, timeout_ms - elapsed, .{ .until = .done })) {
-            // Idle: poll so `timeout_ms` means "wait up to N ms", not "fail now".
-            .done => lp.io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms - elapsed, 50))), .awake) catch {},
-            .ok => |recommended_sleep_ms| {
-                if (recommended_sleep_ms > 0) {
-                    lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
-                }
-            },
+        const remaining = timeout_ms - elapsed;
+        const ticked = try self.tickForFrame(frame_id, remaining, .{ .until = .done });
+        if (try condition.met()) {
+            return;
+        }
+        // Idle or between timers: without a sleep, a condition nothing
+        // changes spins the CPU.
+        const sleep_ms = @min(remaining, switch (ticked) {
+            .done => 50,
+            .ok => |next_ms| next_ms,
+        });
+        if (sleep_ms > 0) {
+            lp.io.sleep(.fromMilliseconds(sleep_ms), .awake) catch {};
         }
     }
 }
 
+pub fn waitForSelector(self: *Runner, frame_id: u32, input: [:0]const u8, timeout_ms: u32) !*Node.Element {
+    if (input.len == 0) {
+        return error.SyntaxError;
+    }
+
+    const arena = try self.session.getArena(.small, "Runner.waitForSelector");
+    defer arena.release();
+
+    const selector = try SelectorParser.parseAll(arena.allocator(), input);
+    for (selector) |s| {
+        if (s.hasPseudoElement() == false) {
+            break;
+        }
+    } else return error.InvalidSelector;
+
+    var match: SelectorMatch = .{ .session = self.session, .frame_id = frame_id, .selector = selector };
+    try self.waitUntil(frame_id, timeout_ms, &match);
+    return match.found.?;
+}
+
+const SelectorMatch = struct {
+    session: *Session,
+    frame_id: u32,
+    selector: []const Selector.Selector,
+    found: ?*Node.Element = null,
+
+    fn met(self: *SelectorMatch) !bool {
+        const page = self.session.pendingOrLivePage(self.frame_id) orelse return error.FrameNotFound;
+        const frame = &page.frame;
+        self.found = try Selector.query(self.selector, frame.document.asNode(), frame);
+        return self.found != null;
+    }
+};
+
 pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms: u32) !void {
     const session = self.session;
-    const timer: std.Io.Timestamp = .now(lp.io, .boot);
 
     // Compile the script once and re-use the compiled form. A tick can create a
     // new context (an internal navigation), so we keep an unbound script (one
@@ -419,24 +480,27 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
         try_catch.init(&ls.local);
         defer try_catch.deinit();
 
-        const s = ls.local.compile(src, "wait_script") catch |err| {
+        const result = ls.local.compile(src, "wait_script", .{}) catch |err| {
             const caught = try_catch.caughtOrError(frame.local_arena, err);
             session.recordDiagnostic(.{ .kind = .exception, .level = .@"error", .message = caught.exception orelse @errorName(err), .stack = caught.stack, .line = caught.line, .url = frame.url, .frameId = frame._frame_id });
             log.err(.app, "wait script error", .{ .err = caught });
             return error.ScriptError;
         };
-        break :blk s.getUnboundScript().persist(ls.local.isolate);
+        break :blk result.script.getUnboundScript().persist(ls.local.isolate);
     };
     defer compiled.deinit();
 
-    while (true) {
-        if (session.isCancelled()) {
-            return error.Cancelled;
-        }
+    var truthy: ScriptTruthy = .{ .session = session, .frame_id = frame_id, .compiled = &compiled };
+    return self.waitUntil(frame_id, timeout_ms, &truthy);
+}
 
-        const page = session.pendingOrLivePage(frame_id) orelse {
-            return error.FrameNotFound;
-        };
+const ScriptTruthy = struct {
+    session: *Session,
+    frame_id: u32,
+    compiled: *const js.Script.Unbound.Global,
+
+    fn met(self: *ScriptTruthy) !bool {
+        const page = self.session.pendingOrLivePage(self.frame_id) orelse return error.FrameNotFound;
         const frame = &page.frame;
 
         var ls: js.Local.Scope = undefined;
@@ -447,33 +511,16 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
         try_catch.init(&ls.local);
         defer try_catch.deinit();
 
-        const script = compiled.get(ls.local.isolate).bindToCurrentContext(&ls.local);
+        const script = self.compiled.get(ls.local.isolate).bindToCurrentContext(&ls.local);
         const value = script.run() catch |err| {
             const caught = try_catch.caughtOrError(frame.local_arena, err);
             session.recordDiagnostic(.{ .kind = .exception, .level = .@"error", .message = caught.exception orelse @errorName(err), .stack = caught.stack, .line = caught.line, .url = frame.url, .frameId = frame._frame_id });
             log.err(.app, "wait script error", .{ .err = caught });
             return error.ScriptError;
         };
-
-        if (value.toBool()) {
-            return;
-        }
-
-        const elapsed: u32 = @intCast(timer.untilNow(lp.io, .boot).toMilliseconds());
-        if (elapsed >= timeout_ms) {
-            return error.Timeout;
-        }
-        switch (try self.tickForFrame(frame_id, timeout_ms - elapsed, .{ .until = .done })) {
-            // Idle: poll so `timeout_ms` means "wait up to N ms", not "fail now".
-            .done => lp.io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms - elapsed, 50))), .awake) catch {},
-            .ok => |recommended_sleep_ms| {
-                if (recommended_sleep_ms > 0) {
-                    lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
-                }
-            },
-        }
+        return value.toBool();
     }
-}
+};
 
 fn firstConditionError(conditions: []const WaitCondition) !void {
     for (conditions) |condition| {
@@ -490,6 +537,9 @@ fn hasRunnablePage(session: *Session) bool {
             // An image or raw document has a JS context too: its timers and
             // animation frames run like an HTML document's.
             .html, .complete, .raw_done => return true,
+            .pre => {
+                if (page.frame.document._ready_state == .complete and URL.isAboutBlank(page.frame.url)) return true;
+            },
             else => {},
         }
     }
@@ -507,6 +557,7 @@ test "Runner: waitForSelector timeout" {
 
 test "Runner: waitForSelector" {
     const page = try testing.pageTest("runner/runner1.html", .{});
+    defer page.close();
 
     var runner = page.session.runner(.{});
     const el = try runner.waitForSelector(page.frame_id, "#sel1", 10);
@@ -734,4 +785,189 @@ test "Runner: networkidle waits out activity after the frame latched idle" {
     const again_start = lp.datetime.milliTimestamp(.boot);
     try again.waitForFrame(page.frame_id, 3000, .{ .until = .networkidle });
     try testing.expectEqual(true, lp.datetime.milliTimestamp(.boot) - again_start < 250);
+}
+
+test "Runner: settled waits for load work, not for intervals, long timeouts or polling loops" {
+    const page = try testing.pageTest("runner/settled.html", .{ .wait_until_done = false });
+    defer page.close();
+
+    var runner = page.session.runner(.{});
+    const start = lp.datetime.milliTimestamp(.boot);
+    try runner.waitForFrame(page.frame_id, 3000, .{ .until = .settled });
+    try testing.expectEqual(true, lp.datetime.milliTimestamp(.boot) - start < 2000);
+    _ = try runner.waitForSelector(page.frame_id, "#settled", 0);
+    try testing.expectEqual(0, page.page().?.settle.pending);
+}
+
+test "Runner: settled waits for a top-level navigation queued by load work" {
+    const page = try testing.pageTest("runner/settled_redirect.html", .{ .wait_until_done = false });
+    defer page.close();
+
+    var runner = page.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 3000, .{ .until = .settled });
+    const frame = page.frame().?;
+    try testing.expectEqual(true, std.mem.endsWith(u8, frame.url, "runner/runner1.html"));
+}
+
+test "Runner: settled is load when load starts nothing" {
+    const page = try testing.pageTest("runner/runner1.html", .{ .wait_until_done = false });
+    defer page.close();
+
+    var runner = page.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 2000, .{ .until = .load });
+    try testing.expectEqual(0, page.page().?.settle.pending);
+
+    const start = lp.datetime.milliTimestamp(.boot);
+    try runner.waitForFrame(page.frame_id, 2000, .{ .until = .settled });
+    try testing.expectEqual(true, lp.datetime.milliTimestamp(.boot) - start < 50);
+}
+
+test "Runner: settled releases a port delivery its frame dropped" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // Posted from tracked work, so the delivery holds settled until it runs.
+    const attribution = frame.js.attribution;
+    const task_scope = attribution.enter(attribution.begin(.script, .{ .root = true }));
+    _ = try ls.local.exec("const ch = new MessageChannel(); ch.port1.onmessage = () => {}; ch.port2.postMessage(1);", null);
+    task_scope.exit();
+    try testing.expectEqual(1, frame.page.settle.pending);
+
+    // Dropping the scheduler finalizes the delivery without running it.
+    frame.js.scheduler.reset();
+    try testing.expectEqual(0, frame.page.settle.pending);
+}
+
+test "Runner: an iframe's document request belongs to the work that inserted it" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // From untracked work (an interval, an observer callback), the iframe's
+    // request isn't a tracked root of its own.
+    _ = try ls.local.exec(
+        \\document.appendChild(document.createElement('html'));
+        \\const a = document.createElement('iframe');
+        \\a.src = 'http://127.0.0.1:9582/src/browser/tests/runner/plain.txt?a';
+        \\document.documentElement.appendChild(a);
+    , null);
+    try testing.expectEqual(0, frame.page.settle.pending);
+
+    // From tracked work, it inherits the task and holds settled.
+    const attribution = frame.js.attribution;
+    var task_scope = attribution.enter(attribution.begin(.script, .{ .root = true }));
+    _ = try ls.local.exec(
+        \\const b = document.createElement('iframe');
+        \\b.src = 'http://127.0.0.1:9582/src/browser/tests/runner/plain.txt?b';
+        \\document.documentElement.appendChild(b);
+    , null);
+    task_scope.exit();
+    try testing.expectEqual(1, frame.page.settle.pending);
+
+    // A re-navigation from tracked work is queued: it holds settled until it
+    // runs, then its request runs under the task that queued it.
+    task_scope = attribution.enter(attribution.begin(.script, .{ .root = true }));
+    _ = try ls.local.exec("a.src = 'http://127.0.0.1:9582/src/browser/tests/runner/plain.txt?a2';", null);
+    task_scope.exit();
+    try testing.expectEqual(2, frame.page.settle.pending);
+
+    _ = try testing.test_session.processQueuedNavigation();
+    try testing.expectEqual(2, frame.page.settle.pending);
+
+    try testing.waitForFrame();
+    try testing.expectEqual(0, frame.page.settle.pending);
+}
+
+test "Runner: a task from tracked work holds settled until it runs" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const attribution = frame.js.attribution;
+    {
+        var ls: lp.js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+
+        const task_scope = attribution.enter(attribution.begin(.script, .{ .root = true }));
+        _ = try ls.local.exec(
+            \\setTimeout(() => scheduler.postTask(() => {}), 0);
+            \\setTimeout(() => {}, 500);
+            \\setInterval(() => {}, 10);
+        , null);
+        task_scope.exit();
+        // the short timeout; not the long timeout or the interval
+        try testing.expectEqual(1, frame.page.settle.pending);
+
+        // untracked work holds nothing
+        _ = try ls.local.exec("setTimeout(() => {}, 0);", null);
+        try testing.expectEqual(1, frame.page.settle.pending);
+    }
+
+    // The timer released its hold before running, and the task it queued
+    // takes its own: settled is checked between runs.
+    try frame.js.scheduler.run();
+    try testing.expectEqual(1, frame.page.settle.pending);
+    try frame.js.scheduler.run();
+    try testing.expectEqual(0, frame.page.settle.pending);
+
+    // rAF is due 5ms out, so it's checked on its own: an earlier run() on a
+    // slow runner could otherwise fire it before the count is checked.
+    {
+        var ls: lp.js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+
+        const task_scope = attribution.enter(attribution.begin(.script, .{ .root = true }));
+        _ = try ls.local.exec("requestAnimationFrame(() => requestAnimationFrame(() => {}));", null);
+        task_scope.exit();
+        try testing.expectEqual(1, frame.page.settle.pending);
+    }
+
+    // The frame requested from the frame callback is a render loop: no hold.
+    lp.io.sleep(.fromMilliseconds(6), .awake) catch {};
+    try frame.js.scheduler.run();
+    try testing.expectEqual(0, frame.page.settle.pending);
+}
+
+test "Runner: fresh initial about blank advances timers and promise continuations" {
+    const page = try testing.test_session.createPage();
+    defer page.close();
+    const frame = page.frame().?;
+    try testing.expectEqual("about:blank", frame.url);
+    try testing.expectEqual(true, frame._parse_state == .pre);
+    try testing.expectEqual(true, frame._load_state == .waiting);
+    try testing.expectEqual(true, frame.document._ready_state == .complete);
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        try ls.local.eval(
+            \\globalThis.initialPageEvents = [];
+            \\setTimeout(() => {
+            \\  initialPageEvents.push('timer');
+            \\  Promise.resolve().then(() => initialPageEvents.push('promise'));
+            \\}, 0);
+        , null);
+    }
+    var runner = page.session.runner(.{});
+    var conditions: [0]WaitCondition = .{};
+    _ = try runner.tick(0, &conditions);
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        const events = try ls.local.exec("initialPageEvents.join(',')", null);
+        try testing.expectEqual("timer,promise", try events.toStringSlice());
+    }
+    try testing.expectEqual(true, frame._parse_state == .pre);
+    try testing.expectEqual(true, frame._load_state == .waiting);
+    try testing.expectEqual(true, frame.document._ready_state == .complete);
 }

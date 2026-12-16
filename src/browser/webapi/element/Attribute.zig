@@ -21,11 +21,11 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
+const StyleManager = @import("../../StyleManager.zig");
 const Factory = @import("../../Factory.zig");
 
 const Node = @import("../Node.zig");
 const Element = @import("../Element.zig");
-const GenericIterator = @import("../collections/iterator.zig").Entry;
 
 const String = lp.String;
 const Allocator = std.mem.Allocator;
@@ -34,7 +34,6 @@ pub fn registerTypes() []const type {
     return &.{
         Attribute,
         NamedNodeMap,
-        NamedNodeMap.Iterator,
     };
 }
 
@@ -81,6 +80,12 @@ pub fn getOwnerElement(self: *const Attribute) ?*Element {
     return self._element;
 }
 
+// Always true per the DOM Standard, which keeps it for legacy code. Selenium's
+// getAttribute atom still checks it before reading the value.
+pub fn getSpecified(_: *const Attribute) bool {
+    return true;
+}
+
 pub fn isEqualNode(self: *const Attribute, other: *const Attribute) bool {
     return self.getName().eql(other.getName()) and self.getValue().eql(other.getValue());
 }
@@ -106,6 +111,7 @@ pub const JsApi = struct {
     pub const value = bridge.accessor(Attribute.getValue, Attribute.setValue, .{ .ce_reactions = true });
     pub const namespaceURI = bridge.accessor(Attribute.getNamespaceURI, null, .{});
     pub const ownerElement = bridge.accessor(Attribute.getOwnerElement, null, .{});
+    pub const specified = bridge.accessor(Attribute.getSpecified, null, .{});
 };
 
 // This is what an Element references. It isn't exposed to JavaScript. In
@@ -128,10 +134,19 @@ pub const JsApi = struct {
 // in our Entry? Because that would require an extra 8 bytes for every single
 // attribute in the DOM, and, again, we expect that to almost always be null.
 pub const List = struct {
-    normalize: bool = true,
     _len: u16 = 0,
-    _cap: u16 = 0,
-    _entries: [*]Entry = @constCast(&empty_entries),
+    _bits: Bits = .{},
+    // align(4) so that the List is 12 bytes with no tail padding: with the
+    // Element's own 4 bytes, an Element is 16 bytes rather than 24.
+    _entries: [*]Entry align(4) = @constCast(&empty_entries),
+
+    // normalize shares the capacity's u16, a byte of its own would cost every
+    // element 8 (see above).
+    const Bits = packed struct(u16) {
+        cap: u15 = 0,
+        normalize: bool = true,
+    };
+    const max_cap = std.math.maxInt(u15);
 
     const empty_entries: [0]Entry = .{};
 
@@ -209,7 +224,7 @@ pub const List = struct {
     // *Attribute until the attribute is removed.
     pub fn getOrCreateAttribute(self: *const List, entry: *const Entry, element: *Element, frame: *Frame) !*Attribute {
         const page = frame.page;
-        const gop = try page.attribute_lookup.getOrPut(page.arena, .{ .list = self, .name = entry._name_ptr });
+        const gop = try page.group.attribute_lookup.getOrPut(page.arena, .{ .list = self, .name = entry._name_ptr });
         if (!gop.found_existing) {
             gop.value_ptr.* = try entry.toAttribute(element, element.ownerFrame(frame) orelse frame);
         }
@@ -218,18 +233,25 @@ pub const List = struct {
 
     pub fn put(self: *List, name: String, value: String, element: *Element, frame: *Frame) ![]const u8 {
         const result = try self.getEntryAndNormalizedName(name, frame);
-        return self._put(result, value, element, frame);
+        return self._put(result, value, element, frame, .dom);
     }
 
     pub fn putSafe(self: *List, name: String, value: String, element: *Element, frame: *Frame) ![]const u8 {
         const entry = self.getEntryWithNormalizedName(name);
-        return self._put(.{ .entry = entry, .normalized = name }, value, element, frame);
+        return self._put(.{ .entry = entry, .normalized = name }, value, element, frame, .dom);
+    }
+
+    // A style attribute whose change no selector can see.
+    pub fn putInertStyle(self: *List, value: String, element: *Element, frame: *Frame) !void {
+        const name = comptime String.wrap("style");
+        const entry = self.getEntryWithNormalizedName(name);
+        _ = try self._put(.{ .entry = entry, .normalized = name }, value, element, frame, .layout);
     }
 
     // Returns the entry's canonical name, not the *Entry: attributeChange can
     // run script which mutates the list, moving or shifting entries. The
     // canonical name is interned, so it stays valid.
-    fn _put(self: *List, result: NormalizeAndEntry, value: String, element: *Element, frame: *Frame) ![]const u8 {
+    fn _put(self: *List, result: NormalizeAndEntry, value: String, element: *Element, frame: *Frame, comptime change: enum { dom, layout }) ![]const u8 {
         const owner = element.ownerFrame(frame) orelse frame;
         const is_id = shouldAddToIdMap(result.normalized, element);
 
@@ -248,7 +270,7 @@ pub const List = struct {
             // see the new value. Every write to an existing entry lands here.
             // putAttribute detaches the Attr it replaces before calling us:
             // that one keeps its old value.
-            if (frame.page.attribute_lookup.get(.{ .list = self, .name = e._name_ptr })) |attr| {
+            if (frame.page_group.attribute_lookup.get(.{ .list = self, .name = e._name_ptr })) |attr| {
                 if (attr._element != null) {
                     attr._value = .wrap(e.value());
                 }
@@ -270,7 +292,10 @@ pub const List = struct {
             };
             try owner.addElementId(parent, element, entry.value());
         }
-        owner.domChanged();
+        switch (change) {
+            .dom => Frame.change.attributeSet(element, .wrap(name), old_value, .wrap(entry.value()), owner),
+            .layout => Frame.change.inertStyleSet(element, owner),
+        }
         owner.attributeChange(element, .wrap(name), .wrap(entry.value()), old_value);
         return name;
     }
@@ -279,16 +304,10 @@ pub const List = struct {
     // unique. We know the Element is detached (and thus, don't need to check
     // for `id`).
     pub fn cloneFrom(self: *List, other: *const List, frame: *Frame) !void {
-        try self.ensureTotalCapacity(other._len, frame);
-        for (other.entries()) |*e| {
-            const len = self._len;
-            // re-canonicalize: `other` can belong to a different frame
-            self._entries[len] = .init(
-                try canonicalizeName(e.name(), frame),
-                try frame.dupeString(e.value()),
-            );
-            self._len = len + 1;
-        }
+        try self.ensureTotalCapacity(self._len + other._len, frame);
+        // names are page-canonical and values immutable + page_arena-owned: share them
+        @memcpy(self._entries[self._len..][0..other._len], other.entries());
+        self._len += other._len;
     }
 
     // not efficient, won't be called often (if ever!)
@@ -311,13 +330,13 @@ pub const List = struct {
         attribute._element = element;
         attribute.asNode()._owner = element.asNode()._owner;
         const page = frame.page;
-        try page.attribute_lookup.put(page.arena, .{ .list = self, .name = name.ptr }, attribute);
+        try page.group.attribute_lookup.put(page.arena, .{ .list = self, .name = name.ptr }, attribute);
         return existing_attribute;
     }
 
     // An Attr's node document follows its element's: re-own the ones handed out
     pub fn adopt(self: *const List, owner: u32, frame: *const Frame) void {
-        const lookup = &frame.page.attribute_lookup;
+        const lookup = &frame.page_group.attribute_lookup;
         if (lookup.count() == 0) {
             return;
         }
@@ -337,7 +356,7 @@ pub const List = struct {
             return false;
         }
         const len = self._len;
-        if (len == std.math.maxInt(u16) or name.len > std.math.maxInt(u32) or value.len > std.math.maxInt(u32)) {
+        if (len == max_cap or name.len > std.math.maxInt(u32) or value.len > std.math.maxInt(u32)) {
             // Bad input. Drop rather than fail the parse
             return false;
         }
@@ -374,7 +393,7 @@ pub const List = struct {
 
         // remove this BEFORE triggering anything, incase that re-enters delete
         // or some other callback.
-        if (frame.page.attribute_lookup.fetchRemove(.{ .list = self, .name = entry._name_ptr })) |kv| {
+        if (frame.page_group.attribute_lookup.fetchRemove(.{ .list = self, .name = entry._name_ptr })) |kv| {
             // The attribute can still be alive
             kv.value._element = null;
         }
@@ -383,7 +402,7 @@ pub const List = struct {
         std.mem.copyForwards(Entry, list_entries[index .. list_entries.len - 1], list_entries[index + 1 ..]);
         self._len -= 1;
 
-        owner.domChanged();
+        Frame.change.attributeRemoved(element, .wrap(name), .wrap(old_value), owner);
         owner.attributeRemove(element, .wrap(name), .wrap(old_value));
     }
 
@@ -397,33 +416,33 @@ pub const List = struct {
     }
 
     pub fn ensureTotalCapacity(self: *List, count: usize, frame: *Frame) !void {
-        const cap: u16 = @intCast(@min(count, std.math.maxInt(u16)));
+        const cap: u15 = @intCast(@min(count, max_cap));
         return self.setCapacity(cap, frame);
     }
 
     fn ensureUnusedCapacity(self: *List, extra: u16, frame: *Frame) !void {
         const needed = @as(u32, self._len) + extra;
-        if (needed <= self._cap) {
+        if (needed <= self._bits.cap) {
             return;
         }
-        if (needed > std.math.maxInt(u16)) {
+        if (needed > max_cap) {
             return error.OutOfMemory;
         }
         // Lists are sized exactly at creation; dynamic additions are rare and
         // small, so grow slowly.
-        return self.setCapacity(@intCast(@max(needed, @as(u32, self._cap) + 2)), frame);
+        return self.setCapacity(@intCast(@min(@max(needed, @as(u32, self._bits.cap) + 2), max_cap)), frame);
     }
 
-    fn setCapacity(self: *List, new_cap: u16, frame: *Frame) !void {
-        if (new_cap <= self._cap) {
+    fn setCapacity(self: *List, new_cap: u15, frame: *Frame) !void {
+        if (new_cap <= self._bits.cap) {
             return;
         }
-        if (self._cap == 0) {
+        if (self._bits.cap == 0) {
             self._entries = (try frame.page_arena.alloc(Entry, new_cap)).ptr;
         } else {
-            self._entries = (try frame.page_arena.realloc(self._entries[0..self._cap], new_cap)).ptr;
+            self._entries = (try frame.page_arena.realloc(self._entries[0..self._bits.cap], new_cap)).ptr;
         }
-        self._cap = new_cap;
+        self._bits.cap = new_cap;
     }
 
     fn getEntry(self: *const List, name: String, frame: *Frame) !?*Entry {
@@ -439,7 +458,7 @@ pub const List = struct {
     };
     fn getEntryAndNormalizedName(self: *const List, name: String, frame: *Frame) !NormalizeAndEntry {
         const normalized =
-            if (self.normalize) try normalizeNameForLookup(name, frame) else name;
+            if (self._bits.normalize) try normalizeNameForLookup(name, frame) else name;
 
         return .{
             .normalized = normalized,
@@ -449,6 +468,7 @@ pub const List = struct {
 
     fn getEntryWithNormalizedName(self: *const List, name: String) ?*Entry {
         const name_str = name.str();
+        StyleManager.fill_check.attributeRead(name_str);
         for (self._entries[0..self._len]) |*e| {
             if (std.mem.eql(u8, e.name(), name_str)) {
                 return e;
@@ -460,6 +480,7 @@ pub const List = struct {
     fn getEntryWithInternedName(self: *const List, comptime name: []const u8) ?*Entry {
         const static = comptime String.intern(name) orelse
             @compileError("not an interned attribute name: " ++ name);
+        StyleManager.fill_check.attributeRead(name);
 
         for (self._entries[0..self._len]) |*e| {
             if (e._name_ptr == static.ptr) {
@@ -568,7 +589,7 @@ fn canonicalizeName(name: []const u8, frame: *Frame) ![]const u8 {
         return static;
     }
     const page = frame.page;
-    const gop = try page.attribute_names.getOrPut(page.arena, name);
+    const gop = try page.group.attribute_names.getOrPut(page.arena, name);
     if (!gop.found_existing) {
         gop.key_ptr.* = try page.arena.dupe(u8, name);
     }
@@ -655,21 +676,6 @@ pub const NamedNodeMap = struct {
         return self.removeByName(try self._element.attributeNameNS(namespace, local_name, frame), frame);
     }
 
-    pub fn iterator(self: *const NamedNodeMap, frame: *Frame) !*Iterator {
-        return .init(.{ .list = self }, frame);
-    }
-
-    pub const Iterator = GenericIterator(struct {
-        index: usize = 0,
-        list: *const NamedNodeMap,
-
-        pub fn next(self: *@This(), frame: *Frame) !?*Attribute {
-            const index = self.index;
-            self.index = index + 1;
-            return self.list.getAtIndex(index, frame);
-        }
-    }, null);
-
     pub const JsApi = struct {
         pub const bridge = js.Bridge(NamedNodeMap);
 
@@ -727,7 +733,7 @@ pub const NamedNodeMap = struct {
             }
             return self.getAtIndex(@intCast(index), frame);
         }
-        pub const symbol_iterator = bridge.iterator(NamedNodeMap.iterator, .{});
+        pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     };
 };
 

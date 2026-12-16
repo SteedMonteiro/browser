@@ -22,10 +22,12 @@ const lp = @import("lightpanda");
 const js = @import("js.zig");
 const bridge = @import("bridge.zig");
 const Context = @import("Context.zig");
+const Anchor = @import("handle.zig").Anchor;
 const WasmStreaming = @import("WasmStreaming.zig");
 const Isolate = @import("Isolate.zig");
 const Platform = @import("Platform.zig");
 const Inspector = @import("Inspector.zig");
+const Attribution = @import("Attribution.zig");
 
 const App = @import("../../App.zig");
 const string = @import("../../string.zig");
@@ -45,8 +47,6 @@ const JsApis = bridge.JsApis;
 const Allocator = std.mem.Allocator;
 
 const MAX_CONTEXTS = if (lp.build_config.wpt_extensions) 8192 else 128;
-
-const GC_HINT_FLOOR = 1 * 1024 * 1024;
 
 fn initClassIds() void {
     inline for (JsApis, 0..) |JsApi, i| {
@@ -99,15 +99,13 @@ inspector_control_session: ?*Session = null,
 // which an be created once per isolate.
 private_symbols: PrivateSymbols,
 
-// Interned names for `hideServiceWorker`.
+// Interned names for `hideServiceWorker` and `hideSecureContextInterfaces`.
 disabled_api_names: DisabledApiNames,
 
 microtask_queues_are_running: bool,
 
-// Serializes V8 calls that race with TerminateExecution (which can fire from
-// the sighandler thread). Without this, a terminate landing between the
-// IsExecutionTerminating check and PerformCheckpoint trips a V8 debug assert.
-terminate_mutex: std.Io.Mutex = .init,
+// Task ids and the running task's tag (see Attribution.zig).
+attribution: Attribution,
 
 // Set from network thread, saying termination should happen. Read from worker
 // thread making sure terminate hasn't been canceled.
@@ -135,6 +133,8 @@ heap_limit_protected: bool = false,
 // Message for the next TypeError the bridge builds. Set by local.typeError.
 // Think of it as our own little global errno. How cute.
 error_message: ?[]const u8 = null,
+
+gc_request_min: ?u64,
 
 pub const InitOpts = struct {
     with_inspector: bool = false,
@@ -235,6 +235,7 @@ pub fn init(app: *App, opts: InitOpts) !Env {
         .allocator = allocator,
         .contexts = .empty,
         .isolate = isolate,
+        .attribution = .{ .isolate = isolate },
         .platform = &app.platform,
         .templates = templates,
         .isolate_params = params,
@@ -242,6 +243,7 @@ pub fn init(app: *App, opts: InitOpts) !Env {
         .private_symbols = private_symbols,
         .disabled_api_names = disabled_api_names,
         .microtask_queues_are_running = false,
+        .gc_request_min = app.config.v8GCRequestMin(),
         .eternal_function_templates = eternal_function_templates,
     };
 }
@@ -263,7 +265,7 @@ pub fn deinit(self: *Env) void {
     const allocator = app.allocator;
 
     if (self.inspector) |i| {
-        i.deinit(allocator);
+        i.deinit();
     }
 
     allocator.free(self.templates);
@@ -286,6 +288,8 @@ const ContextParams = struct {
     call_arena: Allocator,
     local_arena: Allocator,
     debug_name: []const u8 = "Context",
+    // For an isolated world, this is the main world of its `Frame`.
+    main_world: ?*Context = null,
 };
 
 pub fn createContext(self: *Env, frame: *Frame, params: ContextParams) !*Context {
@@ -317,7 +321,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     // new context preserves WindowProxy identity
     const reuse_global_object: ?*const v8.Value = blk: {
         if (comptime !is_frame) break :blk null;
-        const existing = params.identity.identity_map.getPtr(@intFromPtr(global.window)) orelse break :blk null;
+        const existing = params.identity.identity_map.getPtr(js.Identity.keyOf(global.window)) orelse break :blk null;
         break :blk @ptrCast(v8.v8__Global__Get(existing, isolate.handle));
     };
 
@@ -363,6 +367,16 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     errdefer page.releaseOrigin(origin);
 
     const context = try context_arena.create(Context);
+
+    // `Anchor` is owned by the `PageGroup` and `Context` holds a pointer to
+    // it. An `Anchor` can, and is going to, outlive the `Context`.
+    const anchor = try page.arena.create(Anchor);
+    anchor.* = .{
+        .context = context,
+        .page_group = page.group,
+        .main = if (params.main_world) |main| main.anchor else anchor,
+    };
+
     context.* = .{
         .env = self,
         .global = if (comptime is_frame) .{ .frame = global } else .{ .worker = global },
@@ -371,16 +385,18 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
         .page = page,
         .isolate = isolate,
         .arena = context_arena,
+        .anchor = anchor,
         .handle = context_global,
         .templates = self.templates,
         .call_arena = params.call_arena,
         .local_arena = params.local_arena,
         .microtask_queue = microtask_queue,
         .script_manager = if (comptime is_frame) &global._script_manager.base else &global._script_manager,
-        .scheduler = .init(context_arena.allocator()),
+        .scheduler = .init(context_arena.allocator(), &self.attribution, &page.settle),
         .identity = params.identity,
         .identity_arena = params.identity_arena,
         .execution = undefined,
+        .attribution = &self.attribution,
     };
 
     context.execution = .{
@@ -398,10 +414,10 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
 
     // Register in the identity map. Multiple contexts can be created for the
     // same global (via CDP), so we only register the first one.
-    const identity_ptr = if (comptime is_frame) @intFromPtr(global.window) else switch (global._type) {
-        inline else => |scope| @intFromPtr(scope),
+    const identity_key = if (comptime is_frame) js.Identity.keyOf(global.window) else switch (global._type) {
+        inline else => |scope| js.Identity.keyOf(scope),
     };
-    const gop = try params.identity.identity_map.getOrPut(params.identity_arena, identity_ptr);
+    const gop = try params.identity.identity_map.getOrPut(params.identity.allocator, identity_key);
     if (gop.found_existing == false) {
         var global_global: v8.Global = undefined;
         v8.v8__Global__New(isolate.handle, global_obj, &global_global);
@@ -437,10 +453,24 @@ pub fn hideServiceWorker(self: *const Env, comptime is_frame: bool, v8_context: 
     // A [Global] interface's members are on its prototype and mirrored onto the
     // global itself.
     self.deletePrototypeMember(v8_context, global_obj, if (comptime is_frame) "window" else "worker_global_scope", "caches");
+    self.deleteGlobal(v8_context, global_obj, "caches");
+}
+
+// [SecureContext] interfaces that a frame without a potentially trustworthy
+// origin must not see. Like serviceWorker, they're baked into the snapshot, so
+// they're deleted per context rather than never added.
+pub fn hideSecureContextInterfaces(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
+    inline for (.{ "payment_request", "payment_response", "payment_request_update_event", "payment_method_change_event", "clipboard_interface" }) |name| {
+        self.deleteGlobal(v8_context, global_obj, name);
+    }
+    self.deletePrototypeMember(v8_context, global_obj, "navigator", "clipboard");
+}
+
+fn deleteGlobal(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object, comptime name: []const u8) void {
     var deleted: v8.MaybeBool = undefined;
-    v8.v8__Object__Delete(global_obj, v8_context, @ptrCast(self.disabled_api_names.get(self.isolate.handle, "caches")), &deleted);
+    v8.v8__Object__Delete(global_obj, v8_context, @ptrCast(self.disabled_api_names.get(self.isolate.handle, name)), &deleted);
     if (deleted.has_value == false or deleted.value == false) {
-        log.warn(.js, "experimental API not hidden", .{ .interface = "global", .member = "caches" });
+        log.warn(.js, "API not hidden", .{ .interface = "global", .member = name });
     }
 }
 
@@ -490,9 +520,6 @@ pub fn runMicrotasks(self: *Env) void {
     }
 
     if (self.microtask_queues_are_running == false) {
-        self.terminate_mutex.lockUncancelable(lp.io);
-        defer self.terminate_mutex.unlock(lp.io);
-
         const v8_isolate = self.isolate.handle;
 
         if (self.terminatePending()) {
@@ -501,6 +528,9 @@ pub fn runMicrotasks(self: *Env) void {
 
         self.microtask_queues_are_running = true;
         defer self.microtask_queues_are_running = false;
+
+        const task_scope = self.attribution.preserve();
+        defer task_scope.exit();
 
         // Re-read len/items each iteration: a checkpoint can run JS that creates
         // a new context (e.g. an iframe), appending to (and reallocating) the list.
@@ -599,7 +629,8 @@ fn reportRejectedPromise(ctx: *Context, promise: js.Promise, reason: js.Value) v
         return;
     }
 
-    const location = reason.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
+    const thrown: js.Thrown = .{ .value = reason };
+    const location = thrown.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
     log.warn(.page_error, "unhandled rejection", .{
         .reason = reason.toStringSlice() catch "Unknown reason",
         .url = location.url,
@@ -665,6 +696,15 @@ pub fn msToNextTask(self: *Env) ?u64 {
     return if (next_task == std.math.maxInt(u64)) null else next_task;
 }
 
+pub fn msToNextBlockingTask(self: *Env) ?u64 {
+    var next_task: u64 = std.math.maxInt(u64);
+    for (self.contexts.items) |ctx| {
+        const candidate = ctx.scheduler.msToNextBlocking() orelse continue;
+        next_task = @min(candidate, next_task);
+    }
+    return if (next_task == std.math.maxInt(u64)) null else next_task;
+}
+
 pub fn pumpMessageLoop(self: *const Env) void {
     var hs: v8.HandleScope = undefined;
     v8.v8__HandleScope__CONSTRUCT(&hs, self.isolate.handle);
@@ -706,8 +746,9 @@ pub fn runIdleTasks(self: *const Env) void {
 // any contexts which have been freed.
 // Skips if there's little to reclaim
 pub fn memoryPressureNotification(self: *Env, level: Isolate.MemoryPressureLevel) void {
+    const request_min = self.gc_request_min orelse return;
     const stats = self.isolate.getHeapStatistics();
-    if (stats.used_heap_size + stats.external_memory < GC_HINT_FLOOR) {
+    if (stats.used_heap_size + stats.external_memory < request_min) {
         return;
     }
     var handle_scope: js.HandleScope = undefined;
@@ -716,20 +757,13 @@ pub fn memoryPressureNotification(self: *Env, level: Isolate.MemoryPressureLevel
     self.isolate.memoryPressureNotification(level);
 }
 
-// The single "must not run JS" predicate. We're the only ones who ever call
-// TerminateExecution (here and in terminateInterrupt) and both set this flag,
+// The single "must not run JS" predicate. TerminateExecution is only ever
+// called from terminateInterrupt, on the isolate's thread, after this flag,
 // so it's always at least as true as v8__Isolate__IsExecutionTerminating —
 // and it stays true after V8 consumes the terminate on the JSEntry unwind,
 // which is what stops a fresh eval from re-entering mid-teardown.
 pub fn terminatePending(self: *const Env) bool {
     return self.terminate_requested.load(.acquire);
-}
-
-pub fn terminate(self: *Env) void {
-    self.terminate_mutex.lockUncancelable(lp.io);
-    defer self.terminate_mutex.unlock(lp.io);
-    self.terminate_requested.store(true, .release);
-    v8.v8__Isolate__TerminateExecution(self.isolate.handle);
 }
 
 /// We need a stable pointer for `*Env`, so can't be setup in `init`.
@@ -893,8 +927,6 @@ fn logHeapLimit(self: *Env) void {
 /// unconditionally; a no-op if termination wasn't pending. Also clears the
 /// requestTerminate gate so any still-pending interrupt becomes a no-op.
 pub fn cancelTerminate(self: *Env) void {
-    self.terminate_mutex.lockUncancelable(lp.io);
-    defer self.terminate_mutex.unlock(lp.io);
     self.terminate_requested.store(false, .release);
     self.stall_report_requested_at.store(0, .release);
     self.heap_report_requested.store(false, .release);
@@ -903,11 +935,8 @@ pub fn cancelTerminate(self: *Env) void {
 
 /// Like `runMicrotasks`, but for the isolate-default queue used by contexts
 /// created outside `createContext` (the agent runtime's bare context), which
-/// aren't tracked in `contexts`. Guarded so a sighandler-thread terminate
-/// can't land mid-checkpoint.
+/// aren't tracked in `contexts`.
 pub fn performIsolateMicrotasks(self: *Env) void {
-    self.terminate_mutex.lockUncancelable(lp.io);
-    defer self.terminate_mutex.unlock(lp.io);
     if (self.terminatePending()) return;
     v8.v8__Isolate__PerformMicrotaskCheckpoint(self.isolate.handle);
 }
@@ -954,14 +983,15 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
         }
     }
 
+    // V8 only gives the reason with the rejection itself: read it off the promise.
     switch (ctx.global) {
         .frame => |frame| {
-            _ = frame.window.unhandledPromiseRejection(false, promise, rejection.reason(), frame) catch |err| {
+            _ = frame.window.unhandledPromiseRejection(false, promise, promise.result(), frame) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "window" });
             };
         },
         .worker => |wsg| {
-            _ = wsg.unhandledPromiseRejection(false, promise, rejection.reason()) catch |err| {
+            _ = wsg.unhandledPromiseRejection(false, promise, promise.result()) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "worker" });
             };
         },
@@ -972,7 +1002,7 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
 // *should* have a TryCatch at every Zig-initiated call, so this is almost
 // certainly from a queueMicrotask callback. report it.
 // If you remove this, V8 will print errors to stdout on its own.
-fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
+fn messageCallback(message: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
     const v8_isolate = v8.v8__Isolate__GetCurrent().?;
     const isolate = js.Isolate{ .handle = v8_isolate };
     const ctx, const v8_context = Context.fromIsolate(isolate) orelse return;
@@ -984,7 +1014,12 @@ fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) v
         .call_arena = ctx.call_arena,
     };
 
-    ctx.global.reportError(.{ .local = &local, .handle = data orelse return }) catch |err| {
+    // `data` is the exception; `message` was captured where it was thrown.
+    const thrown: js.Thrown = .{
+        .value = .{ .local = &local, .handle = data orelse return },
+        .message = message,
+    };
+    ctx.global.reportException(thrown) catch |err| {
         log.debug(.js, "report uncaught exception", .{ .err = err });
     };
 }
@@ -1011,6 +1046,12 @@ const DisabledApiNames = struct {
     prototype: v8.Eternal,
     service_worker: v8.Eternal,
     caches: v8.Eternal,
+    payment_request: v8.Eternal,
+    payment_response: v8.Eternal,
+    payment_request_update_event: v8.Eternal,
+    payment_method_change_event: v8.Eternal,
+    clipboard: v8.Eternal,
+    clipboard_interface: v8.Eternal,
 
     fn init(isolate: *v8.Isolate) DisabledApiNames {
         var self: DisabledApiNames = undefined;
@@ -1020,6 +1061,12 @@ const DisabledApiNames = struct {
         intern(isolate, &self.prototype, "prototype");
         intern(isolate, &self.service_worker, "serviceWorker");
         intern(isolate, &self.caches, "caches");
+        intern(isolate, &self.payment_request, "PaymentRequest");
+        intern(isolate, &self.payment_response, "PaymentResponse");
+        intern(isolate, &self.payment_request_update_event, "PaymentRequestUpdateEvent");
+        intern(isolate, &self.payment_method_change_event, "PaymentMethodChangeEvent");
+        intern(isolate, &self.clipboard, "clipboard");
+        intern(isolate, &self.clipboard_interface, "Clipboard");
         return self;
     }
 
@@ -1037,16 +1084,37 @@ const DisabledApiNames = struct {
 const PrivateSymbols = struct {
     const Private = @import("Private.zig");
 
+    // Each is created under its field name.
     child_nodes: Private,
+    children: Private,
+    crypto_key_algorithm: Private,
+    crypto_key_usages: Private,
+    css_rules: Private,
+    document_all: Private,
+    document_anchors: Private,
+    document_applets: Private,
+    // document.embeds and document.plugins: the same object.
+    document_embeds: Private,
+    document_forms: Private,
+    document_images: Private,
+    document_links: Private,
+    document_scripts: Private,
+    // Set on a WebGL object (WebGLBuffer, …) once bound, and once deleted
+    webgl_bound: Private,
+    webgl_deleted: Private,
 
     fn init(isolate: *v8.Isolate) PrivateSymbols {
-        return .{
-            .child_nodes = Private.init(isolate, "child_nodes"),
-        };
+        var self: PrivateSymbols = undefined;
+        inline for (@typeInfo(PrivateSymbols).@"struct".field_names) |name| {
+            @field(self, name) = Private.init(isolate, name);
+        }
+        return self;
     }
 
     fn deinit(self: *PrivateSymbols) void {
-        self.child_nodes.deinit();
+        inline for (@typeInfo(PrivateSymbols).@"struct".field_names) |name| {
+            @field(self, name).deinit();
+        }
     }
 };
 
@@ -1243,7 +1311,7 @@ test "Env: Worker context " {
     const worker = try @import("../webapi/Worker.zig").init("http://localhost:9582/src/browser/tests/testing.js", null, frame);
 
     var ls: js.Local.Scope = undefined;
-    worker._worker_scope._proto.js.localScope(&ls);
+    worker._worker_scope.?._proto.js.localScope(&ls);
     defer ls.deinit();
 
     try testing.expectEqual(true, (try ls.local.exec("typeof Node === 'undefined'", null)).isTrue());

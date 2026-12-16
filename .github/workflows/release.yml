@@ -10,6 +10,8 @@ env:
 
   RELEASE: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
   VERSION_FLAG: ${{ github.ref_type == 'tag' && format('-Dversion={0}', github.ref_name) || '-Dversion=nightly' }}
+  # prerelease: release candidate tag (x.y.z-rcN). release: other tags. nightly: no tag.
+  CHANNEL: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-rc') && 'prerelease' || github.ref_type == 'tag' && 'release' || 'nightly' }}
 
 on:
   push:
@@ -26,13 +28,23 @@ permissions:
   packages: read
 
 jobs:
+  # A job-level `if:` can't read `env`, so this job exposes CHANNEL to the
+  # other jobs as `needs.channel.outputs.channel`.
+  channel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      channel: ${{ env.CHANNEL }}
+    steps:
+      - run: echo "channel=$CHANNEL"
+
   build-linux:
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-22.04
+            runner: blacksmith-4vcpu-ubuntu-2204
             cpu_flag: -Dcpu=x86_64
           - arch: aarch64
             # apt.llvm.org no longer publishes an LLVM 23 repo for 22.04
@@ -50,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: ./.github/actions/install
@@ -70,7 +83,7 @@ jobs:
       - name: docs reference
         if: matrix.arch == 'x86_64'
         run: |
-          zig build -Dprebuilt_v8_path=v8/libc_v8.a docs
+          zig build  -Ddev_fast -Dprebuilt_v8_path=v8/libc_v8.so docs
           tar -czf lightpanda-docs.tar.gz -C zig-out/docs .
 
       - name: Rename binary
@@ -101,7 +114,8 @@ jobs:
           allowUpdates: true
           artifacts: lightpanda-${{ env.ARCH }}-${{ env.OS }},lightpanda-${{ env.ARCH }}-${{ env.OS }}.debug${{ matrix.arch == 'x86_64' && ',lightpanda-docs.tar.gz' || '' }}
           tag: ${{ env.RELEASE }}
-          makeLatest: ${{ github.ref_type == 'tag' }}
+          prerelease: ${{ env.CHANNEL == 'prerelease' }}
+          makeLatest: ${{ env.CHANNEL == 'release' }}
 
       - name: Share binary with packaging jobs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -115,12 +129,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-14 runs on arm CPU. see
+          # macos-15 runs on arm CPU. see
           # https://github.com/actions/runner-images?tab=readme-ov-file
+          # Pin the CPU: the runner's chip is newer than M1, and a native
+          # build crashes with SIGILL on M1 Macs.
           - arch: aarch64
-            runner: macos-14
+            runner: blacksmith-6vcpu-macos-15
+            cpu_flag: -Dcpu=apple_m1
           - arch: x86_64
-            runner: macos-14-large
+            runner: macos-15-large
+            cpu_flag: -Dcpu=x86_64
 
     env:
       ARCH: ${{ matrix.arch }}
@@ -132,6 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: ./.github/actions/install
@@ -143,7 +162,7 @@ jobs:
         run: zig build -Dprebuilt_v8_path=v8/libc_v8.a -Doptimize=fast snapshot_creator -- src/snapshot.bin
 
       - name: zig build
-        run: zig build -Dsnapshot_path=../../snapshot.bin -Dprebuilt_v8_path=v8/libc_v8.a -Doptimize=fast ${{ env.VERSION_FLAG }}
+        run: zig build -Dsnapshot_path=../../snapshot.bin -Dprebuilt_v8_path=v8/libc_v8.a -Doptimize=fast ${{ matrix.cpu_flag }} ${{ env.VERSION_FLAG }}
 
       - name: Rename binary
         run: mv zig-out/bin/lightpanda lightpanda-${{ env.ARCH }}-${{ env.OS }}
@@ -161,20 +180,52 @@ jobs:
           allowUpdates: true
           artifacts: lightpanda-${{ env.ARCH }}-${{ env.OS }}
           tag: ${{ env.RELEASE }}
-          makeLatest: ${{ github.ref_type == 'tag' }}
+          prerelease: ${{ env.CHANNEL == 'prerelease' }}
+          makeLatest: ${{ env.CHANNEL == 'release' }}
 
   package-debian:
-    if: github.ref_type == 'tag'
-    needs: build-linux
+    if: needs.channel.outputs.channel == 'release'
+    needs: [channel, build-linux]
     uses: ./.github/workflows/package-debian.yml
 
-  update-versions:
-    needs: [build-linux, build-macos]
+  publish-apt-repository:
+    if: needs.channel.outputs.channel == 'release'
+    # Wait for both .deb uploads before triggering the publisher.
+    needs: [channel, package-debian]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Generate token for browser-apt
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DISTRIBUTION_APP_ID }}
+          private-key: ${{ secrets.DISTRIBUTION_APP_PRIVATE_KEY }}
+          owner: lightpanda-io
+          repositories: browser-apt
+          permission-actions: write
+
+      - name: Trigger APT repository publication
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          gh workflow run publish-lightpanda.yml \
+            --repo lightpanda-io/browser-apt \
+            --ref main \
+            --field release_tag="$RELEASE"
+          echo "Publication dispatched; follow its result at https://github.com/lightpanda-io/browser-apt/actions/workflows/publish-lightpanda.yml"
+
+  update-versions:
+    if: needs.channel.outputs.channel != 'prerelease'
+    needs: [channel, build-linux, build-macos]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -205,7 +256,7 @@ jobs:
 
   invalidate-cloudfront:
     needs: [build-linux, build-macos]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: cloudfront cache invalidation
@@ -234,8 +285,9 @@ jobs:
               --field tag="${{ env.RELEASE }}"
 
   update-homebrew-formula:
-    needs: [build-linux, build-macos]
-    runs-on: ubuntu-latest
+    if: needs.channel.outputs.channel != 'prerelease'
+    needs: [channel, build-linux, build-macos]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Generate token for homebrew-browser
         id: app-token
@@ -255,14 +307,14 @@ jobs:
               --field tag="${{ env.RELEASE }}"
 
   update-python-package:
-    # Version tags only (never nightly): start the wheels build on
+    # Release only (never nightly or pre-release): start the wheels build on
     # lightpanda-python. It bundles this release's binaries, publishes to PyPI
     # once a maintainer approves the `pypi` environment deployment there, and
     # then records the matching release on that repo itself — the app token
     # below can start workflows there but cannot write repository contents.
-    if: github.ref_type == 'tag'
-    needs: [build-linux, build-macos]
-    runs-on: ubuntu-latest
+    if: needs.channel.outputs.channel == 'release'
+    needs: [channel, build-linux, build-macos]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Generate token for lightpanda-python
@@ -291,3 +343,40 @@ jobs:
             --field release="$RELEASE" \
             --field publish=pypi
           echo "dispatched; the publish waits for pypi environment approval on $PYTHON_REPO"
+
+  update-node-packages:
+    # Release only (never nightly or pre-release): start the release train on
+    # lightpanda-io/node-packages. It pins this release's binaries in its
+    # platform packages, publishes them, then releases the @lightpanda/browser
+    # that pins them — the npm environment approval there is the only gate.
+    if: needs.channel.outputs.channel == 'release'
+    needs: [channel, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Generate token for node-packages
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.DISTRIBUTION_APP_ID }}
+          private-key: ${{ secrets.DISTRIBUTION_APP_PRIVATE_KEY }}
+          owner: lightpanda-io
+          repositories: node-packages
+
+      - name: Start the node-packages release train
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NODE_REPO: lightpanda-io/node-packages
+        run: |
+          if ! echo "$RELEASE" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag $RELEASE is not a stable X.Y.Z; not releasing to npm"
+            exit 0
+          fi
+          if gh release view "$RELEASE" --repo "$NODE_REPO" >/dev/null 2>&1; then
+            echo "release $RELEASE already exists on $NODE_REPO; nothing to do"
+            exit 0
+          fi
+          gh workflow run browser-release.yml --repo "$NODE_REPO" \
+            --field version="$RELEASE" \
+            --field publish=true
+          echo "dispatched; follow the train at https://github.com/lightpanda-io/node-packages/actions/workflows/browser-release.yml"

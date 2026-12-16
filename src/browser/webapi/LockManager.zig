@@ -22,7 +22,6 @@ const lp = @import("lightpanda");
 const log = lp.log;
 
 const js = @import("../js/js.zig");
-const Frame = @import("../Frame.zig");
 const Execution = @import("../js/Execution.zig");
 const AbortSignal = @import("AbortSignal.zig");
 const DOMException = @import("DOMException.zig");
@@ -33,6 +32,10 @@ const Lock = @import("Lock.zig");
 // https://w3c.github.io/web-locks/#api-lock-manager
 const LockManager = @This();
 
+/// The realm of the window, or the worker, that the manager belongs to. Its
+/// requests belong to that realm as well, whichever realm's `request` function
+/// made them: it runs their callbacks and settles their promises.
+_exec: js.ExecutionHandle,
 _locks: std.ArrayList(*LockRequest) = .empty,
 
 pub const Options = struct {
@@ -52,7 +55,6 @@ pub const LockRequest = struct {
     state: LockState,
     cb: js.Function.Global,
     resolver: js.PromiseResolver.Global,
-    exec: *Execution,
     client_id: []const u8,
 
     granted: bool,
@@ -77,8 +79,9 @@ pub const LockRequest = struct {
     fn onFulfilled(self: *LockRequest, value: ?js.Value) void {
         if (self.finished) return;
 
+        const context = self.manager.realm() orelse return;
         var ls: js.Local.Scope = undefined;
-        self.exec.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
 
         const resolver = self.resolver.local(&ls.local);
@@ -89,8 +92,9 @@ pub const LockRequest = struct {
     fn onRejected(self: *LockRequest, value: ?js.Value) void {
         if (self.finished) return;
 
+        const context = self.manager.realm() orelse return;
         var ls: js.Local.Scope = undefined;
-        self.exec.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
 
         const resolver = self.resolver.local(&ls.local);
@@ -100,12 +104,11 @@ pub const LockRequest = struct {
 
     fn fireCallbackWith(self: *LockRequest, lock: ?Lock) void {
         if (self.finished) return;
+        const context = self.manager.realm() orelse return;
         self.granted = lock != null;
 
-        const exec = self.exec;
-
         var ls: js.Local.Scope = undefined;
-        exec.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
 
         const local = &ls.local;
@@ -152,6 +155,8 @@ pub const LockRequest = struct {
         _ = result.toPromise().thenAndCatch(on_fulfilled, on_rejected) catch {
             self.finish();
         };
+
+        local.runMicrotasks();
     }
 
     fn fireCallback(self: *LockRequest) void {
@@ -162,7 +167,8 @@ pub const LockRequest = struct {
     }
 
     fn scheduleFireCallback(self: *LockRequest) void {
-        self.exec.js.scheduler.add(self, runFireCallback, 0, .{
+        const context = self.manager.realm() orelse return;
+        context.scheduler.add(self, runFireCallback, 0, .{
             .name = "weblocks.fireCallback",
             .finalizer = cancelled,
         }) catch |err| {
@@ -177,7 +183,8 @@ pub const LockRequest = struct {
     }
 
     fn scheduleFireCallbackWithNull(self: *LockRequest) void {
-        self.exec.js.scheduler.add(self, runFireCallbackWithNull, 0, .{
+        const context = self.manager.realm() orelse return;
+        context.scheduler.add(self, runFireCallbackWithNull, 0, .{
             .name = "weblocks.fireCallbackWithNull",
             .finalizer = cancelled,
         }) catch |err| {
@@ -191,9 +198,18 @@ pub const LockRequest = struct {
         return null;
     }
 
+    // The task that would have run the callback was dropped with the rest of
+    // its scheduler: the manager's realm was closed (its window, or its iframe
+    // removed), or is being destroyed. None of its requests can run anymore.
     fn cancelled(ctx: *anyopaque) void {
         const self: *LockRequest = @ptrCast(@alignCast(ctx));
         if (self.finished) return;
+
+        self.manager.dropAll();
+        if (self.finished) return;
+
+        // The manager doesn't list one that was to be told the lock isn't
+        // available.
         self.finished = true;
         self.deinit();
     }
@@ -253,18 +269,16 @@ pub fn request(
     cb3: ?js.Function,
     exec: *Execution,
 ) !js.Promise {
-    const resolver = exec.js.local.?.createPromiseResolver();
-    const promise = resolver.promise();
+    const local = exec.js.local.?;
+    const context = self.realm() orelse {
+        return local.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidStateError } });
+    };
 
     const options, const cb = switch (arg2) {
         .callback => |c| .{ Options{}, c },
         .options => |o| blk: {
             const c = cb3 orelse {
-                resolver.rejectError(
-                    "LockManager.request",
-                    .{ .type_error = "callback must be a function" },
-                );
-                return promise;
+                return local.rejectPromise(.{ .type_error = "callback must be a function" });
             };
 
             break :blk .{ o, c };
@@ -276,19 +290,26 @@ pub fn request(
         (options.steal and options.mode != .exclusive) or
         (options.signal != null and (options.steal or options.ifAvailable)))
     {
-        resolver.rejectError(
-            "LockManager.request",
-            .{ .dom_exception = .{ .err = error.NotSupported } },
-        );
-        return promise;
+        return local.rejectPromise(.{ .dom_exception = .{ .err = error.NotSupported } });
     }
 
     if (options.signal) |signal| {
         if (signal._aborted) {
+            const resolver = local.createPromiseResolver();
             resolver.reject("LockManager.signal.aborted", signal._reason);
-            return promise;
+            return resolver.promise();
         }
     }
+
+    // The promise is the manager's realm's, as the request is. The script
+    // making it can be of another realm, one that is gone before it settles.
+    const resolver = blk: {
+        var ls: js.Local.Scope = undefined;
+        context.localScope(&ls);
+        defer ls.deinit();
+        break :blk try ls.local.createPromiseResolver().persist();
+    };
+    const promise = resolver.local(local).promise();
 
     const owned_name = try lp.String.init(exec.page_arena, name, .{});
 
@@ -299,9 +320,8 @@ pub fn request(
         .options = options,
         .state = .pending,
         .cb = try cb.persist(),
-        .resolver = try resolver.persist(),
-        .exec = exec,
-        .client_id = try std.fmt.allocPrint(exec.page_arena, "{d}", .{exec.frameId()}),
+        .resolver = resolver,
+        .client_id = try std.fmt.allocPrint(exec.page_arena, "{d}", .{context.global.frameId()}),
         .granted = false,
     };
 
@@ -313,7 +333,13 @@ pub fn request(
             if (lr.state == .held and lr.name.eql(owned_name)) {
                 _ = self._locks.orderedRemove(i);
 
-                const lock_resolver = lr.resolver.local(lr.exec.js.local.?);
+                // The stealing script can be of another realm than the
+                // manager's.
+                var ls: js.Local.Scope = undefined;
+                context.localScope(&ls);
+                defer ls.deinit();
+
+                const lock_resolver = lr.resolver.local(&ls.local);
                 const exception = DOMException.fromError(error.AbortError) orelse unreachable;
                 if (lock_resolver.local.zigValueToJs(exception, .{})) |js_val| {
                     // Use rejectValue (no microtask drain): the stealing
@@ -367,6 +393,10 @@ pub fn request(
 
 // https://w3c.github.io/web-locks/#dom-lockmanager-query
 pub fn query(self: *const LockManager, exec: *Execution) !js.Promise {
+    if (self.realm() == null) {
+        return exec.js.local.?.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidStateError } });
+    }
+
     var held: std.ArrayList(LockInfo) = .empty;
     var pending: std.ArrayList(LockInfo) = .empty;
     for (self._locks.items) |lr| {
@@ -419,6 +449,23 @@ fn releaseLock(self: *LockManager, lock_request: *LockRequest) void {
         lr.state = .held;
         lr.scheduleFireCallback();
     }
+}
+
+fn dropAll(self: *LockManager) void {
+    for (self._locks.items) |lr| {
+        lr.finished = true;
+        lr.deinit();
+    }
+    self._locks.clearRetainingCapacity();
+}
+
+/// The manager's realm, until it is destroyed or its window is closed.
+fn realm(self: *const LockManager) ?*js.Context {
+    const context = self._exec.js() orelse return null;
+    return switch (context.global) {
+        .frame => |frame| if (frame.window._closed) null else context,
+        .worker => context,
+    };
 }
 
 pub const JsApi = struct {

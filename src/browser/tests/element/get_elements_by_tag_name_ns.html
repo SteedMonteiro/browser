@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
 <div id="container" xmlns="http://www.w3.org/1999/xhtml">
@@ -119,5 +120,20 @@
   testing.expectEqual(2, divsInContainer.length); // div1, div2 (not container itself)
   testing.expectEqual('div1', divsInContainer[0].id);
   testing.expectEqual('div2', divsInContainer[1].id);
+}
+</script>
+
+<script id=longLocalName>
+{
+  const ns = 'http://example.com/long';
+  const el = document.createElementNS(ns, 'averyverylonglocalname');
+  document.body.appendChild(el);
+  const list = document.getElementsByTagNameNS(ns, 'averyverylonglocalname');
+  testing.expectEqual(1, list.length);
+  testing.expectEqual(el, list[0]);
+  testing.expectEqual(1, document.getElementsByTagNameNS('*', 'averyverylonglocalname').length);
+  testing.expectEqual(0, document.getElementsByTagNameNS(ns, 'averyverylonglocalnam').length);
+  el.remove();
+  testing.expectEqual(0, list.length);
 }
 </script>

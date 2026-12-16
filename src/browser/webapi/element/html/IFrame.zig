@@ -37,8 +37,13 @@ const IFrame = @This();
 pub const Proto = HtmlElement;
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 _executed: bool = false,
+// Loaded while iframe loading was off: navigates to about:blank only.
+_blank_only: bool = false,
 _window: ?*Window = null,
 
+pub fn asHtml(self: *IFrame) *HtmlElement {
+    return Factory.protoOf(self);
+}
 pub fn asElement(self: *IFrame) *Element {
     return Factory.protoOf(self).asElement();
 }
@@ -67,15 +72,16 @@ pub fn srcAttribute(self: *IFrame) []const u8 {
 }
 
 pub fn getSrc(self: *IFrame, frame: *Frame) ![]const u8 {
-    const src = self.srcAttribute();
-    if (src.len == 0) return "";
+    const src = self.asElement().getAttributeInterned("src") orelse return "";
     return self.asNode().resolveURLReflect(src, frame, .{});
 }
 
 /// The URL the iframe's document is on, which can differ from `src` after
 /// in-frame navigation or redirects; `src` until a document exists.
 pub fn currentURL(self: *IFrame, frame: *Frame) ![]const u8 {
-    if (self._window) |window| return window._frame.url;
+    if (self._window) |window| {
+        if (window._frame.get()) |child| return child.url;
+    }
     return self.getSrc(frame);
 }
 
@@ -120,6 +126,7 @@ pub const JsApi = struct {
     const reflect = Element.Reflect(IFrame);
     pub const referrerPolicy = reflect.referrerPolicy();
     pub const longDesc = reflect.url("longdesc");
+    pub const allow = reflect.string("allow");
     pub const allowFullscreen = reflect.boolean("allowfullscreen");
     pub const width = reflect.string("width");
     pub const scrolling = reflect.string("scrolling");
@@ -137,7 +144,8 @@ pub const JsApi = struct {
         fn wrap(self: *const IFrame, frame: *Frame) ?*Document {
             // specific JS implementation which is origin-aware.
             const window = self._window orelse return null;
-            if (window._frame.js.origin != frame.js.origin) {
+            const child = window._frame.get() orelse return null;
+            if (child.js.origin != frame.js.origin) {
                 return null;
             }
             return window._document;
@@ -159,7 +167,8 @@ pub const Build = struct {
         self._executed = false;
         const window = self._window orelse return;
         self._window = null;
-        try window._frame.discard();
+        const child = window._frame.get() orelse return;
+        try child.discard();
     }
 
     /// Removing srcdoc falls back to src, removing src to about:blank.

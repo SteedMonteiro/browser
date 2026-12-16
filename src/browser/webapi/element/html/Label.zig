@@ -32,7 +32,6 @@ const Label = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Label) *Element {
@@ -42,7 +41,7 @@ pub fn asNode(self: *Label) *Node {
     return self.asElement().asNode();
 }
 
-pub fn getControl(self: *Label, frame: *Frame) ?*Element {
+pub fn getControl(self: *Label) ?*Element {
     if (self.asElement().getAttributeInterned("for")) |id| {
         // Like Chrome: `for` only resolves in a document or shadow tree, so a
         // detached label has no control by id.
@@ -50,7 +49,7 @@ pub fn getControl(self: *Label, frame: *Frame) ?*Element {
         if (!node.isConnected() and !node.isInShadowTree()) {
             return null;
         }
-        const el = frame.getElementByIdFromNode(node, id) orelse return null;
+        const el = Frame.getElementByIdFromNode(node, id) orelse return null;
         if (!isLabelable(el)) {
             return null;
         }
@@ -86,27 +85,30 @@ pub fn findWrappingLabel(control: *Element) ?*Element {
     return null;
 }
 
-/// Lazy `for`-attribute → `<label>` index. Built in one tree walk on first
-/// lookup; subsequent lookups are O(1). Use when the same document is queried
-/// multiple times (e.g. one AX tree walk resolves names for every labellable
-/// control).
+/// Lazy `for`-attribute → `<label>` index, one per document or shadow tree
+/// (`for` doesn't cross a shadow boundary). Built in one walk of a tree on its
+/// first lookup; subsequent lookups are O(1). Use when the same document is
+/// queried multiple times (e.g. one AX tree walk resolves names for every
+/// labellable control).
 pub const LabelByForIndex = struct {
-    map: std.StringHashMapUnmanaged(*Element) = .empty,
-    populated: bool = false,
+    trees: std.AutoHashMapUnmanaged(*Node, std.StringHashMapUnmanaged(*Element)) = .empty,
 
-    pub fn lookup(self: *LabelByForIndex, root: *Node, id: []const u8, allocator: std.mem.Allocator) !?*Element {
-        if (!self.populated) {
+    /// The first `<label for=id>` in the tree `control` is in.
+    pub fn lookup(self: *LabelByForIndex, control: *Node, id: []const u8, allocator: std.mem.Allocator) !?*Element {
+        const root = control.getRootNode(.{});
+        const gop = try self.trees.getOrPut(allocator, root);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
             var it = TreeWalker.Full.Elements.init(root, .{});
             while (it.next()) |el| {
                 if (el.getTag() != .label) continue;
                 const for_attr = el.getAttributeInterned("for") orelse continue;
                 if (for_attr.len == 0) continue;
-                const gop = try self.map.getOrPut(allocator, for_attr);
-                if (!gop.found_existing) gop.value_ptr.* = el;
+                const label = try gop.value_ptr.getOrPut(allocator, for_attr);
+                if (!label.found_existing) label.value_ptr.* = el;
             }
-            self.populated = true;
         }
-        return self.map.get(id);
+        return gop.value_ptr.get(id);
     }
 };
 
@@ -128,18 +130,17 @@ pub fn getControlLabels(control: *Element, frame: *Frame) !js.Array {
     // Only an id can pull in a `for` label from elsewhere in the tree, and only
     // if this control is the first element with it. Then walk the whole tree.
     const by_id = if (control.getId()) |id|
-        id.len > 0 and frame.getElementByIdFromNode(root, id) == control
+        id.len > 0 and Frame.getElementByIdFromNode(root, id) == control
     else
         false;
 
     if (by_id) {
-        var it = TreeWalker.Full.Elements.init(root, .{});
-        while (it.next()) |el| {
-            const label = el.is(Label) orelse continue;
-            if (label.getControl(frame) != control) {
+        var it = TreeWalker.Full.ElementsOf(Label).init(root, .{});
+        while (it.next()) |label| {
+            if (label.getControl() != control) {
                 continue;
             }
-            _ = try arr.set(idx, el, .{});
+            _ = try arr.set(idx, label.asElement(), .{});
             idx += 1;
         }
         return arr;
@@ -151,7 +152,7 @@ pub fn getControlLabels(control: *Element, frame: *Frame) !js.Array {
     var current: ?*Node = node._parent;
     while (current) |n| : (current = n._parent) {
         const label = n.is(Label) orelse continue;
-        if (label.getControl(frame) == control) {
+        if (label.getControl() == control) {
             count += 1;
         }
     }
@@ -160,7 +161,7 @@ pub fn getControlLabels(control: *Element, frame: *Frame) !js.Array {
     current = node._parent;
     while (current) |n| : (current = n._parent) {
         const label = n.is(Label) orelse continue;
-        if (label.getControl(frame) != control) {
+        if (label.getControl() != control) {
             continue;
         }
         idx -= 1;

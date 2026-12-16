@@ -20,12 +20,11 @@ const lp = @import("lightpanda");
 
 const js = @import("../../../js/js.zig");
 
-const Page = @import("../../../Page.zig");
+const PageGroup = @import("../../../PageGroup.zig");
 const Event = @import("../../Event.zig");
 const EventTarget = @import("../../EventTarget.zig");
 const DOMException = @import("../../DOMException.zig");
 
-const idb = @import("idb.zig");
 const Engine = @import("Engine.zig");
 const IDBIndex = @import("IDBIndex.zig");
 const IDBCursor = @import("IDBCursor.zig");
@@ -59,6 +58,15 @@ _result: Result = .{ .none = js.Undefined{} },
 // whether or not we own th result value, if we do, we can free it once we know
 // it cannot be used
 _result_owned: bool = false,
+// acquireRef calls not yet released. The result is released early once there
+// are no more.
+_holders: u32 = 0,
+// A strong handle on our JS object while an event is pending. The identity map
+// only holds JS objects weakly, so without it a request that JS stopped
+// referencing can be collected before its event fires, and the event would
+// then target a fresh JS object, losing any expando on the old one (e.g.
+// Zone.js stores the real listeners there).
+_strong_ref: ?*js.GlobalSlot = null,
 
 const ReadyState = enum {
     pending,
@@ -113,25 +121,27 @@ pub fn asEventTarget(self: *IDBRequest) *EventTarget {
     return self._proto;
 }
 
-// The FC machinery calls these when a JS wrapper is created/collected. A
-// request created through a transaction lives on that transaction's arena and
-// forwards its wrapper pins there; open/delete requests are page-scoped and
-// pin nothing.
+// Called when a JS wrapper is created/collected, and by an event targeting the
+// request (Event.holdTarget). A request created through a transaction lives
+// on that transaction's arena and forwards its pins there; open/delete
+// requests are page-scoped and pin nothing.
 pub fn acquireRef(self: *IDBRequest) void {
+    self._holders += 1;
     switch (self._txn) {
         .owned => |txn| txn.acquireRef(),
         .none, .borrowed => {},
     }
 }
 
-pub fn releaseRef(self: *IDBRequest, page: *Page) void {
-    if (self._op == .none and self._ready_state == .done) {
-        // v8 is done with this request and we're done with it. Eagerly release
-        // our value
+pub fn releaseRef(self: *IDBRequest, group: *PageGroup) void {
+    self._holders -= 1;
+    if (self._holders == 0 and self._op == .none and self._ready_state == .done) {
+        // Nothing can read this request anymore and we're done with it.
+        // Eagerly release our value
         self.clearOwnedResult();
     }
     switch (self._txn) {
-        .owned => |txn| txn.releaseRef(page),
+        .owned => |txn| txn.releaseRef(group),
         .none, .borrowed => {},
     }
 }
@@ -207,6 +217,28 @@ pub fn failWithAbort(self: *IDBRequest) void {
     self._error = error.AbortError;
 }
 
+// Keep our JS object alive until the pending success/error event fires.
+// No-op if a strong ref is already held.
+pub fn strongRef(self: *IDBRequest, exec: *Execution) !void {
+    if (self._strong_ref != null) {
+        return;
+    }
+    // Page-tracked, not txn.persist: release() hands the slot back to the
+    // page's pool, so a cursor re-armed on every iteration reuses one slot
+    // instead of piling them up in txn._globals.
+    const js_obj = try exec.js.local.?.zigValueToJs(self, .{});
+    self._strong_ref = try js.newTrackedSlot(exec.js, js_obj.handle);
+}
+
+// Move the strong ref out; the caller releases it. The fire functions call it
+// before dispatching and release it after, so a handler re-arming the request
+// (cursor.continue()) can call strongRef again. Also used to undo strongRef when
+// queueing the request fails.
+pub fn takeRef(self: *IDBRequest) ?*js.GlobalSlot {
+    defer self._strong_ref = null;
+    return self._strong_ref;
+}
+
 pub fn deliver(self: *IDBRequest, exec: *Execution) !void {
     self._ready_state = .done;
     if (self._error != null) {
@@ -225,7 +257,7 @@ pub fn fireUpgradeNeeded(self: *IDBRequest, exec: *Execution, old_version: u64, 
     const event = try IDBVersionChangeEvent.initTrusted(.wrap("upgradeneeded"), old_version, new_version, exec);
     // Keep the event alive past dispatch: we read _listeners_did_throw below.
     event.asEvent().acquireRef();
-    defer _ = event.asEvent().releaseRef(exec.page);
+    defer _ = event.asEvent().releaseRef(exec.page.group);
 
     try exec.dispatch(self.asEventTarget(), event.asEvent(), .{ .context = "IDBRequest.upgradeneeded" });
 
@@ -243,11 +275,14 @@ pub fn fireUpgradeNeeded(self: *IDBRequest, exec: *Execution, old_version: u64, 
 }
 
 pub fn fireSuccess(self: *IDBRequest, exec: *Execution) !void {
+    const strong_ref = self.takeRef();
+    defer if (strong_ref) |s| s.release();
+
     self._ready_state = .done;
 
     const event = try Event.initTrusted(comptime .wrap("success"), null, exec.page);
     event.acquireRef();
-    defer event.releaseRef(exec.page);
+    defer event.releaseRef(exec.page.group);
 
     try exec.dispatch(self.asEventTarget(), event, .{ .context = "IDBRequest.success" });
 
@@ -267,6 +302,9 @@ pub fn fireSuccess(self: *IDBRequest, exec: *Execution) !void {
 }
 
 fn fireError(self: *IDBRequest, exec: *Execution) !void {
+    const strong_ref = self.takeRef();
+    defer if (strong_ref) |s| s.release();
+
     // Requests created inside a transaction own an abortable transaction; open/
     // delete requests (and the borrowed upgrade-transaction view) do not.
     const txn: ?*IDBTransaction = switch (self._txn) {
@@ -276,11 +314,12 @@ fn fireError(self: *IDBRequest, exec: *Execution) !void {
 
     const event = try Event.initTrusted(comptime .wrap("error"), .{ .bubbles = true, .cancelable = true }, exec.page);
     event.acquireRef();
-    defer event.releaseRef(exec.page);
+    defer event.releaseRef(exec.page.group);
 
     const et = self.asEventTarget();
     event._target = et;
     event._dispatch_target = et;
+    event.holdTarget(et, exec.page.group);
 
     try exec.dispatch(et, event, .{ .context = "IDBRequest.error", .inject_target = false });
     if (txn) |tx| {
@@ -416,7 +455,12 @@ pub fn submit(self: *IDBRequest, op: Operation, exec: *Execution) !*IDBRequest {
     self._op = op;
     self._source = op.source();
     const txn = self._txn.owned;
-    try txn.enqueue(self);
+    // Take the strong ref before queueing: once queued, the event fires whatever we return.
+    try self.strongRef(exec);
+    txn.enqueue(self) catch |err| {
+        if (self.takeRef()) |s| s.release();
+        return err;
+    };
 
     if (txn.getMode() == .versionchange) {
         // for "upgradeneeded" we run them immediately (and still queue them, but

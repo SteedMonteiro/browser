@@ -20,8 +20,9 @@ mod prescan;
 mod sink;
 mod types;
 mod url;
+mod xml;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::raw::{c_uchar, c_void};
 use types::*;
 
@@ -29,7 +30,9 @@ use encoding_rs::Encoding;
 use html5ever::driver::parse_fragment_for_element;
 use html5ever::interface::tree_builder::QuirksMode;
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{ns, parse_document, LocalName, ParseOpts, Parser, QualName};
+use html5ever::tokenizer::{BufferQueue, Tokenizer};
+use html5ever::tree_builder::TreeBuilder;
+use html5ever::{ns, parse_document, LocalName, ParseOpts, Parser, QualName, TokenizerResult};
 
 #[no_mangle]
 pub extern "C" fn html5ever_parse_document(
@@ -79,12 +82,12 @@ pub extern "C" fn html5ever_parse_document(
         append_based_on_parent_node_callback: append_based_on_parent_node_callback,
         attach_declarative_shadow_callback: attach_declarative_shadow_callback,
         allow_declarative_shadow: allow_declarative_shadow,
+        input: None,
+        xml: None,
     };
 
     let bytes = unsafe { std::slice::from_raw_parts(html, len) };
-    parse_document(sink, Default::default())
-        .from_utf8()
-        .one(bytes);
+    parse_document_text(sink, &String::from_utf8_lossy(bytes));
 }
 
 /// Parse an HTML document with encoding conversion.
@@ -151,10 +154,57 @@ pub extern "C" fn html5ever_parse_document_with_encoding(
         append_based_on_parent_node_callback: append_based_on_parent_node_callback,
         attach_declarative_shadow_callback: attach_declarative_shadow_callback,
         allow_declarative_shadow: allow_declarative_shadow,
+        input: None,
+        xml: None,
     };
 
-    // Parse directly from decoded string
-    parse_document(sink, Default::default()).one(StrTendril::from(decoded.as_ref()));
+    parse_document_text(sink, &decoded);
+}
+
+// What the tokenizer is given at a time. Bounds the copy of the input that's
+// alive during the parse: tendrils own their buffer, so feeding the document
+// as one would duplicate all of it.
+const FEED_CHUNK: usize = 64 * 1024;
+
+// parse_document(sink, Default::default()).one(text), fed in chunks and with
+// the sink knowing where the tokenizer is in the input. `text` is read
+// throughout, so it has to survive the scripts the parse runs.
+fn parse_document_text(sink: sink::Sink, text: &str) {
+    let queue = BufferQueue::default();
+    let unfed = Cell::new(text.len());
+    let sink = sink::Sink {
+        input: Some(sink::DocumentInput::new(text, &queue, &unfed)),
+        ..sink
+    };
+    let tokenizer = Tokenizer::new(
+        TreeBuilder::new(sink, Default::default()),
+        Default::default(),
+    );
+
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut len = rest.len().min(FEED_CHUNK);
+        while !rest.is_char_boundary(len) {
+            len -= 1;
+        }
+        let (chunk, tail) = rest.split_at(len);
+        rest = tail;
+        unfed.set(rest.len());
+        queue.push_back(StrTendril::from(chunk));
+        while !matches!(tokenizer.feed(&queue), TokenizerResult::Done) {}
+    }
+    tokenizer.end();
+}
+
+/// Where the text of the <script> created with `data` starts in its document,
+/// when a document parse created it.
+#[no_mangle]
+pub extern "C" fn html5ever_script_text_position(data: *const c_void) -> CNullable<TextPosition> {
+    let data = unsafe { &*(data as *const sink::ElementData) };
+    match data.text_position {
+        Some(position) => CNullable::some(position),
+        None => CNullable::none(),
+    }
 }
 
 // === Encoding API for TextDecoder ===
@@ -287,6 +337,44 @@ pub extern "C" fn encoding_decoder_new(handle: *const c_void) -> *mut c_void {
     let encoding: &'static Encoding = unsafe { &*(handle as *const Encoding) };
     let decoder = Box::new(encoding.new_decoder_without_bom_handling());
     Box::into_raw(decoder) as *mut c_void
+}
+
+/// The size and alignment of a streaming decoder, for `encoding_decoder_init`.
+#[no_mangle]
+pub extern "C" fn encoding_decoder_size() -> usize {
+    std::mem::size_of::<Decoder>()
+}
+
+#[no_mangle]
+pub extern "C" fn encoding_decoder_align() -> usize {
+    std::mem::align_of::<Decoder>()
+}
+
+/// Like `encoding_decoder_new`, but in `out`, which the caller owns: at least
+/// `encoding_decoder_size()` bytes aligned to `encoding_decoder_align()`. A
+/// Decoder holds no heap memory, so it's never freed.
+#[no_mangle]
+pub extern "C" fn encoding_decoder_init(handle: *const c_void, out: *mut c_void) -> u8 {
+    if handle.is_null() || out.is_null() {
+        return 0;
+    }
+    let encoding: &'static Encoding = unsafe { &*(handle as *const Encoding) };
+    unsafe { std::ptr::write(out as *mut Decoder, encoding.new_decoder_without_bom_handling()) };
+    1
+}
+
+/// The most UTF-8 a streaming decoder can write for `input_len` more bytes,
+/// counting what it holds from earlier input.
+#[no_mangle]
+pub extern "C" fn encoding_decoder_max_utf8_buffer_length(
+    decoder_ptr: *const c_void,
+    input_len: usize,
+) -> usize {
+    if decoder_ptr.is_null() {
+        return 0;
+    }
+    let decoder: &Decoder = unsafe { &*(decoder_ptr as *const Decoder) };
+    decoder.max_utf8_buffer_length(input_len).unwrap_or(0)
 }
 
 /// Decode using a streaming decoder (maintains state for incomplete sequences)
@@ -502,10 +590,6 @@ pub extern "C" fn html5ever_parse_fragment(
     attach_declarative_shadow_callback: AttachDeclarativeShadowCallback,
     allow_declarative_shadow: bool,
 ) -> () {
-    if html.is_null() || len == 0 {
-        return ();
-    }
-
     let arena = typed_arena::Arena::new();
 
     let sink = sink::Sink {
@@ -528,9 +612,17 @@ pub extern "C" fn html5ever_parse_fragment(
         append_based_on_parent_node_callback: append_based_on_parent_node_callback,
         attach_declarative_shadow_callback: attach_declarative_shadow_callback,
         allow_declarative_shadow: allow_declarative_shadow,
+        input: None,
+        xml: None,
     };
 
-    let bytes = unsafe { std::slice::from_raw_parts(html, len) };
+    // Empty input still goes through the parser: in an <html> context it
+    // creates <head> and <body>.
+    let bytes: &[u8] = if html.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(html, len) }
+    };
 
     // The initial state of the parser is dertmined by the context element.
     // E.g., parsing the content of a script tag behaves differently than
@@ -567,6 +659,7 @@ pub extern "C" fn html5ever_parse_fragment(
     let context_data = arena.alloc(sink::ElementData {
         qname: context_qname.clone(),
         mathml_annotation_xml_integration_point: false,
+        text_position: None,
     });
     let mut context_attrs = CAttributeIterator {
         vec: vec![],
@@ -676,6 +769,8 @@ pub extern "C" fn html5ever_streaming_parser_create(
         append_based_on_parent_node_callback: append_based_on_parent_node_callback,
         attach_declarative_shadow_callback: attach_declarative_shadow_callback,
         allow_declarative_shadow: allow_declarative_shadow,
+        input: None,
+        xml: None,
     };
 
     // Create a parser which implements TendrilSink for streaming parsing
@@ -768,6 +863,7 @@ pub extern "C" fn xml5ever_parse_document(
     parse_error_callback: ParseErrorCallback,
     pop_callback: PopCallback,
     create_comment_callback: CreateCommentCallback,
+    create_cdata_callback: CreateCDATASectionCallback,
     create_processing_instruction: CreateProcessingInstruction,
     append_doctype_to_document: AppendDoctypeToDocumentCallback,
     add_attrs_if_missing_callback: AddAttrsIfMissingCallback,
@@ -784,6 +880,7 @@ pub extern "C" fn xml5ever_parse_document(
     }
 
     let arena = typed_arena::Arena::new();
+    let xml_state = xml::XmlState::new(Some(create_cdata_callback));
 
     let sink = sink::Sink {
         ctx: ctx,
@@ -805,21 +902,29 @@ pub extern "C" fn xml5ever_parse_document(
         append_based_on_parent_node_callback: append_based_on_parent_node_callback,
         attach_declarative_shadow_callback: attach_declarative_shadow_callback,
         allow_declarative_shadow: allow_declarative_shadow,
+        input: None,
+        xml: Some(&xml_state),
     };
 
     let bytes = unsafe { std::slice::from_raw_parts(xml, len) };
     let bytes = strip_doctype_internal_subset(bytes);
     let tb = xml5ever::tree_builder::XmlTreeBuilder::new(sink, Default::default());
     let tokenizer = xml5ever::tokenizer::XmlTokenizer::new(
-        UnclosedTagSink {
+        XmlTokenSink {
             tb,
             depth: Cell::new(0),
+            xml: &xml_state,
+            cdata: RefCell::new(None),
         },
-        Default::default(),
+        xml5ever::tokenizer::XmlTokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
     );
     html5ever::tendril::stream::Utf8LossyDecoder::new(XmlDocumentParser {
         tokenizer,
         input_buffer: Default::default(),
+        text: StrTendril::new(),
     })
     .one(&*bytes);
 }
@@ -838,6 +943,7 @@ pub extern "C" fn xml5ever_validate_document(
         return ();
     }
 
+    let xml_state = xml::XmlState::new(None);
     let sink = ValidateSink {
         ctx: ctx,
         parse_error_callback: parse_error_callback,
@@ -848,17 +954,114 @@ pub extern "C" fn xml5ever_validate_document(
     let bytes = strip_doctype_internal_subset(bytes);
     let tb = xml5ever::tree_builder::XmlTreeBuilder::new(sink, Default::default());
     let tokenizer = xml5ever::tokenizer::XmlTokenizer::new(
-        UnclosedTagSink {
+        XmlTokenSink {
             tb,
             depth: Cell::new(0),
+            xml: &xml_state,
+            cdata: RefCell::new(None),
         },
-        Default::default(),
+        xml5ever::tokenizer::XmlTokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
     );
     html5ever::tendril::stream::Utf8LossyDecoder::new(XmlDocumentParser {
         tokenizer,
         input_buffer: Default::default(),
+        text: StrTendril::new(),
     })
     .one(&*bytes);
+}
+
+pub type RootAttributeCallback =
+    unsafe extern "C" fn(ctx: Ref, name: StringSlice, value: StringSlice);
+
+// Tokenizes `xml` up to its root element's start tag, without building a
+// tree, and reports the tag's unprefixed attributes through `callback`.
+// False when the root element isn't an unprefixed `local`, or when its start
+// tag isn't complete in `xml` (the caller may pass a cut-off prefix).
+#[no_mangle]
+pub extern "C" fn xml5ever_root_element(
+    xml: *const c_uchar,
+    len: usize,
+    local: *const c_uchar,
+    local_len: usize,
+    ctx: Ref,
+    callback: RootAttributeCallback,
+) -> bool {
+    if xml.is_null() || len == 0 {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(xml, len) };
+    let local = unsafe { std::slice::from_raw_parts(local, local_len) };
+    let bytes = strip_doctype_internal_subset(bytes);
+    let text = String::from_utf8_lossy(&bytes);
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tokenizer =
+            xml5ever::tokenizer::XmlTokenizer::new(RootTagSink::default(), Default::default());
+        let queue = BufferQueue::default();
+        queue.push_back(StrTendril::from(&*text));
+        // No end(): at EOF the tokenizer would close a cut-off tag.
+        let _ = tokenizer.feed(&queue);
+        let Some(tag) = tokenizer.sink.root.take() else {
+            return false;
+        };
+        if tag.name.prefix.is_some() || tag.name.local.as_bytes() != local {
+            return false;
+        }
+        for attr in tag.attrs.iter().filter(|a| a.name.prefix.is_none()) {
+            let name = StringSlice {
+                ptr: attr.name.local.as_ptr(),
+                len: attr.name.local.len(),
+            };
+            let value = StringSlice {
+                ptr: attr.value.as_ptr(),
+                len: attr.value.len(),
+            };
+            unsafe { callback(ctx, name, value) };
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+// Keeps the first tag, if it starts the root element, and stops there.
+#[derive(Default)]
+struct RootTagSink {
+    root: RefCell<Option<xml5ever::tokenizer::Tag>>,
+    // Text before the root element: not a well-formed document. (The
+    // tokenizer ignores what the sink returns for text, so it can't stop.)
+    text_seen: Cell<bool>,
+}
+
+impl xml5ever::tokenizer::TokenSink for RootTagSink {
+    type Handle = ();
+
+    fn process_token(
+        &self,
+        token: xml5ever::tokenizer::Token,
+    ) -> xml5ever::tokenizer::ProcessResult<()> {
+        use xml5ever::tokenizer::{ProcessResult, TagKind, Token};
+        match token {
+            Token::Tag(tag) => {
+                if !self.text_seen.get()
+                    && matches!(tag.kind, TagKind::StartTag | TagKind::EmptyTag)
+                {
+                    *self.root.borrow_mut() = Some(tag);
+                }
+                // Script is the tokenizer's only way to stop before the input ends.
+                ProcessResult::Script(())
+            }
+            Token::Characters(text) => {
+                if !text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                    self.text_seen.set(true);
+                }
+                ProcessResult::Continue
+            }
+            _ => ProcessResult::Continue,
+        }
+    }
 }
 
 // A TreeSink that only keeps what the tree builder queries back: element
@@ -1002,13 +1205,17 @@ fn strip_doctype_internal_subset(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 // (`<root><a>text`) parses "cleanly". Browsers reject it. This sits between
 // the tokenizer and the tree builder, tracks tag nesting from the raw token
 // stream, and reports an error when EOF arrives with tags still open.
-struct UnclosedTagSink<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> {
+// It also preserves namespace declarations before binding discards them,
+// and collects character tokens while feeding a CDATA section.
+struct XmlTokenSink<'xml, H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> {
     tb: xml5ever::tree_builder::XmlTreeBuilder<H, S>,
     depth: Cell<u32>,
+    xml: &'xml xml::XmlState,
+    cdata: RefCell<Option<StrTendril>>,
 }
 
 impl<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> xml5ever::tokenizer::TokenSink
-    for UnclosedTagSink<H, S>
+    for XmlTokenSink<'_, H, S>
 {
     type Handle = H;
 
@@ -1017,14 +1224,25 @@ impl<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> xml5ever::tokeni
         token: xml5ever::tokenizer::Token,
     ) -> xml5ever::tokenizer::ProcessResult<H> {
         use xml5ever::tokenizer::{TagKind, Token};
+        if let Token::Characters(text) = &token {
+            if let Some(cdata) = self.cdata.borrow_mut().as_mut() {
+                cdata.push_tendril(text);
+                return xml5ever::tokenizer::ProcessResult::Continue;
+            }
+        }
         match &token {
-            Token::Tag(tag) => match tag.kind {
-                TagKind::StartTag => self.depth.set(self.depth.get() + 1),
-                TagKind::EndTag | TagKind::ShortTag => {
-                    self.depth.set(self.depth.get().saturating_sub(1))
+            Token::Tag(tag) => {
+                if matches!(tag.kind, TagKind::StartTag | TagKind::EmptyTag) {
+                    self.xml.preserve_namespaces(&tag.attrs);
                 }
-                TagKind::EmptyTag => {}
-            },
+                match tag.kind {
+                    TagKind::StartTag => self.depth.set(self.depth.get() + 1),
+                    TagKind::EndTag | TagKind::ShortTag => {
+                        self.depth.set(self.depth.get().saturating_sub(1))
+                    }
+                    TagKind::EmptyTag => {}
+                }
+            }
             Token::EndOfFile => {
                 if self.depth.get() > 0 {
                     self.tb
@@ -1077,20 +1295,33 @@ fn is_valid_xml_declaration(data: &str) -> bool {
 }
 
 // xml5ever::driver::XmlParser, minus the tree-builder-typed tokenizer so the
-// UnclosedTagSink can sit in between.
-struct XmlDocumentParser<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> {
-    tokenizer: xml5ever::tokenizer::XmlTokenizer<UnclosedTagSink<H, S>>,
+// XmlTokenSink can sit in between.
+struct XmlDocumentParser<'xml, H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> {
+    tokenizer: xml5ever::tokenizer::XmlTokenizer<XmlTokenSink<'xml, H, S>>,
     input_buffer: xml5ever::buffer_queue::BufferQueue,
+    text: StrTendril,
+}
+
+impl<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>> XmlDocumentParser<'_, H, S> {
+    fn feed(&self, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        self.input_buffer
+            .push_back(self.text.subtendril(start as u32, (end - start) as u32));
+        while let xml5ever::TokenizerResult::Script(_) = self.tokenizer.feed(&self.input_buffer) {}
+    }
 }
 
 impl<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>>
-    TendrilSink<html5ever::tendril::fmt::UTF8> for XmlDocumentParser<H, S>
+    TendrilSink<html5ever::tendril::fmt::UTF8> for XmlDocumentParser<'_, H, S>
 {
     type Output = ();
 
     fn process(&mut self, t: StrTendril) {
-        self.input_buffer.push_back(t);
-        while let xml5ever::TokenizerResult::Script(_) = self.tokenizer.feed(&self.input_buffer) {}
+        // Decode the complete document before locating CDATA boundaries: a
+        // UTF-8 decoder chunk can end in the middle of a markup delimiter.
+        self.text.push_tendril(&t);
     }
 
     fn error(&mut self, desc: std::borrow::Cow<'static, str>) {
@@ -1098,6 +1329,38 @@ impl<H: Clone, S: xml5ever::tree_builder::TreeSink<Handle = H>>
     }
 
     fn finish(self) -> () {
+        use xml5ever::tokenizer::{Token, TokenSink};
+
+        // xml5ever discards a BOM at the start of every feed, so handle it
+        // once here and preserve U+FEFF after a CDATA section.
+        let mut offset = if self.text.starts_with('\u{FEFF}') {
+            3
+        } else {
+            0
+        };
+        while let Some((content_start, end)) = xml::next_cdata(&self.text, offset) {
+            // The tokenizer can keep a preceding character reference pending
+            // until it sees '<'. Flush it before collecting the section.
+            self.feed(offset, content_start);
+            let sink = &self.tokenizer.sink;
+            sink.cdata.replace(Some(StrTendril::new()));
+            self.feed(content_start, end);
+            let data = sink.cdata.take().unwrap();
+            if sink.depth.get() == 0 {
+                sink.tb.sink.parse_error(std::borrow::Cow::Borrowed(
+                    "CDATA outside the document element",
+                ));
+            } else {
+                // TreeSink has no CDATA hook. Reuse the tree builder's comment
+                // insertion to reach the current parent, but create a CDATA
+                // node in our sink. This also preserves empty sections.
+                sink.xml.creating_cdata.set(true);
+                sink.tb.process_token(Token::Comment(data));
+                sink.xml.creating_cdata.set(false);
+            }
+            offset = end;
+        }
+        self.feed(offset, self.text.len());
         self.tokenizer.end();
     }
 }

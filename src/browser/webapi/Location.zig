@@ -20,38 +20,39 @@ const std = @import("std");
 const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const URL = @import("URL.zig");
 const U = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
+const NavigationKind = @import("navigation/root.zig").NavigationKind;
 
 const Location = @This();
 
 _url: *URL,
-_frame: *Frame,
+_frame: js.FrameHandle,
 _rc: lp.RC = .{},
 
 pub fn init(raw_url: []const u8, frame: *Frame) !*Location {
     const url = try URL.init(raw_url, null, &frame.js.execution);
     url.acquireRef();
-    errdefer url.releaseRef(frame.page);
+    errdefer url.releaseRef(frame.page_group);
 
     return frame._factory.create(Location{
         ._url = url,
-        ._frame = frame,
+        ._frame = frame.handle(),
     });
 }
 
-pub fn deinit(self: *const Location, page: *Page) void {
-    self._url.releaseRef(page);
+pub fn deinit(self: *const Location, group: *PageGroup) void {
+    self._url.releaseRef(group);
 }
 
 pub fn acquireRef(self: *Location) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *Location, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Location, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn getPathname(self: *const Location) []const u8 {
@@ -86,26 +87,34 @@ pub fn getHash(self: *const Location) []const u8 {
     return self._url.getHash();
 }
 
+pub fn historyHandling(target: *const Frame) NavigationKind {
+    if (target.isCompletelyLoaded()) {
+        return .{ .push = null };
+    }
+    // if the document isn't completely loaded, a navigation replaces its entry.
+    return .{ .replace = null };
+}
+
 pub fn setPathname(self: *const Location, pathname: []const u8, frame: *Frame) !void {
-    const target = self._frame;
+    const target = self._frame.get() orelse return;
     const new_url = try U.setPathname(target.url, pathname, frame.call_arena);
     return target.scheduleNavigation(new_url, .{
         .reason = .script,
-        .kind = .{ .push = null },
+        .kind = historyHandling(target),
     }, .{ .script = target });
 }
 
 fn setSearch(self: *const Location, search: []const u8, frame: *Frame) !void {
-    const target = self._frame;
+    const target = self._frame.get() orelse return;
     const new_url = try U.setSearch(target.url, search, frame.call_arena);
     return target.scheduleNavigation(new_url, .{
         .reason = .script,
-        .kind = .{ .push = null },
+        .kind = historyHandling(target),
     }, .{ .script = target });
 }
 
 fn setHash(self: *const Location, hash: []const u8, frame: *Frame) !void {
-    const target = self._frame;
+    const target = self._frame.get() orelse return;
     const old_url = target.url;
     const base_end = std.mem.findScalar(u8, old_url, '#') orelse old_url.len;
     // Includes the leading '#'; empty when the URL has no fragment.
@@ -136,7 +145,7 @@ fn setHash(self: *const Location, hash: []const u8, frame: *Frame) !void {
 
     return target.scheduleNavigation(target_url, .{
         .reason = .script,
-        .kind = .{ .replace = null },
+        .kind = historyHandling(target),
     }, .{ .script = target });
 }
 
@@ -145,26 +154,28 @@ fn setHash(self: *const Location, hash: []const u8, frame: *Frame) !void {
 // document when a script navigates another same-origin window, as in
 // iframe.contentWindow.location.href = "page.html". V8 only exposes the
 // incumbent context, which is the entry one for a call made by a script.
-fn parseFromCaller(self: *const Location, url: [:0]const u8, frame: *Frame) ![]const u8 {
-    const caller = frame.js.getIncumbent();
-    if (caller == self._frame) {
+fn parseFromCaller(target: *const Frame, url: [:0]const u8, frame: *Frame) !?[]const u8 {
+    const caller = frame.js.getIncumbent() orelse return null;
+    if (caller == target) {
         return url;
     }
-    return U.resolve(frame.call_arena, caller.navigationBase(), url, .{ .encoding = caller.charset });
+    return try U.resolve(frame.call_arena, caller.navigationBase(), url, .{ .encoding = caller.charset });
 }
 
 pub fn assign(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
-    const target_url = try self.parseFromCaller(url, frame);
-    return self._frame.scheduleNavigation(target_url, .{ .reason = .script, .kind = .{ .push = null } }, .{ .script = self._frame });
+    const target = self._frame.get() orelse return;
+    const target_url = try parseFromCaller(target, url, frame) orelse return;
+    return target.scheduleNavigation(target_url, .{ .reason = .script, .kind = historyHandling(target) }, .{ .script = target });
 }
 
 pub fn replace(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
-    const target_url = try self.parseFromCaller(url, frame);
-    return self._frame.scheduleNavigation(target_url, .{ .reason = .script, .kind = .{ .replace = null } }, .{ .script = self._frame });
+    const target = self._frame.get() orelse return;
+    const target_url = try parseFromCaller(target, url, frame) orelse return;
+    return target.scheduleNavigation(target_url, .{ .reason = .script, .kind = .{ .replace = null } }, .{ .script = target });
 }
 
 pub fn reload(self: *const Location) !void {
-    const target = self._frame;
+    const target = self._frame.get() orelse return;
     return target.scheduleNavigation(target.url, .{ .reason = .script, .kind = .reload }, .{ .script = target });
 }
 
@@ -180,21 +191,21 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const toString = bridge.function(Location.toString, .{});
-    pub const href = bridge.accessor(Location.toString, setHref, .{});
+    pub const toString = bridge.function(Location.toString, .{ .unforgeable = true });
+    pub const href = bridge.accessor(Location.toString, setHref, .{ .unforgeable = true, .deletable = false });
     fn setHref(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
         return self.assign(url, frame);
     }
 
-    pub const search = bridge.accessor(Location.getSearch, Location.setSearch, .{});
-    pub const hash = bridge.accessor(Location.getHash, Location.setHash, .{});
-    pub const pathname = bridge.accessor(Location.getPathname, Location.setPathname, .{});
-    pub const hostname = bridge.accessor(Location.getHostname, null, .{});
-    pub const host = bridge.accessor(Location.getHost, null, .{});
-    pub const port = bridge.accessor(Location.getPort, null, .{});
-    pub const origin = bridge.accessor(Location.getOrigin, null, .{});
-    pub const protocol = bridge.accessor(Location.getProtocol, null, .{});
-    pub const assign = bridge.function(Location.assign, .{});
-    pub const replace = bridge.function(Location.replace, .{});
-    pub const reload = bridge.function(Location.reload, .{});
+    pub const search = bridge.accessor(Location.getSearch, Location.setSearch, .{ .unforgeable = true, .deletable = false });
+    pub const hash = bridge.accessor(Location.getHash, Location.setHash, .{ .unforgeable = true, .deletable = false });
+    pub const pathname = bridge.accessor(Location.getPathname, Location.setPathname, .{ .unforgeable = true, .deletable = false });
+    pub const hostname = bridge.accessor(Location.getHostname, null, .{ .unforgeable = true, .deletable = false });
+    pub const host = bridge.accessor(Location.getHost, null, .{ .unforgeable = true, .deletable = false });
+    pub const port = bridge.accessor(Location.getPort, null, .{ .unforgeable = true, .deletable = false });
+    pub const origin = bridge.accessor(Location.getOrigin, null, .{ .unforgeable = true, .deletable = false });
+    pub const protocol = bridge.accessor(Location.getProtocol, null, .{ .unforgeable = true, .deletable = false });
+    pub const assign = bridge.function(Location.assign, .{ .unforgeable = true });
+    pub const replace = bridge.function(Location.replace, .{ .unforgeable = true });
+    pub const reload = bridge.function(Location.reload, .{ .unforgeable = true });
 };

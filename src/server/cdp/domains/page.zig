@@ -22,12 +22,13 @@ const lp = @import("lightpanda");
 
 const id = @import("../id.zig");
 const CDP = @import("../CDP.zig");
-const target = @import("target.zig");
+const target_domain = @import("target.zig");
 const network = @import("network.zig");
 
 const js = @import("../../../browser/js/js.zig");
 const URL = @import("../../../browser/URL.zig");
 const Frame = @import("../../../browser/Frame.zig");
+const History = @import("../../../browser/webapi/History.zig");
 const referrer = @import("../../../browser/referrer.zig");
 const Notification = @import("../../../Notification.zig");
 
@@ -56,14 +57,12 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         setBypassCSP,
         bringToFront,
         setInterceptFileChooserDialog,
+        setDocumentContent,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .enable, .disable => {
-            const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-            try bc.pageEnable(cmd.input.session_id, action == .enable);
-            return cmd.sendResult(null, .{});
-        },
+        .enable => return pageEnable(cmd, true),
+        .disable => return pageEnable(cmd, false),
         .getFrameTree => return getFrameTree(cmd),
         .getNavigationHistory => return getNavigationHistory(cmd),
         .setLifecycleEventsEnabled => return setLifecycleEventsEnabled(cmd),
@@ -79,10 +78,26 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .printToPDF => return printToPDF(cmd),
         .getLayoutMetrics => return getLayoutMetrics(cmd),
         .handleJavaScriptDialog => return handleJavaScriptDialog(cmd),
-        // CSP isn't enforced, there is a single page, and no file chooser
-        // ever opens: each of these already holds.
-        .setBypassCSP, .bringToFront, .setInterceptFileChooserDialog => return cmd.sendResult(null, .{}),
+        .setDocumentContent => return setDocumentContent(cmd),
+        .setInterceptFileChooserDialog => return setInterceptFileChooserDialog(cmd),
+        // CSP isn't enforced, and headless pages are all in front: each of
+        // these already holds.
+        .setBypassCSP, .bringToFront => return cmd.sendResult(null, .{}),
     }
+}
+
+// Historically, we always treated this as enabled. With `--experimental-features
+// sharedbrowser`  that changes a little. The first page still gets this by
+// default. But guest sessions have to opt-in.
+fn pageEnable(cmd: *CDP.Command, enabled: bool) !void {
+    if (cmd.routing_session_id) |session_id| {
+        if (cmd.browser_context) |bc| {
+            if (bc.attached_sessions.get(session_id)) |attached| {
+                attached.page_enabled = enabled;
+            }
+        }
+    }
+    return cmd.sendResult(null, .{});
 }
 
 fn getFrameTree(cmd: *CDP.Command) !void {
@@ -99,14 +114,14 @@ fn getFrameTree(cmd: *CDP.Command) !void {
             },
         },
     };
-    const bc = cmd.browser_context orelse return cmd.sendResult(startup, .{});
-    if (bc.target_id == null) {
+    const target = cmd.target() catch return cmd.sendResult(startup, .{});
+    if (target.target_id == null) {
         return cmd.sendResult(startup, .{});
     }
-    const frame = bc.mainFrame() orelse return cmd.sendResult(startup, .{});
+    const frame = target.mainFrame() orelse return cmd.sendResult(startup, .{});
 
     return cmd.sendResult(.{
-        .frameTree = FrameTreeWriter{ .bc = bc, .frame = frame },
+        .frameTree = FrameTreeWriter{ .target = target, .frame = frame },
     }, .{});
 }
 
@@ -115,21 +130,21 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
         enabled: bool,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
     if (params.enabled == false) {
-        try bc.lifecycleEventsEnable(cmd.input.session_id, false);
+        target.lifecycleEventsDisable(cmd.attachedSession());
         return cmd.sendResult(null, .{});
     }
 
     // Enable lifecycle events.
-    try bc.lifecycleEventsEnable(cmd.input.session_id, true);
+    try target.lifecycleEventsEnable(cmd.attachedSession());
 
     // Replay current lifecycle state only to the channel enabling it.
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
     switch (frame._load_state) {
-        .load, .parsing => {
+        .parsing, .interactive, .load => {
             // The page is in progress, events will be dispatch later.
             return cmd.sendResult(null, .{});
         },
@@ -140,8 +155,8 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
             const loader_id = &id.toLoaderId(frame._loader_id);
 
             const now = lp.datetime.timestamp(.boot);
-            try sendCommandLifecycle(cmd, "DOMContentLoaded", now, frame_id, loader_id);
-            try sendCommandLifecycle(cmd, "load", now, frame_id, loader_id);
+            try sendCommandLifecycle(cmd, target, "DOMContentLoaded", now, frame_id, loader_id);
+            try sendCommandLifecycle(cmd, target, "load", now, frame_id, loader_id);
 
             // Dispatch network events only for complete page, ie. w/ real nav
             // done.
@@ -151,10 +166,13 @@ fn setLifecycleEventsEnabled(cmd: *CDP.Command) !void {
                 const http_buffered = http_client.dispatch_count;
                 const total_network_activity = http_active + http_buffered + http_client.intercepted;
                 if (frame._notified_network_almost_idle.check(total_network_activity <= 2)) {
-                    try sendCommandLifecycle(cmd, "networkAlmostIdle", now, frame_id, loader_id);
+                    try sendCommandLifecycle(cmd, target, "networkAlmostIdle", now, frame_id, loader_id);
                 }
                 if (frame._notified_network_idle.check(total_network_activity == 0)) {
-                    try sendCommandLifecycle(cmd, "networkIdle", now, frame_id, loader_id);
+                    try sendCommandLifecycle(cmd, target, "networkIdle", now, frame_id, loader_id);
+                }
+                if (frame.checkSettled()) {
+                    try sendCommandLifecycle(cmd, target, "settled", now, frame_id, loader_id);
                 }
             }
         },
@@ -171,22 +189,23 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
         runImmediately: bool = false,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
+    const arena = target.arena.allocator();
 
     // A worldName registers the world itself.
     var world_name: ?[]const u8 = null;
     if (params.worldName) |name| {
         if (name.len > 0) {
-            _ = try bc.createIsolatedWorld(name, true);
-            world_name = try bc.arena.dupe(u8, name);
+            _ = try target.createIsolatedWorld(name, true);
+            world_name = try arena.dupe(u8, name);
         }
     }
 
-    const script_id = bc.next_script_id;
-    bc.next_script_id += 1;
+    const script_id = target.next_script_id;
+    target.next_script_id += 1;
 
-    const source_dupe = try bc.arena.dupe(u8, params.source);
-    try bc.scripts_on_new_document.append(bc.arena, .{
+    const source_dupe = try arena.dupe(u8, params.source);
+    try target.scripts_on_new_document.append(arena, .{
         .identifier = script_id,
         .source = source_dupe,
         .world_name = world_name,
@@ -194,9 +213,9 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
 
     // runImmediately: also evaluate in the current document, in the requested world.
     if (params.runImmediately) {
-        if (bc.mainFrame()) |frame| {
+        if (target.mainFrame()) |frame| {
             const js_context = if (world_name) |name| blk: {
-                const world = bc.findIsolatedWorld(name) orelse break :blk null;
+                const world = target.findIsolatedWorld(name) orelse break :blk null;
                 break :blk world.contextFor(frame);
             } else frame.js;
             if (js_context) |context| {
@@ -228,14 +247,14 @@ fn removeScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
         identifier: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
     const target_id = std.fmt.parseInt(u32, params.identifier, 10) catch
         return cmd.sendResult(null, .{});
 
-    for (bc.scripts_on_new_document.items, 0..) |script, i| {
+    for (target.scripts_on_new_document.items, 0..) |script, i| {
         if (script.identifier == target_id) {
-            _ = bc.scripts_on_new_document.orderedRemove(i);
+            _ = target.scripts_on_new_document.orderedRemove(i);
             break;
         }
     }
@@ -243,17 +262,17 @@ fn removeScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
 }
 
 fn close(cmd: *CDP.Command) !void {
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
-    if (bc.target_id == null) {
+    if (target.target_id == null) {
         return error.TargetNotLoaded;
     }
 
     // can't be null if we have a target_id
-    lp.assert(bc.session.hasPage(), "CDP.frame.close null frame", .{});
+    lp.assert(target.session.hasPage(), "CDP.frame.close null frame", .{});
 
     try cmd.sendResult(null, .{});
-    try bc.closeTarget();
+    try target.bc.closeTarget(target);
 }
 
 fn createIsolatedWorld(cmd: *CDP.Command) !void {
@@ -267,18 +286,18 @@ fn createIsolatedWorld(cmd: *CDP.Command) !void {
         // When grantUniveralAccess == false and the client attempts to resolve
         // or otherwise access a DOM or other JS Object from another context that should fail.
     }
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
     const frame_id = try id.parseFrameId(params.frameId);
-    const frame = bc.session.findFrameByFrameId(frame_id) orelse {
+    const frame = target.findFrame(frame_id) orelse {
         return cmd.sendError(-32000, "Frame with the given id does not belong to the target.", .{});
     };
 
-    const gop = try bc.createIsolatedWorld(params.worldName, params.grantUniveralAccess);
+    const gop = try target.createIsolatedWorld(params.worldName, params.grantUniveralAccess);
     const world = gop.world;
 
     errdefer if (gop.found_existing == false) {
-        bc.removeIsolatedWorld(world);
+        target.removeIsolatedWorld(world);
     };
 
     // Seed before creating: frameNavigated only rebuilds contexts for frames
@@ -286,20 +305,20 @@ fn createIsolatedWorld(cmd: *CDP.Command) !void {
     try world.seed(frame._frame_id);
 
     // use the existing world context for a frame if we have it, else create one
-    const js_context = world.contextFor(frame) orelse try createIsolatedWorldContext(cmd.arena, bc, world, frame, null);
+    const js_context = world.contextFor(frame) orelse try createIsolatedWorldContext(cmd.arena, target, world, frame, null);
 
     var ls: js.Local.Scope = undefined;
     js_context.localScope(&ls);
     defer ls.deinit();
-    const context_id = bc.inspector().getContextId(&ls.local);
+    const context_id = target.bc.inspector().getContextId(&ls.local);
     return cmd.sendResult(.{ .executionContextId = context_id }, .{});
 }
 
 // Creates `world`'s context for `frame` and registers it with the inspector
-fn createIsolatedWorldContext(arena: Allocator, bc: *CDP.BrowserContext, world: *CDP.IsolatedWorld, frame: *Frame, loader_id: ?[]const u8) !*js.Context {
+fn createIsolatedWorldContext(arena: Allocator, target: *CDP.Target, world: *CDP.IsolatedWorld, frame: *Frame, loader_id: ?[]const u8) !*js.Context {
     const js_context = try world.createContext(frame);
     errdefer world.removeContext(frame);
-    try registerIsolatedWorldContext(arena, bc, world, js_context, frame, loader_id);
+    try registerIsolatedWorldContext(arena, target, world, js_context, frame, loader_id);
     return js_context;
 }
 
@@ -311,7 +330,7 @@ fn createIsolatedWorldContext(arena: Allocator, bc: *CDP.BrowserContext, world: 
 // Not the end of the world since it's bound to a single about:blank -> navigate
 // and necessary since we call executionContextsCleared which tells the client
 // the old id is invalid
-fn registerIsolatedWorldContext(arena: Allocator, bc: *CDP.BrowserContext, world: *CDP.IsolatedWorld, js_context: *js.Context, frame: *const Frame, loader_id: ?[]const u8) !void {
+fn registerIsolatedWorldContext(arena: Allocator, target: *CDP.Target, world: *CDP.IsolatedWorld, js_context: *js.Context, frame: *const Frame, loader_id: ?[]const u8) !void {
     const frame_id = &id.toFrameId(frame._frame_id);
     const aux_data = if (loader_id) |lid|
         try arena.print("{{\"isDefault\":false,\"type\":\"isolated\",\"frameId\":\"{s}\",\"loaderId\":\"{s}\"}}", .{ frame_id, lid })
@@ -322,7 +341,8 @@ fn registerIsolatedWorldContext(arena: Allocator, bc: *CDP.BrowserContext, world
     js_context.localScope(&ls);
     defer ls.deinit();
 
-    bc.inspector().contextCreated(
+    try target.bc.inspector().contextCreated(
+        target.group_id,
         &ls.local,
         world.name,
         frame.origin orelse "",
@@ -346,31 +366,43 @@ fn navigate(cmd: *CDP.Command) !void {
     else
         .default;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
     // didn't create?
-    // const target_id = bc.target_id orelse return error.TargetIdNotLoaded;
+    // const target_id = target.target_id orelse return error.TargetIdNotLoaded;
 
     // didn't attach?
-    if (bc.session_id == null) {
+    if (target.session_id == null) {
         return error.SessionIdNotLoaded;
     }
 
-    const session = bc.session;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const session = target.session;
+    const frame = try rootFrameToNavigate(target);
 
     const encoded_url = try URL.resolveNavigation(frame.call_arena, params.url, .{});
 
     const opts: Frame.NavigateOpts = .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
-        .cdp_session_id = try navigationSession(bc, cmd),
+        .cdp_session_id = try navigationSession(target, cmd),
         .kind = .{ .push = null },
         .referer = if (params.referrer) |source| try referrer.compute(frame.call_arena, policy, source, encoded_url) else null,
         .referrer_policy = policy,
     };
 
-    if (canNavigateInPlace(bc, frame)) {
+    // A URL that only changes the fragment of the current document is a
+    // same-document navigation: Chrome scrolls to the fragment instead of
+    // reloading, reports Page.navigatedWithinDocument and answers without a
+    // loaderId, which Puppeteer and Playwright read as "no new document".
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    if (std.mem.findScalar(u8, encoded_url, '#') != null and URL.eqlDocument(frame.url, encoded_url)) {
+        var fragment_opts = opts;
+        fragment_opts.cdp_id = null;
+        try frame.scheduleNavigation(encoded_url, fragment_opts, .{ .script = null });
+        return cmd.sendResult(.{ .frameId = &id.toFrameId(frame._frame_id) }, .{});
+    }
+
+    if (canNavigateInPlace(target, frame)) {
         return frame.navigate(encoded_url, opts);
     }
     try session.initiateRootNavigation(frame._frame_id, encoded_url, opts);
@@ -388,17 +420,55 @@ const cdp_referrer_policies = std.StaticStringMap(referrer.Policy).initComptime(
 });
 
 fn stopLoading(cmd: *CDP.Command) !void {
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
-    bc.session.stopLoading(frame._frame_id);
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    target.session.stopLoading(frame._frame_id);
     return cmd.sendResult(null, .{});
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setDocumentContent
+// Puppeteer's page.setContent() sends this. Blink answers it with
+// Document::SetContent: open() the document, write the markup, close().
+fn setDocumentContent(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        frameId: []const u8,
+        html: []const u8,
+    })) orelse return error.InvalidParams;
+
+    const target = try cmd.target();
+    const frame_id = try id.parseFrameId(params.frameId);
+    const frame = target.findFrame(frame_id) orelse {
+        return cmd.sendError(-32000, "No frame for given id found", .{});
+    };
+
+    // open() is a no-op while the frame's own parser is running, which would
+    // leave the document untouched and still report success. Blink aborts the
+    // load instead; until we do too, say so.
+    if (frame._load_state == .parsing) {
+        return cmd.sendError(-32000, "Document is still loading", .{});
+    }
+
+    const doc = frame.document;
+    _ = try doc.open(frame);
+    try doc.write(.init(&.{params.html}), frame);
+    try doc.close(frame);
+    return cmd.sendResult(null, .{});
+}
+
+// The page's root frame, for a navigation.
+fn rootFrameToNavigate(target: *const CDP.Target) !*Frame {
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    if (frame.window._closed) {
+        return error.TargetClosed;
+    }
+    return frame;
 }
 
 // Fast path that allows using the initial about:blank Frame as-is. Only safe
 // when the frame is still waiting for a navigate AND no JS has been run in the
 // instance (for about:blank, that's only possible via an Runtime.* call)
-fn canNavigateInPlace(bc: *const CDP.BrowserContext, frame: *const Frame) bool {
-    return frame._load_state == .waiting and !bc.main_world_touched;
+fn canNavigateInPlace(target: *const CDP.Target, frame: *const Frame) bool {
+    return frame._load_state == .waiting and !target.main_world_touched;
 }
 
 fn doReload(cmd: *CDP.Command) !void {
@@ -407,14 +477,14 @@ fn doReload(cmd: *CDP.Command) !void {
         scriptToEvaluateOnLoad: ?[]const u8 = null,
     });
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
-    if (bc.session_id == null) {
+    if (target.session_id == null) {
         return error.SessionIdNotLoaded;
     }
 
-    const session = bc.session;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const session = target.session;
+    const frame = try rootFrameToNavigate(target);
 
     // Capture URL plus the prior navigation's method/body/header before
     // we free the old frame's arena. Replaying the same HTTP
@@ -433,7 +503,7 @@ fn doReload(cmd: *CDP.Command) !void {
     try session.initiateRootNavigation(frame._frame_id, reload_url, .{
         .reason = .address_bar,
         .cdp_id = cmd.input.id,
-        .cdp_session_id = try navigationSession(bc, cmd),
+        .cdp_session_id = try navigationSession(target, cmd),
         .kind = .reload,
         .force = if (params) |p| p.ignoreCache orelse false else false,
         .method = if (prev_nav) |p| p.method else .GET,
@@ -451,13 +521,13 @@ const NavigationEntry = struct {
 };
 
 fn getNavigationHistory(cmd: *CDP.Command) !void {
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    if (bc.session_id == null) {
+    const target = try cmd.target();
+    if (target.session_id == null) {
         return error.SessionIdNotLoaded;
     }
 
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
-    const nav = bc.session.navigationFor(frame);
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    const nav = target.session.navigationFor(frame);
     const entries_in = nav._entries.items;
 
     const entries_out = try cmd.arena.alloc(NavigationEntry, entries_in.len);
@@ -486,13 +556,13 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
         entryId: i64,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    if (bc.session_id == null) {
+    const target = try cmd.target();
+    if (target.session_id == null) {
         return error.SessionIdNotLoaded;
     }
 
-    const session = bc.session;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const session = target.session;
+    const frame = try rootFrameToNavigate(target);
     const nav = session.navigationFor(frame);
 
     var target_index: ?usize = null;
@@ -509,14 +579,29 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
     const idx = target_index orelse return error.InvalidParams;
     const url = target_url orelse return error.InvalidParams;
 
+    // An entry of the current document (pushState, fragment) is restored in
+    // place, as history.back() does: same document, popstate, no reload.
+    if (nav._entries.items[idx].sameDocument(frame)) {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+
+        var caller: js.Caller = undefined;
+        caller.initWithContext(frame.js, ls.local.handle);
+        defer caller.deinit();
+
+        try History.traverse(idx, frame);
+        return cmd.sendResult(null, .{});
+    }
+
     const opts = Frame.NavigateOpts{
         .reason = .history,
         .cdp_id = cmd.input.id,
-        .cdp_session_id = try navigationSession(bc, cmd),
+        .cdp_session_id = try navigationSession(target, cmd),
         .kind = .{ .traverse = idx },
     };
 
-    if (canNavigateInPlace(bc, frame)) {
+    if (canNavigateInPlace(target, frame)) {
         return frame.navigate(url, opts);
     }
 
@@ -524,39 +609,40 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
 }
 
 // Use the attached session's arena-owned id, not the command input buffer.
-fn navigationSession(bc: *CDP.BrowserContext, cmd: *const CDP.Command) ![]const u8 {
-    const session_id = cmd.input.session_id orelse bc.session_id orelse return error.SessionIdNotLoaded;
-    const attached = bc.attached_sessions.get(session_id) orelse return error.SessionNotAttached;
+fn navigationSession(target: *CDP.Target, cmd: *const CDP.Command) ![]const u8 {
+    const session_id = cmd.routing_session_id orelse target.session_id orelse return error.SessionIdNotLoaded;
+    const attached = target.bc.attached_sessions.get(session_id) orelse return error.SessionNotAttached;
     return attached.id;
 }
 
-fn navigationReply(bc: *CDP.BrowserContext, opts: Frame.NavigatedOpts, result: anytype) !void {
+fn navigationReply(target: *CDP.Target, opts: Frame.NavigatedOpts, result: anytype) !void {
     const input_id = opts.cdp_id orelse return;
-    const session_id = opts.cdp_session_id orelse bc.session_id orelse return;
+    const session_id = opts.cdp_session_id orelse target.session_id orelse return;
     // A late response belongs to its departed sender, never its replacement.
-    if (!bc.attached_sessions.contains(session_id)) return;
-    try bc.cdp.sendJSON(.{ .id = input_id, .result = result, .sessionId = session_id }, .{});
+    if (!target.bc.attached_sessions.contains(session_id)) return;
+    try target.cdp.sendJSON(.{ .id = input_id, .result = result, .sessionId = session_id }, .{ .session_id = session_id });
 }
 
-pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNavigate) !void {
+pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNavigate) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
-    const session_id = bc.session_id orelse return;
+    if (target.session_id == null) {
+        return;
+    }
 
     // Child-frame navigations must not invalidate node IDs owned by other
     // frames. A pending root keeps its old page addressable until frameRemove;
     // other root navigations can clear the registry immediately.
     if (!event.is_pending_root) {
-        const root_frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+        const root_frame = target.mainFrame() orelse return error.FrameNotLoaded;
         if (event.frame_id == root_frame._frame_id) {
-            bc.reset();
+            target.reset();
         }
     }
 
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    var cdp = bc.cdp;
     const reason_: ?[]const u8 = switch (event.opts.reason) {
         .anchor => "anchorClick",
         .script, .history, .navigation => "scriptInitiated",
@@ -570,42 +656,42 @@ pub fn frameNavigate(bc: *CDP.BrowserContext, event: *const Notification.FrameNa
     };
     if (reason_) |reason| {
         if (event.opts.reason != .initialFrameNavigation) {
-            try cdp.sendTargetEvent("Page.frameScheduledNavigation", .{
+            try sendPageEvent(target, "Page.frameScheduledNavigation", .{
                 .frameId = frame_id,
                 .delay = 0,
                 .reason = reason,
                 .url = event.url,
-            }, .{ .session_id = session_id });
+            });
         }
-        try cdp.sendTargetEvent("Page.frameRequestedNavigation", .{
+        try sendPageEvent(target, "Page.frameRequestedNavigation", .{
             .frameId = frame_id,
             .reason = reason,
             .url = event.url,
             .disposition = "currentTab",
-        }, .{ .session_id = session_id });
+        });
     }
 
     // frameStartedNavigating event
-    try cdp.sendTargetEvent("Page.frameStartedNavigating", .{
+    try sendPageEvent(target, "Page.frameStartedNavigating", .{
         .frameId = frame_id,
         .url = event.url,
         .loaderId = loader_id,
         .navigationType = "differentDocument",
-    }, .{ .session_id = session_id });
+    });
 
     // frameStartedLoading event
-    try cdp.sendTargetEvent("Page.frameStartedLoading", .{
+    try sendPageEvent(target, "Page.frameStartedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
-pub fn frameRemove(bc: *CDP.BrowserContext) void {
+pub fn frameRemove(target: *CDP.Target) void {
     // Clear all remote object mappings to prevent stale objectIds from being used
     // after the context is destroy
-    bc.inspector().resetContextGroup();
+    target.bc.inspector().resetContextGroup(target.group_id);
 
     // The main frame is going to be removed, we need to remove contexts from other worlds first.
-    for (bc.isolated_worlds.items) |isolated_world| {
+    for (target.isolated_worlds.items) |isolated_world| {
         isolated_world.removeAllContexts();
     }
 
@@ -614,27 +700,23 @@ pub fn frameRemove(bc: *CDP.BrowserContext) void {
     // root commits this is the only reset, because frameNavigate set
     // is_pending_root=true and deliberately skipped its own reset so the
     // OLD page's nodes stayed addressable during the in-flight HTTP. For
-    // synthetic / non-pending navs frameNavigate also calls bc.reset()
+    // synthetic / non-pending navs frameNavigate also calls target.reset()
     // (via the !is_pending_root branch); the two are redundant but harmless.
-    bc.reset();
+    target.reset();
 }
 
-pub fn frameCreated(bc: *CDP.BrowserContext, frame: *Frame) !void {
-    // Record a handle to the new page so the context can resolve its live
-    // page/frame (mainFrame / mainPage) without a session-wide "current" shim.
-    bc.page_handle = .{ .session = bc.session, .frame_id = frame._frame_id };
-
+pub fn frameCreated(target: *CDP.Target) !void {
     // Detect "in commit" mode: Session.commitPendingPage dispatches frame_
     // created BEFORE clearing `replaces` (deliberate ordering — see
     // Session.commitPendingPage), so the replacement still reports as in-flight.
     // The captured_response for the request we just committed was inserted by
-    // onHttpResponseHeadersDone moments ago and lives in cdp.frame_arena;
-    // resetting either would lose it.
-    const in_commit = bc.inCommit();
+    // onHttpResponseHeadersDone moments ago and lives in the target's
+    // frame_arena; resetting either would lose it.
+    const in_commit = target.inCommit();
 
     if (!in_commit) {
-        _ = bc.cdp.frame_arena.reset(.{ .retain_with_limit = 1024 * 512 });
-        bc.main_world_touched = false;
+        _ = target.frame_arena.reset(.{ .retain_with_limit = 1024 * 512 });
+        target.main_world_touched = false;
     }
 
     if (in_commit == false) {
@@ -642,8 +724,8 @@ pub fn frameCreated(bc: *CDP.BrowserContext, frame: *Frame) !void {
         // terms, this is called a "renderer" and the cache-duration can be
         // controlled via Network.configureDurableMessages (which we don't
         // support).
-        bc.captured_requests = .empty;
-        bc.clearCapturedResponses();
+        target.captured_requests = .empty;
+        target.clearCapturedResponses();
     }
 }
 
@@ -652,8 +734,8 @@ pub fn frameCreated(bc: *CDP.BrowserContext, frame: *Frame) !void {
 // command that initiated it is still awaiting its response. Answer it with
 // an errorText (Chrome semantics: "present if and only if navigation has
 // failed") so the client isn't left waiting on the command id forever.
-pub fn frameNavigateFailed(bc: *CDP.BrowserContext, event: *const Notification.FrameNavigateFailed) !void {
-    try navigationReply(bc, event.opts, .{
+pub fn frameNavigateFailed(target: *CDP.Target, event: *const Notification.FrameNavigateFailed) !void {
+    try navigationReply(target, event.opts, .{
         .frameId = &id.toFrameId(event.frame_id),
         .loaderId = &id.toLoaderId(event.loader_id),
         .errorText = network.errorText(event.err),
@@ -661,65 +743,61 @@ pub fn frameNavigateFailed(bc: *CDP.BrowserContext, event: *const Notification.F
 }
 
 // Fired from Frame.deinit while the frame's JS is still alive.
-pub fn frameDestroyed(bc: *CDP.BrowserContext, frame: *const Frame) void {
-    for (bc.isolated_worlds.items) |isolated_world| {
+pub fn frameDestroyed(target: *CDP.Target, frame: *const Frame) void {
+    for (target.isolated_worlds.items) |isolated_world| {
         isolated_world.removeContext(frame);
     }
 }
 
-pub fn frameChildFrameCreated(bc: *CDP.BrowserContext, event: *const Notification.FrameChildFrameCreated) !void {
-    const session_id = bc.session_id orelse return;
+pub fn frameChildFrameCreated(target: *CDP.Target, event: *const Notification.FrameChildFrameCreated) !void {
+    if (target.session_id == null) {
+        return;
+    }
 
-    const cdp = bc.cdp;
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendTargetEvent("Page.frameAttached", .{
+    try sendPageEvent(target, "Page.frameAttached", .{
         .frameId = frame_id,
         .parentFrameId = &id.toFrameId(event.parent_id),
-    }, .{ .session_id = session_id });
+    });
 
-    if (bc.page_life_cycle_events) {
-        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
-            .name = "init",
-            .frameId = frame_id,
-            .loaderId = &id.toLoaderId(event.loader_id),
-            .timestamp = event.timestamp,
-        }, .{ .session_id = session_id });
+    if (target.page_life_cycle_events) {
+        try sendPageLifecycle(target, "init", event.timestamp, frame_id, &id.toLoaderId(event.loader_id));
     }
 }
 
-pub fn frameChildFrameDetached(bc: *CDP.BrowserContext, event: *const Notification.FrameChildFrameDetached) !void {
-    const session_id = bc.session_id orelse return;
-    try bc.cdp.sendTargetEvent("Page.frameDetached", .{
+pub fn frameChildFrameDetached(target: *CDP.Target, event: *const Notification.FrameChildFrameDetached) !void {
+    if (target.session_id == null) {
+        return;
+    }
+    try sendPageEvent(target, "Page.frameDetached", .{
         .frameId = &id.toFrameId(event.frame_id),
         .reason = "remove",
-    }, .{ .session_id = session_id });
+    });
 }
 
-pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const Notification.FrameNavigated) !void {
+pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notification.FrameNavigated) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
-    const session_id = bc.session_id orelse return;
+    const session_id = target.session_id orelse return;
 
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    var cdp = bc.cdp;
+    var cdp = target.cdp;
 
     // Drivers are sensitive to the order of events. Some more than others.
     // The result for the Page.navigate seems like it _must_ come after
     // the frameStartedLoading, but before any lifecycleEvent. So we
     // unfortunately have to put the input_id ito the NavigateOpts which gets
     // passed back into the notification.
-    try navigationReply(bc, event.opts, .{ .frameId = frame_id, .loaderId = loader_id });
+    try navigationReply(target, event.opts, .{
+        .frameId = frame_id,
+        .loaderId = loader_id,
+    });
 
-    if (bc.page_life_cycle_events) {
-        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
-            .name = "init",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-            .timestamp = event.timestamp,
-        }, .{ .session_id = session_id });
+    if (target.page_life_cycle_events) {
+        try sendPageLifecycle(target, "init", event.timestamp, frame_id, loader_id);
     }
 
     const reason_: ?[]const u8 = switch (event.opts.reason) {
@@ -735,12 +813,12 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     };
 
     if (reason_ != null) {
-        try cdp.sendTargetEvent("Page.frameClearedScheduledNavigation", .{
+        try sendPageEvent(target, "Page.frameClearedScheduledNavigation", .{
             .frameId = frame_id,
-        }, .{ .session_id = session_id });
+        });
     }
 
-    const root_frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const root_frame = target.mainFrame() orelse return error.FrameNotLoaded;
     const is_root_frame = event.frame_id == root_frame._frame_id;
 
     // When we actually recreated the context we should have the inspector send
@@ -753,7 +831,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // context, causing Puppeteer's frame.evaluate()/frame.content() to hang
     // forever.
     if (is_root_frame) {
-        try cdp.sendTargetEvent("Runtime.executionContextsCleared", null, .{ .session_id = session_id });
+        target.emit(.runtime, "Runtime.executionContextsCleared", null);
     }
 
     // Look up the actual navigated frame. For main frame navigations this is
@@ -761,14 +839,14 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // frame's JS context for inspector.contextCreated prevents re-registering
     // the root context under a new id (which silently invalidates the
     // previous id on the V8 side).
-    const frame = bc.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
+    const frame = target.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
 
     // frameNavigated event
-    try cdp.sendTargetEvent("Page.frameNavigated", .{
+    try sendPageEvent(target, "Page.frameNavigated", .{
         .type = "Navigation",
-        .frame = FrameWriter{ .bc = bc, .frame = frame },
-    }, .{ .session_id = session_id });
-    try target.sendTargetInfoChanged(bc, event.frame_id);
+        .frame = FrameWriter{ .target = target, .frame = frame },
+    });
+    try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
     {
         const aux_data = try arena.print("{{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"{s}\",\"loaderId\":\"{s}\"}}", .{ frame_id, loader_id });
@@ -777,7 +855,8 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
         frame.js.localScope(&ls);
         defer ls.deinit();
 
-        bc.inspector().contextCreated(
+        try target.bc.inspector().contextCreated(
+            target.group_id,
             &ls.local,
             "",
             frame.origin orelse "",
@@ -787,8 +866,8 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     }
     // A worldName preload script seeds its world into every frame. This is the
     // only way for a world to reach a frame besides the explicit Page.createIsolatedWorld.
-    for (bc.scripts_on_new_document.items) |script| {
-        const world = bc.findIsolatedWorld(script.world_name orelse continue) orelse continue;
+    for (target.scripts_on_new_document.items) |script| {
+        const world = target.findIsolatedWorld(script.world_name orelse continue) orelse continue;
         world.seed(frame._frame_id) catch |err| {
             log.warn(.cdp, "isolated world seed", .{ .err = err, .world = world.name, .frame_id = frame._frame_id });
         };
@@ -796,7 +875,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
 
     // Every world seeded into this frame gets a context, rebuilt on each
     // navigation as blink rebuilds a detached isolated-world window proxy.
-    for (bc.isolated_worlds.items) |isolated_world| {
+    for (target.isolated_worlds.items) |isolated_world| {
         if (isolated_world.contextFor(frame)) |js_context| {
             // The context was already created ahead of time and still carries
             // the origin the frame had then. Move it onto the navigated origin.
@@ -809,7 +888,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
             if (!is_root_frame) {
                 continue;
             }
-            registerIsolatedWorldContext(arena, bc, isolated_world, js_context, frame, loader_id) catch |err| {
+            registerIsolatedWorldContext(arena, target, isolated_world, js_context, frame, loader_id) catch |err| {
                 log.warn(.cdp, "isolated world context", .{ .err = err, .world = isolated_world.name, .frame_id = frame._frame_id });
             };
             continue;
@@ -819,7 +898,7 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
             continue;
         }
 
-        _ = createIsolatedWorldContext(arena, bc, isolated_world, frame, loader_id) catch |err| {
+        _ = createIsolatedWorldContext(arena, target, isolated_world, frame, loader_id) catch |err| {
             log.warn(.cdp, "isolated world context", .{ .err = err, .world = isolated_world.name, .frame_id = frame._frame_id });
         };
     }
@@ -828,9 +907,9 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // Must run after the execution context is created but before the client
     // receives frameNavigated/loadEventFired so polyfills are available for
     // subsequent CDP commands.
-    for (bc.scripts_on_new_document.items) |script| {
+    for (target.scripts_on_new_document.items) |script| {
         const js_context = if (script.world_name) |name| blk: {
-            const world = bc.findIsolatedWorld(name) orelse continue;
+            const world = target.findIsolatedWorld(name) orelse continue;
             break :blk world.contextFor(frame) orelse continue;
         } else frame.js;
 
@@ -851,11 +930,13 @@ pub fn frameNavigated(arena: Allocator, bc: *CDP.BrowserContext, event: *const N
     // The DOM.documentUpdated event must be send after the frameNavigated one.
     // chromedp client expects to receive the events is this order.
     // see https://github.com/chromedp/chromedp/issues/1558
-    try cdp.sendTargetEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
+    try cdp.sendEvent("DOM.documentUpdated", null, .{ .session_id = session_id });
 }
 
-pub fn frameNavigatedWithinDocument(bc: anytype, event: *const Notification.FrameNavigatedWithinDocument) !void {
-    const session_id = bc.session_id orelse return;
+pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {
+    if (target.session_id == null) {
+        return;
+    }
     const frame_id = &id.toFrameId(event.frame_id);
 
     // Same-document navigation (pushState / replaceState / fragment). The
@@ -863,102 +944,94 @@ pub fn frameNavigatedWithinDocument(bc: anytype, event: *const Notification.Fram
     // frameNavigated — we deliberately do NOT send Runtime.executionContextsCleared
     // or DOM.documentUpdated; doing so would invalidate the client's live
     // execution context ids and break Puppeteer's frame.evaluate().
-    try bc.cdp.sendTargetEvent("Page.navigatedWithinDocument", .{
+    try sendPageEvent(target, "Page.navigatedWithinDocument", .{
         .frameId = frame_id,
         .url = event.url,
         .navigationType = @tagName(event.navigation_type),
-    }, .{ .session_id = session_id });
-    try target.sendTargetInfoChanged(bc, event.frame_id);
+    });
+    try target_domain.sendTargetInfoChanged(target, event.frame_id);
 }
 
-pub fn frameDOMContentLoaded(bc: anytype, event: *const Notification.FrameDOMContentLoaded) !void {
-    const session_id = bc.session_id orelse return;
+pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.FrameDOMContentLoaded) !void {
+    if (target.session_id == null) {
+        return;
+    }
     const timestamp = event.timestamp;
-    var cdp = bc.cdp;
 
-    try cdp.sendTargetEvent(
-        "Page.domContentEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
+    try sendPageEvent(target, "Page.domContentEventFired", .{ .timestamp = timestamp });
 
-    if (bc.page_life_cycle_events) {
+    if (target.page_life_cycle_events) {
         const frame_id = &id.toFrameId(event.frame_id);
         const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
-            .timestamp = timestamp,
-            .name = "DOMContentLoaded",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-        }, .{ .session_id = session_id });
+        try sendPageLifecycle(target, "DOMContentLoaded", timestamp, frame_id, loader_id);
     }
 }
 
-pub fn frameLoaded(bc: anytype, event: *const Notification.FrameLoaded) !void {
-    const session_id = bc.session_id orelse return;
+pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) !void {
+    if (target.session_id == null) {
+        return;
+    }
     const timestamp = event.timestamp;
-    var cdp = bc.cdp;
-
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendTargetEvent(
-        "Page.loadEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
+    try sendPageEvent(target, "Page.loadEventFired", .{ .timestamp = timestamp });
     // The title is usually known by now, not at navigation.
-    try target.sendTargetInfoChanged(bc, event.frame_id);
+    try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
-    if (bc.page_life_cycle_events) {
+    if (target.page_life_cycle_events) {
         const loader_id = &id.toLoaderId(event.loader_id);
-        try cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
-            .timestamp = timestamp,
-            .name = "load",
-            .frameId = frame_id,
-            .loaderId = loader_id,
-        }, .{ .session_id = session_id });
+        try sendPageLifecycle(target, "load", timestamp, frame_id, loader_id);
     }
 
-    return cdp.sendTargetEvent("Page.frameStoppedLoading", .{
+    return sendPageEvent(target, "Page.frameStoppedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
-pub fn frameContentfulPaint(bc: *CDP.BrowserContext, event: *const Notification.FrameContentfulPaint) !void {
-    if (!bc.page_life_cycle_events) return;
-    const session_id = bc.session_id orelse return;
-    return bc.cdp.sendTargetEvent("Page.lifecycleEvent", .{
-        .name = "firstContentfulPaint",
-        .frameId = &id.toFrameId(event.frame_id),
-        .loaderId = &id.toLoaderId(event.loader_id),
-        .timestamp = event.timestamp,
-    }, .{ .session_id = session_id });
+pub fn frameContentfulPaint(target: *CDP.Target, event: *const Notification.FrameContentfulPaint) !void {
+    if (!target.page_life_cycle_events) return;
+    return sendPageLifecycle(target, "firstContentfulPaint", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-pub fn frameNetworkIdle(bc: *CDP.BrowserContext, event: *const Notification.FrameNetworkIdle) !void {
-    return sendPageLifecycle(bc, "networkIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+pub fn frameNetworkIdle(target: *CDP.Target, event: *const Notification.FrameNetworkIdle) !void {
+    return sendPageLifecycle(target, "networkIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-pub fn frameNetworkAlmostIdle(bc: *CDP.BrowserContext, event: *const Notification.FrameNetworkAlmostIdle) !void {
-    return sendPageLifecycle(bc, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+pub fn frameNetworkAlmostIdle(target: *CDP.Target, event: *const Notification.FrameNetworkAlmostIdle) !void {
+    return sendPageLifecycle(target, "networkAlmostIdle", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-fn sendCommandLifecycle(cmd: *CDP.Command, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    return bc.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{ .name = name, .frameId = frame_id, .loaderId = loader_id, .timestamp = timestamp }, .{ .session_id = cmd.input.session_id orelse bc.session_id });
+// Puppeteer and Playwright ignore names they don't know, so it is harmless to
+// them and useful through a raw CDP session.
+pub fn frameSettled(target: *CDP.Target, event: *const Notification.FrameSettled) !void {
+    return sendPageLifecycle(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
 }
 
-fn sendPageLifecycle(bc: *CDP.BrowserContext, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = bc.session_id orelse return;
-
-    return bc.cdp.sendTargetEvent("Page.lifecycleEvent", LifecycleEvent{
+fn sendCommandLifecycle(cmd: *CDP.Command, target: *CDP.Target, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
+    const session_id = cmd.routing_session_id orelse target.session_id orelse return;
+    return target.cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
         .name = name,
         .frameId = frame_id,
         .loaderId = loader_id,
         .timestamp = timestamp,
     }, .{ .session_id = session_id });
+}
+
+fn sendPageLifecycle(target: *CDP.Target, name: []const u8, timestamp: anytype, frame_id: []const u8, loader_id: []const u8) !void {
+    const payload = .{
+        .name = name,
+        .frameId = frame_id,
+        .loaderId = loader_id,
+        .timestamp = timestamp,
+    };
+    if (target.enabled(.lifecycle)) {
+        target.emit(.lifecycle, "Page.lifecycleEvent", payload);
+        return;
+    }
+    // detachTarget could be called, in which case, we still have a frame doing
+    // things, but no session.
+    const session_id = target.session_id orelse return;
+    return target.cdp.sendEvent("Page.lifecycleEvent", payload, .{ .session_id = session_id });
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog
@@ -978,39 +1051,113 @@ fn handleJavaScriptDialog(cmd: *CDP.Command) !void {
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogOpening
-pub fn javascriptDialogOpening(bc: anytype, event: *const Notification.JavascriptDialogOpening) !void {
+pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.JavascriptDialogOpening) !void {
     // Pop any response pre-armed via LP.handleJavaScriptDialog onto the
     // dispatch's output param so the calling alert/confirm/prompt returns
     // the CDP client's choice. Cleared unconditionally — a stash applies
     // to exactly one dialog.
-    if (bc.pending_dialog_response) |pending| {
+    if (target.pending_dialog_response) |pending| {
         event.response.* = pending;
-        bc.pending_dialog_response = null;
+        target.pending_dialog_response = null;
     }
 
-    const session_id = bc.session_id orelse return;
-    var cdp = bc.cdp;
+    if (target.session_id == null) {
+        return;
+    }
 
-    try cdp.sendTargetEvent("Page.javascriptDialogOpening", .{
+    try sendPageEvent(target, "Page.javascriptDialogOpening", .{
         .url = event.url,
+        .frameId = &id.toFrameId(event.frame_id),
         .message = event.message,
         .type = event.dialog_type,
         .hasBrowserHandler = false,
         .defaultPrompt = "",
-    }, .{ .session_id = session_id });
+    });
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setInterceptFileChooserDialog
+// With `cancel`, Chrome also cancels the chooser; there's none to cancel here.
+fn setInterceptFileChooserDialog(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        enabled: bool,
+        cancel: bool = false,
+    })) orelse return error.InvalidParams;
+    // Before a page exists there's nothing to intercept yet: accepted, as
+    // Chrome does.
+    if (cmd.target()) |target| {
+        target.intercept_file_chooser = params.enabled;
+    } else |_| {}
+    return cmd.sendResult(null, .{});
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-fileChooserOpened
+pub fn fileChooserOpening(target: *CDP.Target, event: *const Notification.FileChooserOpening) !void {
+    if (target.intercept_file_chooser == false) {
+        return;
+    }
+    const node = try target.node_registry.register(event.input);
+    try sendPageEvent(target, "Page.fileChooserOpened", .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .mode = if (event.multiple) "selectMultiple" else "selectSingle",
+        .backendNodeId = node.id,
+    });
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogClosed
+// Sent right after Page.javascriptDialogOpening: our dialogs don't wait for
+// Page.handleJavaScriptDialog, so the dialog is already closed.
+pub fn javascriptDialogClosed(target: *CDP.Target, event: *const Notification.JavascriptDialogClosed) !void {
+    if (target.session_id == null) {
+        return;
+    }
+
+    try sendPageEvent(target, "Page.javascriptDialogClosed", .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .result = event.result,
+        .userInput = event.user_input orelse "",
+    });
+}
+
+// Sends a page event to the primary session and to any guest that has called
+// Page.enable.
+fn sendPageEvent(target: *CDP.Target, method: []const u8, params: anytype) !void {
+    const cdp = target.cdp;
+    const primary = target.session_id;
+    if (primary) |session_id| {
+        try cdp.sendEvent(method, params, .{ .session_id = session_id });
+    }
+    const sessions = target.bc.attached_sessions.values();
+    if (sessions.len <= 1) {
+        return;
+    }
+    for (sessions) |attached| {
+        if (attached.target != target or attached.page_enabled == false) {
+            continue;
+        }
+        if (primary) |session_id| {
+            // target.session_id is the primary's own id slice
+            if (session_id.ptr == attached.id.ptr) {
+                continue;
+            }
+        }
+
+        cdp.sendEvent(method, params, .{ .session_id = attached.id }) catch |err| {
+            log.debug(.cdp, "page event", .{ .err = err, .method = method, .session_id = attached.id });
+        };
+    }
 }
 
 const FrameWriter = struct {
     frame: *const Frame,
-    bc: *const CDP.BrowserContext,
+    target: *const CDP.Target,
 
     pub fn jsonStringify(self: *const FrameWriter, w: anytype) error{WriteFailed}!void {
         try w.beginObject();
-        try write(self.bc, self.frame, w);
+        try write(self.target, self.frame, w);
         try w.endObject();
     }
 
-    fn write(bc: *const CDP.BrowserContext, frame: *const Frame, w: anytype) error{WriteFailed}!void {
+    fn write(target: *const CDP.Target, frame: *const Frame, w: anytype) error{WriteFailed}!void {
         try w.objectField("id");
         try w.write(&id.toFrameId(frame._frame_id));
 
@@ -1029,7 +1176,7 @@ const FrameWriter = struct {
         try w.write("");
 
         try w.objectField("securityOrigin");
-        try w.write(frame.origin orelse bc.security_origin);
+        try w.write(frame.origin orelse target.security_origin);
 
         try w.objectField("mimeType");
         try w.write("text/html");
@@ -1038,7 +1185,7 @@ const FrameWriter = struct {
         try w.write(.{ .adFrameType = "none" });
 
         try w.objectField("secureContextType");
-        try w.write(bc.secure_context_type);
+        try w.write(target.secure_context_type);
 
         try w.objectField("crossOriginIsolatedContextType");
         try w.write("NotIsolated");
@@ -1050,19 +1197,19 @@ const FrameWriter = struct {
 };
 
 const FrameTreeWriter = struct {
-    bc: *const CDP.BrowserContext,
+    target: *const CDP.Target,
     frame: *const Frame,
 
     pub fn jsonStringify(self: *const FrameTreeWriter, w: anytype) error{WriteFailed}!void {
-        try write(self.bc, self.frame, w);
+        try write(self.target, self.frame, w);
     }
 
-    fn write(bc: *const CDP.BrowserContext, frame: *const Frame, w: anytype) error{WriteFailed}!void {
+    fn write(target: *const CDP.Target, frame: *const Frame, w: anytype) error{WriteFailed}!void {
         try w.beginObject();
 
         try w.objectField("frame");
         try w.beginObject();
-        try FrameWriter.write(bc, frame, w);
+        try FrameWriter.write(target, frame, w);
         try w.endObject();
 
         const child_frames = frame.child_frames.items;
@@ -1070,7 +1217,7 @@ const FrameTreeWriter = struct {
             try w.objectField("childFrames");
             try w.beginArray();
             for (child_frames) |child| {
-                try write(bc, child, w);
+                try write(target, child, w);
             }
             try w.endArray();
         }
@@ -1116,12 +1263,12 @@ fn captureScreenshot(cmd: *CDP.Command) !void {
         log.debug(.not_implemented, "Page.captureScreenshot params", .{ .quality = params.quality });
     }
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
     const viewport = cmd.cdp.browser.getViewport();
 
-    var opts: lp.screenshot.Opts = .fromViewport(viewport, params.captureBeyondViewport orelse false);
-    opts.trace = .{ .request = cmd.input.id, .channel = cmd.input.session_id, .connection = @intCast(cmd.cdp.link.socket) };
+    var opts: lp.screenshot.Opts = .fromViewport(viewport, params.captureBeyondViewport orelse false, .layout);
+    opts.trace = .{ .request = cmd.input.id, .channel = cmd.routing_session_id, .connection = @intCast(cmd.cdp.link.socket) };
     errdefer lp.screenshot.traceCapture(opts.trace, "failed");
     opts.format = if (std.mem.eql(u8, format, "webp")) .webp else .png;
     if (params.clip) |clip| {
@@ -1163,8 +1310,8 @@ fn printToPDF(cmd: *CDP.Command) !void {
         log.debug(.not_implemented, "Page.printToPDF params", .{ .displayHeaderFooter = true });
     }
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const paper_w = if (params.landscape) params.paperHeight else params.paperWidth;
     const paper_h = if (params.landscape) params.paperWidth else params.paperHeight;
@@ -1211,27 +1358,36 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
     const width = viewport.width;
     const height = viewport.height;
 
-    // Full-page height as the native CSS renderer lays it out, so a fullPage
+    const frame: ?*Frame = blk: {
+        const target = cmd.target() catch break :blk null;
+        break :blk target.mainFrame();
+    };
+
+    // Full-page height as the screenshot lays it out, so a fullPage
     // screenshot (getLayoutMetrics → captureScreenshot) is consistent.
     const content_height: u32 = blk: {
-        const bc = cmd.browser_context orelse break :blk height;
-        const frame = bc.mainFrame() orelse break :blk height;
-        const h = lp.screenshot.contentHeight(cmd.arena, frame.window._document.asNode(), width, frame) catch break :blk height;
+        const f = frame orelse break :blk height;
+        const h = lp.screenshot.contentHeight(cmd.arena, f.window._document.asNode(), width, .layout, f) catch break :blk height;
         break :blk @max(height, h);
     };
 
+    // Where the viewport sits in the document. Drivers add it to a node's
+    // viewport quads to get the document point DOM.getNodeForLocation takes.
+    const page_x: u32 = if (frame) |f| f.window.getScrollX() else 0;
+    const page_y: u32 = if (frame) |f| f.window.getScrollY() else 0;
+
     return cmd.sendResult(.{
         .layoutViewport = .{
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
         },
         .visualViewport = .{
             .offsetX = 0,
             .offsetY = 0,
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
             .scale = 1,
@@ -1244,16 +1400,16 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
             .height = content_height,
         },
         .cssLayoutViewport = .{
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
         },
         .cssVisualViewport = .{
             .offsetX = 0,
             .offsetY = 0,
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
             .scale = 1,
@@ -1269,6 +1425,94 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
 }
 
 const testing = @import("../testing.zig");
+const Event = @import("../../../browser/webapi/Event.zig");
+
+test "cdp.page: fileChooserOpened for the file inputs the user clicks" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-F", .url = "cdp/file_chooser.html", .target_id = "FID-000000000X".* });
+    const target = try testing.firstTarget(bc);
+    const frame = target.mainFrame().?;
+
+    const click = struct {
+        fn at(c: anytype, msg_id: usize, y: f64) !void {
+            try c.processMessage(.{ .id = msg_id, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mousePressed", .x = 100, .y = y, .button = "left", .clickCount = 1 } });
+            try c.processMessage(.{ .id = msg_id + 1, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mouseReleased", .x = 100, .y = y, .button = "left", .clickCount = 1 } });
+        }
+    }.at;
+    const backendNodeId = struct {
+        fn of(t: *CDP.Target, f: *Frame, el_id: []const u8) !u32 {
+            const el = f.window._document.getElementById(el_id) orelse return error.NotFound;
+            return (try t.node_registry.register(el.asNode())).id;
+        }
+    }.of;
+
+    // Without interception, a click sends nothing.
+    try click(&ctx, 1, 15);
+
+    try ctx.processMessage(.{ .id = 3, .method = "Page.setInterceptFileChooserDialog", .params = .{ .enabled = true } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+
+    // A script's click() isn't the user's: nothing.
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("document.getElementById('one').click()", null);
+    }
+    // Nor are its listeners for the page's own trusted events, or for the
+    // pointer moving: nothing.
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\window.picked = [];
+            \\for (const type of ['DOMContentLoaded', 'mousemove']) {
+            \\  document.addEventListener(type, () => {
+            \\    picked.push(type);
+            \\    document.getElementById('one').click();
+            \\  }, { once: true });
+            \\}
+        , null);
+        const event = try Event.initTrusted(.wrap("DOMContentLoaded"), .{ .bubbles = true }, frame.page);
+        try frame._event_manager.dispatch(frame.document.asEventTarget(), event);
+        try ctx.processMessage(.{ .id = 17, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mouseMoved", .x = 100, .y = 300 } });
+        try testing.expectEqual("DOMContentLoaded,mousemove", try (try ls.local.compileAndRun("picked.join()", null)).toStringSlice());
+    }
+    // A disabled input: nothing.
+    try click(&ctx, 4, 215);
+
+    try click(&ctx, 6, 15);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .frameId = &id.toFrameId(frame._frame_id), .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "one") }, .{ .session_id = "SID-X" });
+    try click(&ctx, 8, 65);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectMultiple", .backendNodeId = try backendNodeId(target, frame, "many") }, .{ .session_id = "SID-X" });
+    // Its label, and a button whose listener clicks a hidden input
+    try click(&ctx, 10, 115);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "hidden") }, .{ .session_id = "SID-X" });
+    try click(&ctx, 12, 165);
+    try ctx.expectSentEvent("Page.fileChooserOpened", .{ .mode = "selectSingle", .backendNodeId = try backendNodeId(target, frame, "hidden2") }, .{ .session_id = "SID-X" });
+
+    var opened: usize = 0;
+    for (ctx.received.items) |msg| {
+        const method = msg.object.get("method") orelse continue;
+        if (std.mem.eql(u8, method.string, "Page.fileChooserOpened")) opened += 1;
+    }
+    try testing.expectEqual(4, opened);
+
+    // Interception off again: nothing.
+    try ctx.processMessage(.{ .id = 14, .method = "Page.setInterceptFileChooserDialog", .params = .{ .enabled = false } });
+    try ctx.expectSentResult(null, .{ .id = 14 });
+    try click(&ctx, 15, 15);
+    try ctx.expectSentResult(null, .{ .id = 16 });
+    opened = 0;
+    for (ctx.received.items) |msg| {
+        const method = msg.object.get("method") orelse continue;
+        if (std.mem.eql(u8, method.string, "Page.fileChooserOpened")) opened += 1;
+    }
+    try testing.expectEqual(4, opened);
+}
 
 test "cdp.page: close detaches the target like Target.closeTarget" {
     var ctx = try testing.context();
@@ -1277,8 +1521,9 @@ test "cdp.page: close detaches the target like Target.closeTarget" {
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const target_id = bc.target_id.?;
-    const session_id = try testing.arena_allocator.dupe(u8, bc.session_id.?);
+    const target = try testing.firstTarget(bc);
+    const target_id = target.target_id.?;
+    const session_id = try testing.arena_allocator.dupe(u8, target.session_id.?);
 
     try ctx.processMessage(.{ .id = 3, .method = "Page.close", .sessionId = session_id });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = session_id });
@@ -1289,8 +1534,8 @@ test "cdp.page: close detaches the target like Target.closeTarget" {
         .reason = "Render process gone.",
     }, .{});
     try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{});
-    try testing.expectEqual(null, bc.target_id);
-    try testing.expectEqual(null, bc.session_id);
+    try testing.expectEqual(0, bc.targets.items.len);
+    try testing.expectEqual(0, bc.attached_sessions.count());
 }
 test "cdp.frame: setup no-ops" {
     var ctx = try testing.context();
@@ -1327,7 +1572,8 @@ test "cdp.frame: getFrameTree" {
     }
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const root_id = id.toFrameId(root._frame_id);
     {
         try ctx.processMessage(.{ .id = 11, .method = "Page.getFrameTree" });
@@ -1338,12 +1584,12 @@ test "cdp.frame: getFrameTree" {
                     .loaderId = "LID-0000000001",
                     .url = "http://127.0.0.1:9582/src/browser/tests/hi.html",
                     .domainAndRegistry = "",
-                    .securityOrigin = root.origin orelse bc.security_origin,
+                    .securityOrigin = root.origin orelse target.security_origin,
                     .mimeType = "text/html",
                     .adFrameStatus = .{
                         .adFrameType = "none",
                     },
-                    .secureContextType = bc.secure_context_type,
+                    .secureContextType = target.secure_context_type,
                     .crossOriginIsolatedContextType = "NotIsolated",
                     .gatedAPIFeatures = [_][]const u8{},
                 },
@@ -1361,12 +1607,12 @@ test "cdp.frame: getFrameTree" {
                     .loaderId = "LID-0000000001",
                     .url = "http://127.0.0.1:9582/src/browser/tests/hi.html",
                     .domainAndRegistry = "",
-                    .securityOrigin = root.origin orelse bc.security_origin,
+                    .securityOrigin = root.origin orelse target.security_origin,
                     .mimeType = "text/html",
                     .adFrameStatus = .{
                         .adFrameType = "none",
                     },
-                    .secureContextType = bc.secure_context_type,
+                    .secureContextType = target.secure_context_type,
                     .crossOriginIsolatedContextType = "NotIsolated",
                     .gatedAPIFeatures = [_][]const u8{},
                 },
@@ -1380,7 +1626,8 @@ test "cdp.frame: createIsolatedWorld is idempotent per name" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const root_id = id.toFrameId(root._frame_id);
 
     try ctx.processMessage(.{ .id = 20, .method = "Page.createIsolatedWorld", .params = .{
@@ -1388,23 +1635,23 @@ test "cdp.frame: createIsolatedWorld is idempotent per name" {
         .worldName = "utility",
         .grantUniveralAccess = true,
     } });
-    try testing.expectEqual(1, bc.isolated_worlds.items.len);
-    const world_context = bc.isolated_worlds.items[0].contextFor(root).?;
+    try testing.expectEqual(1, target.isolated_worlds.items.len);
+    const world_context = target.isolated_worlds.items[0].contextFor(root).?;
 
     try ctx.processMessage(.{ .id = 21, .method = "Page.createIsolatedWorld", .params = .{
         .frameId = &root_id,
         .worldName = "utility",
         .grantUniveralAccess = true,
     } });
-    try testing.expectEqual(1, bc.isolated_worlds.items.len);
-    try testing.expectEqual(world_context, bc.isolated_worlds.items[0].contextFor(root).?);
+    try testing.expectEqual(1, target.isolated_worlds.items.len);
+    try testing.expectEqual(world_context, target.isolated_worlds.items[0].contextFor(root).?);
 
     try ctx.processMessage(.{ .id = 22, .method = "Page.createIsolatedWorld", .params = .{
         .frameId = &root_id,
         .worldName = "other",
         .grantUniveralAccess = true,
     } });
-    try testing.expectEqual(2, bc.isolated_worlds.items.len);
+    try testing.expectEqual(2, target.isolated_worlds.items.len);
 
     try ctx.processMessage(.{ .id = 23, .method = "Page.createIsolatedWorld", .params = .{
         .frameId = "FID-4000000000",
@@ -1422,7 +1669,7 @@ test "cdp.frame: createIsolatedWorld targets the requested frame" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     try testing.expectEqual(1, root.child_frames.items.len);
     const child = root.child_frames.items[0];
     const root_id = id.toFrameId(root._frame_id);
@@ -1498,6 +1745,165 @@ test "cdp.frame: createIsolatedWorld targets the requested frame" {
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "Parent jobs" } }, .{ .id = 37 });
 }
 
+// A DOM change made from an isolated world queues the MutationObserver
+// delivery while the world's context is the frame's current one. The
+// main-world callbacks then call natives, and must not reset the frame's
+// call_arena, which holds the delivery's snapshot of observers and records.
+test "cdp.frame: isolated world mutation delivers main-world observers" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{
+        .expression =
+        \\ window.calls = [];
+        \\ for (const name of ['a', 'b', 'c']) {
+        \\   new MutationObserver((records) => {
+        \\     for (let i = 0; i < 50; i++) {
+        \\       document.getElementById(name.repeat(64) + i);
+        \\     }
+        \\     calls.push(name + records.length);
+        \\   }).observe(document.body, {attributes: true});
+        \\ }
+        ,
+    } });
+
+    try ctx.processMessage(.{ .id = 2, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{
+        .expression = "document.body.setAttribute('data-x', '1')",
+        .contextId = world_ctx,
+    } });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .params = .{
+        .expression = "calls.join(',')",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "a1,b1,c1" } }, .{ .id = 4 });
+}
+
+// An event caused from an isolated world reaches main-world listeners with
+// main-world wrappers: page expandos on the target are visible.
+test "cdp.frame: isolated world event reaches main-world listeners with main-world wrappers" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{
+        .expression =
+        \\ window.seen = [];
+        \\ const el = document.body.appendChild(document.createElement('input'));
+        \\ el.marker = 'main';
+        \\ const record = (kind) => (e) => seen.push(`${kind} ${e.type} ${e.target === el} ${e.target.marker}`);
+        \\ el.addEventListener('focus', record('listener'));
+        \\ el.setAttribute('onfocus', "seen.push(`attribute ${event.type} ${event.target === el} ${event.target.marker}`)");
+        \\ el.addEventListener('click', { handleEvent: record('object') });
+        \\ el.onclick = record('handler');
+        ,
+    } });
+
+    try ctx.processMessage(.{ .id = 2, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{
+        .expression = "const i = document.querySelector('input'); i.focus(); i.click();",
+        .contextId = world_ctx,
+    } });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .params = .{
+        .expression = "seen.join(',')",
+    } });
+    try ctx.expectSentResult(.{ .result = .{
+        .type = "string",
+        .value = "listener focus true main,attribute focus true main,object click true main,handler click true main",
+    } }, .{ .id = 4 });
+}
+
+// `navigator.locks` belongs to the main world of its window, whichever world
+// reads it first: the requests made on it, and their promises, are that
+// realm's.
+test "cdp.frame: navigator.locks read from an isolated world belongs to the main world" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .params = .{
+        .expression = "String(navigator.locks)",
+        .contextId = world_ctx,
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "[object LockManager]" } }, .{ .id = 2 });
+
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{
+        .expression = "String(navigator.locks.request('isolated_world', () => {}) instanceof Promise)",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "true" } }, .{ .id = 3 });
+}
+
+// A script inserted from an isolated world runs in the main world, as
+// Playwright's setContent (document.write from its utility world) expects.
+test "cdp.frame: script inserted from an isolated world runs in the main world" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const root_id = id.toFrameId(root._frame_id);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.createIsolatedWorld", .params = .{
+        .frameId = &root_id,
+        .worldName = "utility",
+        .grantUniveralAccess = true,
+    } });
+    const world_ctx = try isolatedWorldContextId(bc, root);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .params = .{
+        .expression =
+        \\ window.worldOnly = 1;
+        \\ const s = document.createElement('script');
+        \\ s.textContent = "window.appended = 'main ' + typeof window.worldOnly";
+        \\ document.body.appendChild(s);
+        ,
+        .contextId = world_ctx,
+    } });
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{
+        .expression = "String(window.appended)",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "main undefined" } }, .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .params = .{
+        .expression = "document.open(); document.write('<script>window.written = 1<\\/script>'); document.close();",
+        .contextId = world_ctx,
+    } });
+    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .params = .{
+        .expression = "String(window.written)",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "1" } }, .{ .id = 5 });
+}
+
 // Chrome only puts a world in a frame on an explicit trigger. A world the
 // client asked for on the root must not appear in a sibling frame just
 // because that frame navigated afterwards.
@@ -1506,7 +1912,8 @@ test "cdp.frame: an unseeded frame gets no isolated world context" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IWS", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
     const root_id = id.toFrameId(root._frame_id);
 
@@ -1517,7 +1924,7 @@ test "cdp.frame: an unseeded frame gets no isolated world context" {
         .grantUniveralAccess = true,
     } });
 
-    const world = bc.findIsolatedWorld("utility") orelse unreachable;
+    const world = target.findIsolatedWorld("utility") orelse unreachable;
     try testing.expect(world.contextFor(root) != null);
 
     // Navigating the child is what used to create a context for it.
@@ -1539,7 +1946,8 @@ test "cdp.frame: a worldName preload script seeds every frame" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IWP", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
 
     try ctx.processMessage(.{ .id = 30, .method = "Runtime.enable", .sessionId = "SID-X" });
@@ -1549,7 +1957,7 @@ test "cdp.frame: a worldName preload script seeds every frame" {
     } });
 
     // Registering the script registers the world, but seeds nothing yet.
-    const world = bc.findIsolatedWorld("utility") orelse unreachable;
+    const world = target.findIsolatedWorld("utility") orelse unreachable;
     try testing.expect(world.contextFor(child) == null);
 
     try ctx.processMessage(.{ .id = 32, .method = "Runtime.evaluate", .sessionId = "SID-X", .params = .{
@@ -1582,12 +1990,63 @@ test "cdp.page: setLifecycleEventsEnabled reports the initial about:blank as loa
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const session_id = bc.session_id.?;
+    const target = try testing.firstTarget(bc);
+    const session_id = target.session_id.?;
 
     try ctx.processMessage(.{ .id = 3, .method = "Page.setLifecycleEventsEnabled", .sessionId = session_id, .params = .{ .enabled = true } });
-    try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "DOMContentLoaded", .frameId = bc.target_id.? }, .{ .session_id = session_id });
-    try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "load", .frameId = bc.target_id.? }, .{ .session_id = session_id });
-    try testing.expectEqual(.waiting, bc.mainFrame().?._load_state);
+    try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "DOMContentLoaded", .frameId = target.target_id.? }, .{ .session_id = session_id });
+    try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "load", .frameId = target.target_id.? }, .{ .session_id = session_id });
+    try testing.expectEqual(.waiting, target.mainFrame().?._load_state);
+}
+
+test "cdp.page: lifecycle settled follows load once the page's tracked work is done" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const bc = &ctx.cdp().browser_context.?;
+    const session_id = (try testing.firstTarget(bc)).session_id.?;
+    try ctx.processMessage(.{ .id = 3, .method = "Page.setLifecycleEventsEnabled", .sessionId = session_id, .params = .{ .enabled = true } });
+
+    // Its load handler fetches, yields, fetches again and renders #settled.
+    try ctx.processMessage(.{ .id = 4, .method = "Page.navigate", .sessionId = session_id, .params = .{
+        .url = "http://127.0.0.1:9582/src/browser/tests/runner/settled.html",
+    } });
+    try ctx.processMessage(.{ .id = 5, .method = "LP.waitUntil", .sessionId = session_id, .params = .{ .until = "settled", .timeout = 3000 } });
+    try ctx.expectSentResult(null, .{ .id = 5, .session_id = session_id });
+
+    try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "settled", .frameId = (try testing.firstTarget(bc)).target_id.? }, .{ .session_id = session_id });
+    try testing.expect(try lastLifecycleIndex(&ctx, "load") < try lastLifecycleIndex(&ctx, "settled"));
+    try testing.expect((try testing.firstTarget(bc)).mainFrame().?.document.getElementById("settled") != null);
+
+    // Once per document: re-enabling doesn't replay it.
+    const before = try lifecycleCount(&ctx, "settled");
+    try ctx.processMessage(.{ .id = 6, .method = "Page.setLifecycleEventsEnabled", .sessionId = session_id, .params = .{ .enabled = true } });
+    try ctx.expectSentResult(null, .{ .id = 6, .session_id = session_id });
+    try testing.expectEqual(before, try lifecycleCount(&ctx, "settled"));
+}
+
+fn lastLifecycleIndex(ctx: *testing.TestContext, name: []const u8) !usize {
+    var found: ?usize = null;
+    var i: usize = 0;
+    while (try ctx.getSentMessage(i)) |m| : (i += 1) {
+        const method = m.object.get("method") orelse continue;
+        if (!std.mem.eql(u8, method.string, "Page.lifecycleEvent")) continue;
+        if (std.mem.eql(u8, m.object.get("params").?.object.get("name").?.string, name)) found = i;
+    }
+    return found orelse error.MissingLifecycleEvent;
+}
+
+fn lifecycleCount(ctx: *testing.TestContext, name: []const u8) !usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (try ctx.getSentMessage(i)) |m| : (i += 1) {
+        const method = m.object.get("method") orelse continue;
+        if (!std.mem.eql(u8, method.string, "Page.lifecycleEvent")) continue;
+        if (std.mem.eql(u8, m.object.get("params").?.object.get("name").?.string, name)) count += 1;
+    }
+    return count;
 }
 
 // puppeteer: the utility world is created on the bootstrap about:blank and
@@ -1600,8 +2059,9 @@ test "cdp.frame: isolated world survives the in-place first navigation" {
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const session_id = bc.session_id.?;
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const session_id = target.session_id.?;
+    const root = target.mainFrame() orelse unreachable;
     const root_id = id.toFrameId(root._frame_id);
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
@@ -1616,7 +2076,7 @@ test "cdp.frame: isolated world survives the in-place first navigation" {
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/isolated_world_one.html",
     } });
     try testing.waitForPage(bc);
-    try testing.expectEqual(root, bc.mainFrame().?);
+    try testing.expectEqual(root, target.mainFrame().?);
 
     const page_ctx = try isolatedWorldContextId(bc, root);
     try testing.expect(page_ctx != blank_ctx);
@@ -1643,8 +2103,9 @@ test "cdp.frame: isolated world follows the in-place first navigation's origin" 
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
-    const session_id = bc.session_id.?;
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const session_id = target.session_id.?;
+    const root = target.mainFrame() orelse unreachable;
     const root_id = id.toFrameId(root._frame_id);
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
@@ -1653,7 +2114,7 @@ test "cdp.frame: isolated world follows the in-place first navigation's origin" 
         .worldName = "utility",
         .grantUniveralAccess = true,
     } });
-    const world = bc.isolated_worlds.items[0];
+    const world = target.isolated_worlds.items[0];
 
     // The bootstrap about:blank has an opaque origin: one Origin per context.
     try testing.expectEqual(null, root.origin);
@@ -1663,7 +2124,7 @@ test "cdp.frame: isolated world follows the in-place first navigation's origin" 
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/isolated_world_one.html",
     } });
     try testing.waitForPage(bc);
-    try testing.expectEqual(root, bc.mainFrame().?);
+    try testing.expectEqual(root, target.mainFrame().?);
     try testing.expectEqualSlices(u8, "http://127.0.0.1:9582", root.origin.?);
 
     // Kept context, now on the navigated origin with the main world.
@@ -1688,8 +2149,9 @@ test "cdp.frame: isolated world follows a child's redirected origin" {
     // The parent is parsed while the child's redirected, server-delayed
     // response has yet to arrive: the child exists on its request origin.
     var runner = bc.session.runner(.{});
-    try runner.waitForFrame(bc.page_handle.?.frame_id, 2000, .{ .until = .domcontentloaded });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .domcontentloaded });
+    const root = target.mainFrame() orelse unreachable;
     try testing.expectEqual(1, root.child_frames.items.len);
     const child = root.child_frames.items[0];
     const child_id = id.toFrameId(child._frame_id);
@@ -1701,7 +2163,7 @@ test "cdp.frame: isolated world follows a child's redirected origin" {
         .grantUniveralAccess = true,
     } });
     const child_ctx = try isolatedWorldContextId(bc, child);
-    const world = bc.isolated_worlds.items[0];
+    const world = target.isolated_worlds.items[0];
     try testing.expectEqualSlices(u8, "http://127.0.0.1:9582", world.contextFor(child).?.origin.key);
 
     try testing.waitForPage(bc);
@@ -1729,7 +2191,8 @@ test "cdp.frame: isolated world survives the old page's deferred teardown" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW2", .url = "cdp/isolated_world_one.html", .target_id = "FID-000000000X".* });
-    const old_root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const old_root = target.mainFrame() orelse unreachable;
     const old_frame_id = old_root._frame_id;
     const root_id = id.toFrameId(old_frame_id);
 
@@ -1738,7 +2201,7 @@ test "cdp.frame: isolated world survives the old page's deferred teardown" {
         .worldName = "utility",
         .grantUniveralAccess = true,
     } });
-    try testing.expect(bc.isolated_worlds.items[0].contextFor(old_root) != null);
+    try testing.expect(target.isolated_worlds.items[0].contextFor(old_root) != null);
 
     try ctx.processMessage(.{ .id = 51, .method = "Page.navigate", .sessionId = "SID-X", .params = .{
         .url = "http://127.0.0.1:9582/src/browser/tests/cdp/isolated_world_two.html",
@@ -1747,10 +2210,10 @@ test "cdp.frame: isolated world survives the old page's deferred teardown" {
     bc.session.processDestroyQueues();
 
     // old_root is freed now; only its address is compared.
-    const root = bc.mainFrame() orelse unreachable;
+    const root = target.mainFrame() orelse unreachable;
     try testing.expect(root != old_root);
     try testing.expectEqual(old_frame_id, root._frame_id);
-    try testing.expectEqual(1, bc.isolated_worlds.items[0].contexts.items.len);
+    try testing.expectEqual(1, target.isolated_worlds.items[0].contexts.items.len);
 
     const page_ctx = try isolatedWorldContextId(bc, root);
     try ctx.processMessage(.{ .id = 52, .method = "Runtime.evaluate", .sessionId = "SID-X", .params = .{
@@ -1765,7 +2228,7 @@ test "cdp.frame: isolated world contexts share their frame's origin token" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-IW3", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
     const root_id = id.toFrameId(root._frame_id);
     const child_id = id.toFrameId(child._frame_id);
@@ -1792,7 +2255,7 @@ test "cdp.frame: isolated world contexts share their frame's origin token" {
 }
 
 fn isolatedWorldContextId(bc: *CDP.BrowserContext, frame: *const Frame) !i32 {
-    const js_context = bc.isolated_worlds.items[0].contextFor(frame) orelse return error.ContextNotFound;
+    const js_context = (try testing.firstTarget(bc)).isolated_worlds.items[0].contextFor(frame) orelse return error.ContextNotFound;
     var ls: js.Local.Scope = undefined;
     js_context.localScope(&ls);
     defer ls.deinit();
@@ -1804,7 +2267,7 @@ test "cdp.frame: child frame metadata" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FRAME", .url = "cdp/empty_iframe.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const root = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     try testing.expectEqual(1, root.child_frames.items.len);
     const child = root.child_frames.items[0];
 
@@ -1841,18 +2304,19 @@ test "cdp.frame: frameAttached" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-X" });
+    const bc = try ctx.loadBrowserContext(.{ .url = "hi.html" });
+    const parent_id = (try testing.firstTarget(bc)).frame_id.?;
 
     bc.notification.dispatch(.frame_child_frame_created, &.{
-        .frame_id = 2,
-        .parent_id = 1,
+        .frame_id = parent_id + 1000,
+        .parent_id = parent_id,
         .loader_id = 7,
         .timestamp = 0,
     });
 
     try ctx.expectSentEvent("Page.frameAttached", .{
-        .frameId = "FID-0000000002",
-        .parentFrameId = "FID-0000000001",
+        .frameId = &id.toFrameId(parent_id + 1000),
+        .parentFrameId = &id.toFrameId(parent_id),
     }, .{ .session_id = "SID-X" });
 }
 
@@ -1861,7 +2325,7 @@ test "cdp.frame: frameDetached" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-X", .url = "hi.html" });
-    const frame = bc.mainFrame().?;
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
 
     var ls: js.Local.Scope = undefined;
     frame.js.localScope(&ls);
@@ -1883,11 +2347,12 @@ test "cdp.frame: child navigation preserves node registry" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .url = "hi.html" });
-    const root_frame = bc.mainFrame().?;
-    const node = try bc.node_registry.register(root_frame.window._document.asNode());
+    const target = try testing.firstTarget(bc);
+    const root_frame = target.mainFrame().?;
+    const node = try target.node_registry.register(root_frame.window._document.asNode());
     const node_id = node.id;
 
-    try frameNavigate(bc, &.{
+    try frameNavigate(target, &.{
         .req_id = 1,
         .frame_id = root_frame._frame_id + 1,
         .loader_id = 2,
@@ -1895,9 +2360,9 @@ test "cdp.frame: child navigation preserves node registry" {
         .url = "about:blank",
         .opts = .{},
     });
-    try testing.expectEqual(node, bc.node_registry.lookup_by_id.get(node_id).?);
+    try testing.expectEqual(node, target.node_registry.lookup_by_id.get(node_id).?);
 
-    try frameNavigate(bc, &.{
+    try frameNavigate(target, &.{
         .req_id = 2,
         .frame_id = root_frame._frame_id,
         .loader_id = 3,
@@ -1905,7 +2370,7 @@ test "cdp.frame: child navigation preserves node registry" {
         .url = "about:blank",
         .opts = .{},
     });
-    try testing.expectEqual(null, bc.node_registry.lookup_by_id.get(node_id));
+    try testing.expectEqual(null, target.node_registry.lookup_by_id.get(node_id));
 }
 
 test "cdp.frame: captureScreenshot" {
@@ -2149,6 +2614,42 @@ test "cdp.frame: getLayoutMetrics" {
     }, .{ .id = 12 });
 }
 
+test "cdp.frame: getLayoutMetrics reports the scroll" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const frame = target.mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("window.scrollTo(0, document.getElementById('b').offsetTop - 50)", null);
+    }
+    const scroll_y = frame.window.getScrollY();
+    try testing.expect(scroll_y > 0);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.getLayoutMetrics" });
+    try ctx.expectSentResult(.{
+        .layoutViewport = .{ .pageX = 0, .pageY = scroll_y },
+        .visualViewport = .{ .offsetX = 0, .offsetY = 0, .pageX = 0, .pageY = scroll_y },
+        .cssLayoutViewport = .{ .pageX = 0, .pageY = scroll_y },
+        .cssVisualViewport = .{ .offsetX = 0, .offsetY = 0, .pageX = 0, .pageY = scroll_y },
+    }, .{ .id = 1 });
+
+    // What agent-browser checks before a click: the center of the node's
+    // viewport quad plus pageY is the document point DOM.getNodeForLocation
+    // takes, and it must give back the node itself.
+    const b = frame.document.getElementById("b").?;
+    const node = try target.node_registry.register(b.asNode());
+    const rect = b.boundingClientRectValues(frame);
+    const x: i32 = @intFromFloat(rect.x + rect.width / 2);
+    const y: i32 = @intFromFloat(rect.y + rect.height / 2 + @as(f64, @floatFromInt(scroll_y)));
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.getNodeForLocation", .params = .{ .x = x, .y = y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id }, .{ .id = 2 });
+}
+
 test "cdp.frame: reload" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -2175,6 +2676,98 @@ test "cdp.frame: reload" {
     }
 }
 
+test "cdp.page: setDocumentContent replaces the document" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SDC", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const frame_id = id.toFrameId(frame._frame_id);
+
+    try ctx.processMessage(.{ .id = 60, .method = "Page.setDocumentContent", .params = .{
+        .frameId = &frame_id,
+        .html = "<html><body><p id=\"x\">hello</p><script>document.body.dataset.ran = '1'</script></body></html>",
+    } });
+    try ctx.expectSentResult(null, .{ .id = 60 });
+    try testing.waitForPage(bc);
+
+    {
+        const f = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        const v = try ls.local.exec(
+            \\document.getElementById('x').textContent === 'hello' &&
+            \\document.body.dataset.ran === '1' &&
+            \\document.body.children.length === 2 &&
+            \\document.readyState === 'complete'
+        , null);
+        try testing.expect(v.toBool());
+    }
+
+    // A second call replaces the first content rather than appending to it.
+    try ctx.processMessage(.{ .id = 61, .method = "Page.setDocumentContent", .params = .{
+        .frameId = &frame_id,
+        .html = "<p id=\"y\">again</p>",
+    } });
+    try ctx.expectSentResult(null, .{ .id = 61 });
+    try testing.waitForPage(bc);
+
+    {
+        const f = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        const v = try ls.local.exec("document.getElementById('x') === null && document.getElementById('y').textContent === 'again'", null);
+        try testing.expect(v.toBool());
+    }
+
+    try ctx.processMessage(.{ .id = 62, .method = "Page.setDocumentContent", .params = .{
+        .frameId = "FID-4000000000",
+        .html = "<p>nope</p>",
+    } });
+    try ctx.expectSentError(-32000, "No frame for given id found", .{ .id = 62 });
+}
+
+test "cdp.page: setDocumentContent refuses while the document is still loading" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SDC2", .session_id = "SID-SDC2", .target_id = "TID-SDC2-00000".* });
+    _ = try bc.session.createPage();
+    try ctx.processMessage(.{ .id = 70, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/stop_loading/streaming.html" } });
+
+    // Tick until the first chunk has arrived; the server holds the rest back.
+    var runner = bc.session.runner(.{});
+    const page_frame_id = (try testing.firstTarget(bc)).frame_id.?;
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        _ = try runner.tickForFrame(page_frame_id, 20, .{});
+        const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+        if (bc.session.browser.http_client.findTransfer(frame._req_id)) |transfer| {
+            if (std.mem.find(u8, transfer.res.buffer.items(), "first") != null) {
+                break;
+            }
+        }
+        if (attempts == 200) {
+            return error.FirstChunkNeverArrived;
+        }
+    }
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    const frame_id = id.toFrameId(frame._frame_id);
+    try ctx.processMessage(.{ .id = 71, .method = "Page.setDocumentContent", .params = .{
+        .frameId = &frame_id,
+        .html = "<p id=\"x\">hello</p>",
+    } });
+    try ctx.expectSentError(-32000, "Document is still loading", .{ .id = 71 });
+
+    // Don't wait out the server's held-back second chunk.
+    try ctx.processMessage(.{ .id = 72, .method = "Page.stopLoading" });
+    try ctx.expectSentResult(null, .{ .id = 72 });
+    try testing.waitForPage(bc);
+}
+
 test "cdp.page: stopLoading finishes a streaming document with what has arrived" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -2185,13 +2778,14 @@ test "cdp.page: stopLoading finishes a streaming document with what has arrived"
 
     // Tick until the first chunk has arrived; the server holds the rest back.
     var runner = bc.session.runner(.{});
-    const frame_id = bc.page_handle.?.frame_id;
+    const target = try testing.firstTarget(bc);
+    const frame_id = target.frame_id.?;
     var attempts: usize = 0;
     while (true) : (attempts += 1) {
         _ = try runner.tickForFrame(frame_id, 20, .{});
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         if (bc.session.browser.http_client.findTransfer(frame._req_id)) |transfer| {
-            if (std.mem.find(u8, transfer.res.buffer.items, "first") != null) {
+            if (std.mem.find(u8, transfer.res.buffer.items(), "first") != null) {
                 break;
             }
         }
@@ -2206,7 +2800,7 @@ test "cdp.page: stopLoading finishes a streaming document with what has arrived"
 
     // Blink semantics: the parser is cancelled, the document finishes with
     // what arrived, and load fires. No "Navigation failed" placeholder.
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = target.mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
     frame.js.localScope(&ls);
     defer ls.deinit();
@@ -2219,7 +2813,8 @@ test "cdp.page: stopLoading cancels an uncommitted root navigation" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SL2", .session_id = "SID-SL2", .target_id = "TID-SL2-000000".*, .url = "hi.html" });
-    const live = bc.mainPage() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const live = target.mainPage() orelse unreachable;
 
     // Slow origin: no headers arrive before we stop, so the navigation never commits.
     try ctx.processMessage(.{ .id = 50, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html?delay_ms=1000" } });
@@ -2232,8 +2827,8 @@ test "cdp.page: stopLoading cancels an uncommitted root navigation" {
 
     // ...and the live page is untouched and still scriptable.
     try testing.expectEqual(null, bc.session.replacementOf(live));
-    try testing.expect(live == bc.mainPage().?);
-    const frame = bc.mainFrame() orelse unreachable;
+    try testing.expect(live == target.mainPage().?);
+    const frame = target.mainFrame() orelse unreachable;
     try testing.expect(std.mem.endsWith(u8, frame.url, "/hi.html"));
 
     var ls: js.Local.Scope = undefined;
@@ -2250,7 +2845,8 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FR", .session_id = "SID-FR", .target_id = "TID-FR-0000000".*, .url = "hi.html" });
-    const live = bc.mainPage() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const live = target.mainPage() orelse unreachable;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -2259,7 +2855,7 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
 
     {
         // Aborted is a cancel: the live page stays.
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
@@ -2271,10 +2867,10 @@ test "cdp.page: Fetch.failRequest on a script navigation" {
     try ctx.expectSentEvent("Network.loadingFailed", .{ .errorText = "net::ERR_ABORTED", .canceled = true }, .{});
     try testing.waitForPage(bc);
     try testing.expectEqual(null, bc.session.replacementOf(live));
-    try testing.expect(live == bc.mainPage().?);
+    try testing.expect(live == target.mainPage().?);
 
     {
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
@@ -2300,8 +2896,9 @@ test "cdp.frame: reload replays POST navigation" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A6";
-    _ = try bc.attachPrimarySession("SID-X");
-    bc.target_id = "TID-A6-0000000".*;
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-X", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-A6-0000000".*;
 
     // First navigation: POST a form-style payload to /echo_method.
     {
@@ -2316,7 +2913,7 @@ test "cdp.frame: reload replays POST navigation" {
 
     // Sanity: the body confirms a POST round-tripped.
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2331,7 +2928,7 @@ test "cdp.frame: reload replays POST navigation" {
     try testing.waitForPage(bc);
 
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2352,8 +2949,9 @@ test "cdp.frame: reload after POST→redirect drops the POST" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A6R";
-    _ = try bc.attachPrimarySession("SID-XR");
-    bc.target_id = "TID-A6R-000000".*;
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-XR", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-A6R-000000".*;
 
     // First navigation: POST /redirect_to_echo → 302 → GET /echo_method.
     {
@@ -2368,7 +2966,7 @@ test "cdp.frame: reload after POST→redirect drops the POST" {
 
     // Sanity: after the redirect, the loaded page is /echo_method via GET.
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2382,7 +2980,7 @@ test "cdp.frame: reload after POST→redirect drops the POST" {
     try testing.waitForPage(bc);
 
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2397,7 +2995,8 @@ test "cdp.frame: navigate inherits original fragment across redirect" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const target = try testing.firstTarget(bc);
 
     {
         // Location: /redirect-target  (no fragment) — must inherit #myfrag.
@@ -2408,7 +3007,7 @@ test "cdp.frame: navigate inherits original fragment across redirect" {
         });
         try testing.waitForPage(bc);
 
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/redirect-target#myfrag", frame.url);
     }
 
@@ -2421,7 +3020,7 @@ test "cdp.frame: navigate inherits original fragment across redirect" {
         });
         try testing.waitForPage(bc);
 
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/redirect-target#target_fragment", frame.url);
     }
 
@@ -2434,7 +3033,7 @@ test "cdp.frame: navigate inherits original fragment across redirect" {
         });
         try testing.waitForPage(bc);
 
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/redirect-target", frame.url);
     }
 }
@@ -2446,7 +3045,7 @@ test "cdp.frame: navigate renders body of 3xx response without Location" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-3XX", .url = "hi.html", .target_id = "FID-0000003XX0".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-3XX", .url = "hi.html", .target_id = "FID-0000003XX0".* });
 
     try ctx.processMessage(.{
         .id = 50,
@@ -2455,7 +3054,7 @@ test "cdp.frame: navigate renders body of 3xx response without Location" {
     });
     try testing.waitForPage(bc);
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/303-no-location", frame.url);
 
     var ls: js.Local.Scope = undefined;
@@ -2473,7 +3072,7 @@ test "cdp.frame: navigate does not follow Location on a non-redirect 3xx" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-300L", .url = "hi.html", .target_id = "FID-0000003000".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-300L", .url = "hi.html", .target_id = "FID-0000003000".* });
 
     try ctx.processMessage(.{
         .id = 51,
@@ -2482,7 +3081,7 @@ test "cdp.frame: navigate does not follow Location on a non-redirect 3xx" {
     });
     try testing.waitForPage(bc);
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/300-with-location", frame.url);
 
     var ls: js.Local.Scope = undefined;
@@ -2496,19 +3095,19 @@ test "cdp.frame: navigate answers with errorText when the navigation fails" {
     testing.silenceLog(&.{.frame});
 
     // A root navigation that fails before commit (here: connection refused —
-    // nothing listens on port 1) must still answer the Page.navigate command.
+    // nothing listens on port 65534) must still answer the Page.navigate command.
     // Chrome resolves it with an errorText field ("present if and only if
     // navigation has failed"); leaving the command id unanswered forever
     // deadlocks clients that await the response.
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-NAVF", .url = "hi.html", .target_id = "FID-000000NAVF".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NAVF", .url = "hi.html", .target_id = "FID-000000NAVF".* });
 
     try ctx.processMessage(.{
         .id = 52,
         .method = "Page.navigate",
-        .params = .{ .url = "http://127.0.0.1:1/unreachable" },
+        .params = .{ .url = "http://127.0.0.1:65534/unreachable" },
     });
     try testing.waitForPage(bc);
 
@@ -2520,9 +3119,9 @@ test "cdp.frame: navigate answers with errorText when the navigation fails" {
 
     // As in Chrome, an error document replaces the active one, and committing
     // it doesn't answer the command a second time.
-    try ctx.expectSentEvent("Page.frameNavigated", .{ .frame = .{ .url = "http://127.0.0.1:1/unreachable", .loaderId = "LID-0000000002" } }, .{});
-    const frame = bc.mainFrame() orelse unreachable;
-    try testing.expectEqualSlices(u8, "http://127.0.0.1:1/unreachable", frame.url);
+    try ctx.expectSentEvent("Page.frameNavigated", .{ .frame = .{ .url = "http://127.0.0.1:65534/unreachable", .loaderId = "LID-0000000002" } }, .{});
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    try testing.expectEqualSlices(u8, "http://127.0.0.1:65534/unreachable", frame.url);
 
     // The error document's frameNavigated precedes the answer: a client that
     // navigates again on the answer must not take it for its own navigation.
@@ -2553,28 +3152,29 @@ test "cdp.frame: a failed script navigation commits an error document" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-SNF", .session_id = "SID-SNF", .url = "hi.html", .target_id = "FID-0000000SNF".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SNF", .session_id = "SID-SNF", .url = "hi.html", .target_id = "FID-0000000SNF".* });
+    const target = try testing.firstTarget(bc);
     try ctx.processMessage(.{ .id = 1, .method = "Page.setLifecycleEventsEnabled", .sessionId = "SID-SNF", .params = .{ .enabled = true } });
 
     {
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
-        _ = try ls.local.exec("location.assign('http://127.0.0.1:1/unreachable')", null);
+        _ = try ls.local.exec("location.assign('http://127.0.0.1:65534/unreachable')", null);
     }
     // Outside the scope: the navigation destroys the page it's entered on.
     try testing.waitForPage(bc);
 
-    try ctx.expectSentEvent("Page.frameNavigated", .{ .frame = .{ .url = "http://127.0.0.1:1/unreachable", .loaderId = "LID-0000000002" } }, .{ .session_id = "SID-SNF" });
+    try ctx.expectSentEvent("Page.frameNavigated", .{ .frame = .{ .url = "http://127.0.0.1:65534/unreachable", .loaderId = "LID-0000000002" } }, .{ .session_id = "SID-SNF" });
     try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "DOMContentLoaded", .loaderId = "LID-0000000002" }, .{ .session_id = "SID-SNF" });
     try ctx.expectSentEvent("Page.lifecycleEvent", .{ .name = "load", .loaderId = "LID-0000000002" }, .{ .session_id = "SID-SNF" });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = target.mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
     frame.js.localScope(&ls);
     defer ls.deinit();
-    const v = try ls.local.exec("document.readyState === 'complete' && document.querySelector('h1')?.textContent === 'Navigation failed' && location.href === 'http://127.0.0.1:1/unreachable'", null);
+    const v = try ls.local.exec("document.readyState === 'complete' && document.querySelector('h1')?.textContent === 'Navigation failed' && location.href === 'http://127.0.0.1:65534/unreachable'", null);
     try testing.expect(v.toBool());
 }
 
@@ -2587,11 +3187,12 @@ test "cdp.frame: navigate to about:blank replaces a non-blank document" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-AB", .url = "hi.html", .target_id = "TID-AB-0000000".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-AB", .url = "hi.html", .target_id = "TID-AB-0000000".* });
+    const target = try testing.firstTarget(bc);
 
     // Precondition: the tab is on a non-blank document.
     {
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         try testing.expect(std.mem.endsWith(u8, frame.url, "/hi.html"));
     }
 
@@ -2599,7 +3200,7 @@ test "cdp.frame: navigate to about:blank replaces a non-blank document" {
     try testing.waitForPage(bc);
 
     // The active frame must now point at the replaced about:blank document.
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = target.mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "about:blank", frame.url);
 
     // ...and the active page's JS context must agree — the exact symptom in the
@@ -2620,8 +3221,9 @@ test "cdp.frame: first navigation replaces the bootstrap about:blank global" {
     try ctx.processMessage(.{ .id = 69, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 70, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     const bc = &ctx.cdp().browser_context.?;
+    const target = try testing.firstTarget(bc);
     {
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "about:blank", frame.url);
     }
 
@@ -2632,11 +3234,11 @@ test "cdp.frame: first navigation replaces the bootstrap about:blank global" {
         .id = 71,
         .method = "Runtime.evaluate",
         .params = .{ .expression = "window.leak = 'set-on-about-blank'; window.leak" },
-        .sessionId = bc.session_id.?,
+        .sessionId = target.session_id.?,
     });
     try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "set-on-about-blank" } }, .{ .id = 71 });
     {
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
@@ -2649,11 +3251,11 @@ test "cdp.frame: first navigation replaces the bootstrap about:blank global" {
         .id = 72,
         .method = "Page.navigate",
         .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" },
-        .sessionId = bc.session_id.?,
+        .sessionId = target.session_id.?,
     });
     try testing.waitForPage(bc);
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = target.mainFrame() orelse unreachable;
     try testing.expect(std.mem.endsWith(u8, frame.url, "/cdp/dom1.html"));
 
     // The leaked global must be gone: the navigation created a fresh global.
@@ -2671,9 +3273,10 @@ test "cdp.frame: first navigation of a pristine bootstrap about:blank navigates 
     defer ctx.deinit();
 
     var bc = try ctx.loadBrowserContext(.{ .id = "BID-PRS", .target_id = "TID-PRS-000000".* });
-    _ = try bc.attachPrimarySession("SID-PRS");
+    const target = try testing.firstTarget(bc);
+    _ = try target.attachPrimarySession("SID-PRS", &bc.cdp.link);
     _ = try bc.session.createPage();
-    const before = bc.mainFrame() orelse unreachable;
+    const before = target.mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "about:blank", before.url);
 
     try ctx.processMessage(.{
@@ -2683,7 +3286,7 @@ test "cdp.frame: first navigation of a pristine bootstrap about:blank navigates 
     });
     try testing.waitForPage(bc);
 
-    const after = bc.mainFrame() orelse unreachable;
+    const after = target.mainFrame() orelse unreachable;
     try testing.expect(before == after);
     try testing.expect(std.mem.endsWith(u8, after.url, "/cdp/dom1.html"));
 }
@@ -2700,8 +3303,9 @@ test "cdp.frame: anchor click sends Referer matching the originating page" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A18";
-    _ = try bc.attachPrimarySession("SID-A18");
-    bc.target_id = "TID-A18-000000".*;
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-A18-000000".*;
 
     // Initial navigation to the page hosting the anchor — driven directly via
     // Frame.navigate(.address_bar), so this request itself has no Referer.
@@ -2715,7 +3319,7 @@ test "cdp.frame: anchor click sends Referer matching the originating page" {
     // (.reason = .script), which must capture the originating frame's URL as
     // the Referer for the queued navigation.
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2727,7 +3331,7 @@ test "cdp.frame: anchor click sends Referer matching the originating page" {
     // After the click navigation completes, the loaded page is /echo_referer
     // and its body echoes the Referer header the server actually saw.
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2750,8 +3354,9 @@ test "cdp.frame: address-bar Page.navigate sends no Referer" {
     _ = try cdp_inst.createBrowserContext();
     var bc = &cdp_inst.browser_context.?;
     bc.id = "BID-A18B";
-    _ = try bc.attachPrimarySession("SID-A18B");
-    bc.target_id = "TID-A18B-00000".*;
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18B", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-A18B-00000".*;
 
     {
         const page = try bc.session.createPage();
@@ -2760,7 +3365,7 @@ test "cdp.frame: address-bar Page.navigate sends no Referer" {
     }
 
     {
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2773,7 +3378,7 @@ test "cdp.frame: Page.navigate referrer goes through the referrer policy" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-NREF", .url = "hi.html", .target_id = "FID-000000NREF".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NREF", .url = "hi.html", .target_id = "FID-000000NREF".* });
 
     const cases = [_]struct { referrer: [:0]const u8, policy: ?[]const u8, expected: []const u8 }{
         .{ .referrer = "http://ref.example/path?q=1", .policy = null, .expected = "referer=http://ref.example/" },
@@ -2792,7 +3397,7 @@ test "cdp.frame: Page.navigate referrer goes through the referrer policy" {
         });
         try testing.waitForPage(bc);
 
-        const f = bc.mainFrame() orelse unreachable;
+        const f = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
         var ls: js.Local.Scope = undefined;
         f.js.localScope(&ls);
         defer ls.deinit();
@@ -2836,7 +3441,7 @@ test "cdp.frame: addScriptToEvaluateOnNewDocument runImmediately evaluates in th
     });
     try ctx.expectSentResult(.{ .identifier = "2" }, .{ .id = 31 });
 
-    const f = bc.mainFrame() orelse unreachable;
+    const f = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
     f.js.localScope(&ls);
     defer ls.deinit();
@@ -2848,7 +3453,7 @@ test "cdp.frame: addScriptToEvaluateOnNewDocument" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
     {
         // Register a script — should return unique identifier "1"
@@ -2885,7 +3490,7 @@ test "cdp.frame: addScriptToEvaluateOnNewDocument" {
             .frame = .{ .loaderId = "LID-0000000002" },
         }, .{});
 
-        const frame = bc.mainFrame() orelse unreachable;
+        const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
@@ -2893,6 +3498,45 @@ test "cdp.frame: addScriptToEvaluateOnNewDocument" {
 
         const test_val = try ls.local.exec("window.__test2", null);
         try testing.expectEqual(2, try test_val.toI32());
+    }
+}
+
+test "cdp.frame: navigateToHistoryEntry restores an entry of the same document in place" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-B3", .url = "hi.html", .target_id = "TID-B3-0000000".* });
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\window.__marker = 'kept';
+            \\window.__pops = [];
+            \\addEventListener('popstate', (e) => __pops.push(location.pathname + ' ' + JSON.stringify(e.state)));
+            \\history.pushState({n: 1}, '', '/next');
+        , null);
+    }
+
+    // Entry 1 is hi.html, entry 2 the pushState one. Going back to entry 1
+    // must not reload the document: like history.back(), it restores the
+    // entry in place and fires popstate, then answers at once.
+    try ctx.processMessage(.{
+        .id = 50,
+        .method = "Page.navigateToHistoryEntry",
+        .params = .{ .entryId = 1 },
+    });
+    try ctx.expectSentResult(null, .{ .id = 50 });
+
+    try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/src/browser/tests/hi.html", frame.url);
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        const v = try ls.local.exec("window.__marker + '|' + __pops.join(',')", null);
+        try testing.expectEqualSlices(u8, "kept|/src/browser/tests/hi.html null", try v.toStringSlice());
     }
 }
 
@@ -2910,7 +3554,8 @@ test "cdp.frame: getNavigationHistory + navigateToHistoryEntry" {
         try ctx.expectSentError(-31998, "BrowserContextNotLoaded", .{ .id = 11 });
     }
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-B2", .url = "cdp/dom1.html", .target_id = "TID-B2-0000000".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-B2", .url = "cdp/dom1.html", .target_id = "TID-B2-0000000".* });
+    const target = try testing.firstTarget(bc);
 
     // Build up history: dom1.html (from loadBrowserContext) → dom2.html → dom3.html.
     {
@@ -2972,7 +3617,7 @@ test "cdp.frame: getNavigationHistory + navigateToHistoryEntry" {
         });
         try testing.waitForPage(bc);
 
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html", f.url);
     }
 
@@ -2985,7 +3630,7 @@ test "cdp.frame: getNavigationHistory + navigateToHistoryEntry" {
         });
         try testing.waitForPage(bc);
 
-        const f = bc.mainFrame() orelse unreachable;
+        const f = target.mainFrame() orelse unreachable;
         try testing.expectEqualSlices(u8, "http://127.0.0.1:9582/src/browser/tests/cdp/dom2.html", f.url);
     }
 
@@ -3004,9 +3649,9 @@ test "cdp.frame: history.pushState emits Page.navigatedWithinDocument" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
     {
         var ls: js.Local.Scope = undefined;
@@ -3030,9 +3675,9 @@ test "cdp.frame: a fragment navigation emits Page.navigatedWithinDocument" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
     {
         var ls: js.Local.Scope = undefined;
@@ -3054,9 +3699,9 @@ test "cdp.frame: a same-document history traversal emits Page.navigatedWithinDoc
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
     {
         var ls: js.Local.Scope = undefined;
@@ -3083,9 +3728,9 @@ test "cdp.frame: a fragment navigation to the current URL emits Page.navigatedWi
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
     {
         var ls: js.Local.Scope = undefined;
@@ -3102,13 +3747,52 @@ test "cdp.frame: a fragment navigation to the current URL emits Page.navigatedWi
     });
 }
 
+test "cdp.frame: Page.navigate to a new fragment of the current URL stays in the document" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NF", .session_id = "SID-NF", .target_id = "TID-NF-0000000".*, .url = "hi.html" });
+    const target = try testing.firstTarget(bc);
+    const live = target.mainPage() orelse unreachable;
+
+    {
+        const frame = target.mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.kept = 1", null);
+    }
+
+    try ctx.processMessage(.{ .id = 60, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html#a" } });
+
+    // Chrome answers a same-document navigation without a loaderId.
+    try ctx.expectSentResult(.{ .frameId = "FID-0000000001" }, .{ .id = 60 });
+    try ctx.expectSentEvent("Page.navigatedWithinDocument", .{
+        .frameId = "FID-0000000001",
+        .navigationType = "fragment",
+        .url = "http://127.0.0.1:9582/src/browser/tests/hi.html#a",
+    }, .{ .session_id = "SID-NF" });
+
+    // No new page: the document, and its script state, stay.
+    try testing.expectEqual(null, bc.session.replacementOf(live));
+    try testing.expect(live == target.mainPage().?);
+    const frame = target.mainFrame() orelse unreachable;
+    try testing.expect(std.mem.endsWith(u8, frame.url, "/hi.html#a"));
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const v = try ls.local.exec("window.kept === 1 && location.hash === '#a'", null);
+    try testing.expect(v.toBool());
+}
+
 test "cdp.frame: Page.navigatedWithinDocument precedes navigations from listeners" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
-    var bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-9", .url = "hi.html", .target_id = "FID-000000000X".* });
 
-    const frame = bc.mainFrame() orelse unreachable;
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
 
     {
         var ls: js.Local.Scope = undefined;
@@ -3148,4 +3832,98 @@ fn expectNavigatedWithinDocument(ctx: *testing.TestContext, expected: []const []
         i += 1;
     }
     try testing.expectEqual(expected.len, i);
+}
+
+test "cdp.page: Page events reach the other sessions that enabled Page" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-PE", .session_id = "SID-PE", .url = "hi.html", .target_id = "FID-00000000PE".* });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-ON", null, &bc.cdp.link);
+    _ = try bc.attachSession(target, "SID-OFF", null, &bc.cdp.link);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-ON" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.enable", .sessionId = "SID-OFF" });
+    try ctx.processMessage(.{ .id = 3, .method = "Page.disable", .sessionId = "SID-OFF" });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-OFF" });
+
+    {
+        const frame = target.mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("location.assign('http://127.0.0.1:65534/unreachable')", null);
+    }
+    // Outside the scope: the navigation destroys the page it's entered on.
+    try testing.waitForPage(bc);
+
+    const navigated = .{ .frame = .{ .url = "http://127.0.0.1:65534/unreachable" } };
+    try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-PE" });
+    try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-ON" });
+    try ctx.expectSentEvent("Page.loadEventFired", null, .{ .session_id = "SID-ON" });
+
+    // the primary gets them without enabling Page, a disabled session doesn't
+    for (ctx.received.items) |msg| {
+        const session_id = msg.object.get("sessionId") orelse continue;
+        try testing.expect(std.mem.eql(u8, session_id.string, "SID-OFF") == false or msg.object.get("method") == null);
+    }
+}
+
+test "cdp.page: javascriptDialogClosed follows each dialog with its answer" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-X", .url = "cdp/dialog.html" });
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
+    const frame_id = id.toFrameId(frame._frame_id);
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // No answer saved: confirm() gets false.
+    try ls.local.eval("confirm('c1')", null);
+    try expectDialogEvents(&ctx, &frame_id, "c1", false, "");
+
+    try ctx.processMessage(.{ .id = 1, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("confirm('c2')", null);
+    try expectDialogEvents(&ctx, &frame_id, "c2", true, "");
+
+    try ctx.processMessage(.{ .id = 2, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true, .promptText = "typed" } });
+    try ls.local.eval("prompt('p1', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p1", true, "typed");
+
+    // Accepted without promptText: prompt() returns its default text.
+    try ctx.processMessage(.{ .id = 3, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("prompt('p2', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p2", true, "default");
+
+    try ls.local.eval("prompt('p3', 'default')", null);
+    try expectDialogEvents(&ctx, &frame_id, "p3", false, "");
+
+    try ctx.processMessage(.{ .id = 4, .method = "LP.handleJavaScriptDialog", .params = .{ .accept = true } });
+    try ls.local.eval("alert('a1')", null);
+    try expectDialogEvents(&ctx, &frame_id, "a1", true, "");
+}
+
+// The dialog's two events are the last messages sent: opening, then closed.
+fn expectDialogEvents(ctx: *testing.TestContext, frame_id: []const u8, message: []const u8, result: bool, user_input: []const u8) !void {
+    // Waits for the opening event, which also reads the closed one.
+    try ctx.expectSentEvent("Page.javascriptDialogOpening", .{ .message = message }, .{ .session_id = "SID-X" });
+    const received = ctx.received.items;
+    try testing.expect(received.len >= 2);
+
+    const opening = received[received.len - 2].object;
+    try testing.expectEqualSlices(u8, "Page.javascriptDialogOpening", opening.get("method").?.string);
+    const opening_params = opening.get("params").?.object;
+    try testing.expectEqualSlices(u8, message, opening_params.get("message").?.string);
+    try testing.expectEqualSlices(u8, frame_id, opening_params.get("frameId").?.string);
+
+    const closed = received[received.len - 1].object;
+    try testing.expectEqualSlices(u8, "Page.javascriptDialogClosed", closed.get("method").?.string);
+    try testing.expectEqualSlices(u8, "SID-X", closed.get("sessionId").?.string);
+    const params = closed.get("params").?.object;
+    try testing.expectEqualSlices(u8, frame_id, params.get("frameId").?.string);
+    try testing.expectEqual(result, params.get("result").?.bool);
+    try testing.expectEqualSlices(u8, user_input, params.get("userInput").?.string);
 }

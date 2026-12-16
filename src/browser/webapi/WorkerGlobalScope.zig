@@ -60,7 +60,9 @@ const WorkerGlobalScope = @This();
 pub const Proto = EventTarget;
 
 _type: Type,
-_frame: *Frame,
+/// The `Frame` that created the `Worker`. Dedicated worker goes away with it;
+/// a shared or `ServiceWorker` belongs to the `Page` and can outlive it.
+_frame: JS.FrameHandle,
 _is_module: bool,
 
 // Meant to follow the same field naming as Page so that an anytype of generic
@@ -69,7 +71,7 @@ _is_module: bool,
 page: *Page,
 _session: *Session,
 _factory: *Factory,
-_identity: JS.Identity = .{},
+_identity: JS.Identity,
 _http_owner: HttpClient.Owner,
 
 arena: Allocator,
@@ -91,11 +93,13 @@ js: *JS.Context,
 // HTTP attribution
 _frame_id: u32,
 _loader_id: u32,
+// The creating frame's, captured at creation since the worker can outlive it.
+_document_frame_id: u32,
 
 // Event management for non-DOM targets in worker context
 _event_manager: EventManagerBase,
 
-// Links in page.worker_scopes
+// Links in PageGroup.worker_scopes
 _page_node: std.DoublyLinkedList.Node = .{},
 
 // Handles module imports (static + dynamic). No parser integration since
@@ -161,16 +165,17 @@ pub fn init(
             ._local_arena = local_arena,
             .call_arena = call_arena.allocator(),
             .local_arena = local_arena.allocator(),
-            ._frame = frame,
+            ._frame = frame.handle(),
             .page = frame.page,
             ._session = session,
-            ._identity = .{},
+            ._identity = .{ .allocator = session.browser.app.allocator },
             ._type = undefined,
             ._proto = undefined,
             ._factory = factory,
             ._is_module = is_module,
             ._frame_id = frame_id,
             ._loader_id = loader_id,
+            ._document_frame_id = frame._frame_id,
             ._event_manager = .init(arena),
             ._script_manager = undefined,
             ._location = .{ ._url = url },
@@ -180,6 +185,7 @@ pub fn init(
         leaf_value,
     });
     const self = leaf._proto;
+    errdefer self._identity.deinit();
     self._type = @unionInit(Type, @tagName(tag), leaf);
 
     self._http_owner = GlobalScope.initHttpOwner(.{ .worker = self });
@@ -204,7 +210,7 @@ pub fn init(
     // features like BroadcastChannel can reach across the page/worker boundary.
     try self.js.setOrigin(self.origin);
 
-    self.page.worker_scopes.append(&self._page_node);
+    self.page.group.worker_scopes.append(&self._page_node);
     return leaf;
 }
 
@@ -213,7 +219,7 @@ pub fn deinit(self: *WorkerGlobalScope) void {
     const session = page.session;
     const browser = session.browser;
 
-    page.worker_scopes.remove(&self._page_node);
+    page.group.worker_scopes.remove(&self._page_node);
     browser.http_client.abortOwner(&self._http_owner);
 
     // Close this worker's MessagePorts before the context dies: this severs
@@ -270,7 +276,8 @@ pub fn hasDirectListeners(self: *WorkerGlobalScope, target: *EventTarget, typ: [
 // Workers don't have their own Referer; per spec, dedicated worker requests
 // use the parent document's URL. Delegate to the owning frame.
 pub fn headersForRequest(self: *WorkerGlobalScope, transfer: *HttpClient.Transfer, opts: JS.Execution.HeadersForRequestOptions) !void {
-    return self._frame.headersForRequest(transfer, opts);
+    const frame = self._frame.get() orelse return;
+    return frame.headersForRequest(transfer, opts);
 }
 
 pub fn isSameOrigin(self: *const WorkerGlobalScope, url: [:0]const u8) bool {
@@ -297,16 +304,20 @@ fn getSelf(self: *WorkerGlobalScope) *WorkerGlobalScope {
     return self;
 }
 
-fn setSelf(self: *WorkerGlobalScope, value: JS.Value) void {
-    self.replaceGlobalProperty(value, "self");
-}
-
 pub fn getConsole(self: *WorkerGlobalScope) *Console {
     return &self._console;
 }
 
 fn setConsole(self: *WorkerGlobalScope, value: JS.Value) void {
     self.replaceGlobalProperty(value, "console");
+}
+
+fn getOrigin(self: *const WorkerGlobalScope) []const u8 {
+    return self.origin orelse "null";
+}
+
+fn setOrigin(self: *WorkerGlobalScope, value: JS.Value) void {
+    self.replaceGlobalProperty(value, "origin");
 }
 
 fn getCrypto(self: *WorkerGlobalScope) *Crypto {
@@ -323,10 +334,6 @@ fn getScheduler(self: *WorkerGlobalScope) *Scheduler {
 
 pub fn performance(self: *WorkerGlobalScope) *Performance {
     return self._performance;
-}
-
-fn getIsSecureContext(self: *const WorkerGlobalScope) bool {
-    return self._secure_context;
 }
 
 pub fn getLocation(self: *WorkerGlobalScope) *WorkerLocation {
@@ -366,13 +373,13 @@ pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, pro
     }, self.page)).asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(self.page);
+    defer event.releaseRef(self.page.group);
 
     try self.dispatch(target, event, .{});
     return event._prevent_default;
 }
 
-fn importScripts(self: *WorkerGlobalScope, urls: []const [:0]const u8) !void {
+fn importScripts(self: *WorkerGlobalScope, urls: JS.Variadic([:0]const u8)) !void {
     if (self._is_module) {
         // not allowed to be called when the worker type is module (scripts should
         // use actual imports).
@@ -384,7 +391,7 @@ fn importScripts(self: *WorkerGlobalScope, urls: []const [:0]const u8) !void {
     const arena = try session.getArena(.small, "importScript");
     defer arena.release();
 
-    for (urls) |url| {
+    for (urls.values) |url| {
         defer arena.resetRetain();
         try self.importScript(arena.allocator(), url);
     }
@@ -429,7 +436,7 @@ fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !
     try_catch.init(&ls.local);
     defer try_catch.deinit();
 
-    _ = ls.local.eval(response.body.items, url) catch |err| {
+    _ = ls.local.eval(response.body.items(), url) catch |err| {
         self.page.recordJsError(err);
         const caught = try_catch.caughtOrError(arena, err);
         log.warn(.page_error, "uncaught exception", .{ .url = resolved_url, .caught = caught });
@@ -439,14 +446,22 @@ fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !
     ls.local.runMacrotasks();
 }
 
+// See Window.reportError.
 pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
+    return self.reportException(.{ .value = err });
+}
+
+// See Window.reportException.
+pub fn reportException(self: *WorkerGlobalScope, thrown: JS.Thrown) !void {
     if (self.isClosedDedicated()) return;
-    // See Window.reportError: an exception thrown while reporting isn't reported.
+    const err = thrown.value;
+
+    // See Window.reportException: an exception thrown while reporting isn't reported.
     if (self._reporting_error) {
         return;
     }
 
-    // See Window.reportError: keeps the call_arena alive while reporting.
+    // See Window.reportException: keeps the call_arena alive while reporting.
     const call_depth = self.js.call_depth;
     self.js.call_depth = call_depth + 1;
     defer self.js.call_depth = call_depth;
@@ -458,7 +473,7 @@ pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
     self._reporting_error = true;
     defer self._reporting_error = false;
 
-    const location = err.errorLocation(err.local.call_arena) catch JS.Value.ErrorLocation{};
+    const location = thrown.errorLocation(err.local.call_arena) catch JS.Value.ErrorLocation{};
 
     const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), .{
         .@"error" = try err.persist(),
@@ -473,7 +488,7 @@ pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
     const event = error_event.asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(self.page);
+    defer event.releaseRef(self.page.group);
 
     // onerror is called with the event's fields (see Listener.run).
     try self.dispatch(self.asEventTarget(), event, .{});
@@ -496,11 +511,11 @@ fn queueMicrotask(self: *WorkerGlobalScope, cb: JS.Function) void {
     self.js.queueMicrotaskFunc(cb);
 }
 
-pub fn setTimeout(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?i32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
+pub fn setTimeout(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?i32, params: JS.Variadic(JS.Value.Global), exec: *JS.Execution) !u32 {
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = false,
-        .params = params,
+        .params = params.values,
         .name = "worker.setTimeout",
     });
 }
@@ -509,11 +524,11 @@ fn clearTimeout(self: *WorkerGlobalScope, id: u32) void {
     self._timers.clear(id);
 }
 
-pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?i32, params: []JS.Value.Global, exec: *JS.Execution) !u32 {
+pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?i32, params: JS.Variadic(JS.Value.Global), exec: *JS.Execution) !u32 {
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = true,
-        .params = params,
+        .params = params.values,
         .name = "worker.setInterval",
     });
 }
@@ -569,8 +584,10 @@ pub const JsApi = struct {
             return wgs.performance();
         }
     }.wrap, null, .{});
-    pub const self = bridge.accessor(WorkerGlobalScope.getSelf, WorkerGlobalScope.setSelf, .{});
+    // Not [Replaceable], unlike Window.self.
+    pub const self = bridge.accessor(WorkerGlobalScope.getSelf, null, .{});
     pub const location = bridge.accessor(WorkerGlobalScope.getLocation, null, .{});
+    pub const origin = bridge.accessor(WorkerGlobalScope.getOrigin, WorkerGlobalScope.setOrigin, .{});
     pub const indexedDB = bridge.accessor(WorkerGlobalScope.getIndexedDB, null, .{});
     pub const caches = bridge.accessor(WorkerGlobalScope.getCaches, null, .{});
 
@@ -590,5 +607,5 @@ pub const JsApi = struct {
     pub const setInterval = bridge.function(WorkerGlobalScope.setInterval, .{});
     pub const clearInterval = bridge.function(WorkerGlobalScope.clearInterval, .{});
 
-    pub const isSecureContext = bridge.accessor(WorkerGlobalScope.getIsSecureContext, null, .{});
+    pub const isSecureContext = bridge.fastAccessor("_secure_context", null);
 };

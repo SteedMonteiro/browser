@@ -25,13 +25,11 @@ const NodeRegistry = @import("../../../NodeRegistry.zig");
 
 const dump = @import("../../../browser/dump.zig");
 const js = @import("../../../browser/js/js.zig");
-const Page = @import("../../../browser/Page.zig");
 const Frame = @import("../../../browser/Frame.zig");
-const File = @import("../../../browser/webapi/File.zig");
-const Blob = @import("../../../browser/webapi/Blob.zig");
-const Factory = @import("../../../browser/Factory.zig");
+const file_input = @import("../../file_input.zig");
 const xpath = @import("../../../browser/xpath/Evaluator.zig");
 const DOMNode = @import("../../../browser/webapi/Node.zig");
+const Range = @import("../../../browser/webapi/Range.zig");
 const Input = @import("../../../browser/webapi/element/html/Input.zig");
 const Selector = @import("../../../browser/webapi/selector/Selector.zig");
 
@@ -58,6 +56,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         requestNode,
         setFileInputFiles,
         focus,
+        getNodeForLocation,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
@@ -79,6 +78,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .requestNode => return requestNode(cmd),
         .setFileInputFiles => return setFileInputFiles(cmd),
         .focus => return focus(cmd),
+        .getNodeForLocation => return getNodeForLocation(cmd),
     }
 }
 
@@ -91,15 +91,11 @@ fn getDocument(cmd: *CDP.Command) !void {
     };
     const params = try cmd.params(Params) orelse Params{};
 
-    if (params.pierce) {
-        log.debug(.not_implemented, "DOM.getDocument", .{ .param = "pierce" });
-    }
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
-
-    const node = try bc.node_registry.register(frame.window._document.asNode());
-    return cmd.sendResult(.{ .root = bc.nodeWriter(node, .{ .depth = params.depth }) }, .{});
+    const node = try target.node_registry.register(frame.window._document.asNode());
+    return cmd.sendResult(.{ .root = try target.nodeWriter(node, .{ .depth = params.depth, .pierce = params.pierce }) }, .{});
 }
 
 // Closed set of XPath 1.0 named axes. Matched literally before `::` so
@@ -159,24 +155,24 @@ fn performSearch(cmd: *CDP.Command) !void {
         includeUserAgentShadowDOM: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
     const root = frame.window._document.asNode();
 
     if (isXPathQuery(params.query)) {
         const arena = try frame.getArena(.medium, "DOM.performSearch");
         defer arena.release();
         const nodes = try xpath.searchAll(arena.allocator(), root, params.query, frame);
-        return finishSearch(cmd, bc, nodes);
+        return finishSearch(cmd, target, nodes);
     }
 
     const list = try Selector.querySelectorAll(root, params.query, frame);
-    defer list.deinit(frame.page);
-    return finishSearch(cmd, bc, list._nodes);
+    defer list.deinit(frame.page_group);
+    return finishSearch(cmd, target, list._nodes);
 }
 
-fn finishSearch(cmd: *CDP.Command, bc: *CDP.BrowserContext, nodes: []const *DOMNode) !void {
-    const search = try bc.node_search_list.create(nodes);
+fn finishSearch(cmd: *CDP.Command, target: *CDP.Target, nodes: []const *DOMNode) !void {
+    const search = try target.node_search_list.create(nodes);
     try dispatchSetChildNodes(cmd, nodes);
     return cmd.sendResult(.{
         .searchId = search.name,
@@ -190,8 +186,8 @@ fn finishSearch(cmd: *CDP.Command, bc: *CDP.BrowserContext, nodes: []const *DOMN
 // We should dispatch a node only if it has never been sent.
 fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
     const arena = cmd.arena;
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const session_id = bc.session_id orelse return error.SessionIdNotLoaded;
+    const target = try cmd.target();
+    const session_id = target.session_id orelse return error.SessionIdNotLoaded;
 
     var parents: std.ArrayList(*NodeRegistry.Node) = .empty;
     for (dom_nodes) |dom_node| {
@@ -199,8 +195,8 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
         while (true) {
             const parent_node = current._parent orelse break;
 
-            const node = try bc.node_registry.register(parent_node);
-            if (bc.set_child_nodes_sent.contains(node.id)) {
+            const node = try target.node_registry.register(parent_node);
+            if (target.set_child_nodes_sent.contains(node.id)) {
                 break;
             }
             try parents.append(arena, node);
@@ -222,7 +218,7 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
         // Although our above loop won't add an already-sent node to `parents`
         // this can still be true because two nodes can share the same parent node
         // so we might have just sent the node a previous iteration of this loop
-        const gop = try bc.set_child_nodes_sent.getOrPut(bc.cdp.allocator, node.id);
+        const gop = try target.set_child_nodes_sent.getOrPut(target.cdp.allocator, node.id);
         if (gop.found_existing) continue;
 
         // If the node has no parent, it's the root node.
@@ -231,11 +227,11 @@ fn dispatchSetChildNodes(cmd: *CDP.Command, dom_nodes: []const *DOMNode) !void {
         const dom_parent = node.dom._parent orelse continue;
 
         // Retrieve the parent from the registry.
-        const parent_node = try bc.node_registry.register(dom_parent);
+        const parent_node = try target.node_registry.register(dom_parent);
 
         try cmd.sendEvent("DOM.setChildNodes", .{
             .parentId = parent_node.id,
-            .nodes = .{bc.nodeWriter(node, .{})},
+            .nodes = .{try target.nodeWriter(node, .{})},
         }, .{
             .session_id = session_id,
         });
@@ -248,9 +244,9 @@ fn discardSearchResults(cmd: *CDP.Command) !void {
         searchId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
-    bc.node_search_list.remove(params.searchId);
+    target.node_search_list.remove(params.searchId);
     return cmd.sendResult(null, .{});
 }
 
@@ -266,9 +262,9 @@ fn getSearchResults(cmd: *CDP.Command) !void {
         return error.BadIndices;
     }
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
-    const search = bc.node_search_list.get(params.searchId) orelse {
+    const search = target.node_search_list.get(params.searchId) orelse {
         return error.SearchResultNotFound;
     };
 
@@ -286,16 +282,20 @@ fn querySelector(cmd: *CDP.Command) !void {
         selector: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = bc.node_registry.lookup_by_id.get(params.nodeId) orelse {
+    const node = target.node_registry.lookup_by_id.get(params.nodeId) orelse {
         return cmd.sendError(-32000, "Could not find node with given id", .{});
     };
 
-    const element = try Selector.querySelector(node.dom, params.selector, frame) orelse return error.NodeNotFoundForGivenId;
+    // As in Chrome, no match is a nodeId of 0, not an error: clients
+    // (chromedp's ByQuery, for one) read 0 as "not found yet" and poll.
+    const element = try Selector.querySelector(node.dom, params.selector, frame) orelse {
+        return cmd.sendResult(.{ .nodeId = 0 }, .{});
+    };
     const dom_node = element.asNode();
-    const registered_node = try bc.node_registry.register(dom_node);
+    const registered_node = try target.node_registry.register(dom_node);
 
     // Dispatch setChildNodesEvents to inform the client of the subpart of node tree covering the results.
     var array = [1]*DOMNode{dom_node};
@@ -312,21 +312,21 @@ fn querySelectorAll(cmd: *CDP.Command) !void {
         selector: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = bc.node_registry.lookup_by_id.get(params.nodeId) orelse {
+    const node = target.node_registry.lookup_by_id.get(params.nodeId) orelse {
         return cmd.sendError(-32000, "Could not find node with given id", .{});
     };
 
     const selected_nodes = try Selector.querySelectorAll(node.dom, params.selector, frame);
-    defer selected_nodes.deinit(frame.page);
+    defer selected_nodes.deinit(frame.page_group);
 
     const nodes = selected_nodes._nodes;
 
     const node_ids = try cmd.arena.alloc(NodeRegistry.Id, nodes.len);
     for (nodes, node_ids) |selected_node, *node_id| {
-        node_id.* = (try bc.node_registry.register(selected_node)).id;
+        node_id.* = (try target.node_registry.register(selected_node)).id;
     }
 
     // Dispatch setChildNodesEvents to inform the client of the subpart of node tree covering the results.
@@ -345,28 +345,28 @@ fn resolveNode(cmd: *CDP.Command) !void {
         executionContextId: ?u32 = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const root = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const input_node_id = params.nodeId orelse params.backendNodeId orelse return error.InvalidParam;
-    const node = bc.node_registry.lookup_by_id.get(input_node_id) orelse return error.UnknownNode;
+    const node = target.node_registry.lookup_by_id.get(input_node_id) orelse return error.UnknownNode;
 
     // Chrome resolves into the named context, else into the main world of the
     // node's own document's frame. Drivers adopt a handle found in a child's
     // utility world into that child's main world this way, so the root's
     // contexts are not enough.
     const js_context = if (params.executionContextId) |context_id|
-        findContext(bc, root, context_id) orelse return error.ContextNotFound
+        findContext(target, root, context_id) orelse return error.ContextNotFound
     else
         // orelse root is safe here since there's no frame-specific state being used
-        (node.dom.ownerFrame(root) orelse root).js;
+        (node.dom.ownerFrame(root) orelse root).main_js;
 
     var ls: js.Local.Scope = undefined;
     js_context.localScope(&ls);
     defer ls.deinit();
 
     // The object id is minted on the command's session; only that session can unwrap it later.
-    const inspector_session = try bc.inspectorSession(cmd.input.session_id);
+    const inspector_session = try target.inspectorSession(cmd.routing_session_id);
 
     // node._node is a *DOMNode we need this to be able to find its most derived type e.g. Node -> Element -> HTMLElement
     // So we use the Node.Union when retrieve the value from the environment
@@ -389,11 +389,11 @@ fn resolveNode(cmd: *CDP.Command) !void {
 
 // The context the inspector announced under `context_id`: any frame's main
 // world, then any isolated world's per-frame contexts.
-fn findContext(bc: *CDP.BrowserContext, root: *Frame, context_id: u32) ?*js.Context {
+fn findContext(target: *CDP.Target, root: *Frame, context_id: u32) ?*js.Context {
     if (findMainWorldContext(root, context_id)) |js_context| {
         return js_context;
     }
-    for (bc.isolated_worlds.items) |isolated_world| {
+    for (target.isolated_worlds.items) |isolated_world| {
         for (isolated_world.contexts.items) |fc| {
             if (contextIdOf(fc.context) == context_id) {
                 return fc.context;
@@ -404,8 +404,8 @@ fn findContext(bc: *CDP.BrowserContext, root: *Frame, context_id: u32) ?*js.Cont
 }
 
 fn findMainWorldContext(frame: *Frame, context_id: u32) ?*js.Context {
-    if (contextIdOf(frame.js) == context_id) {
-        return frame.js;
+    if (contextIdOf(frame.main_js) == context_id) {
+        return frame.main_js;
     }
     for (frame.child_frames.items) |child| {
         if (findMainWorldContext(child, context_id)) |js_context| {
@@ -431,14 +431,11 @@ fn describeNode(cmd: *CDP.Command) !void {
         pierce: bool = false,
     })) orelse return error.InvalidParams;
 
-    if (params.pierce) {
-        log.debug(.not_implemented, "DOM.describeNode", .{ .param = "pierce" });
-    }
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
-    return cmd.sendResult(.{ .node = bc.nodeWriter(node, .{ .depth = params.depth }) }, .{});
+    return cmd.sendResult(.{ .node = try target.nodeWriter(node, .{ .depth = params.depth, .pierce = params.pierce }) }, .{});
 }
 
 // An array of quad vertices, x immediately followed by y for each point, points clock-wise.
@@ -458,9 +455,19 @@ const BoxModel = struct {
 
 // Like Chrome, positions are in the top-level viewport: a node inside an
 // iframe is offset by where its frame sits.
-fn viewportRect(element: *DOMNode.Element, frame: *Frame) DOMNode.Element.DOMRect.Data {
-    var rect = element.boundingClientRectValues(frame);
-    const owner = element.ownerFrame(frame) orelse return rect;
+// null when the element has no box: display:none on it or an ancestor. A
+// zero-size or visibility:hidden element still has one.
+fn viewportRect(element: *DOMNode.Element, frame: *Frame) ?DOMNode.Element.DOMRect.Data {
+    if (!element.isVisible(frame)) {
+        return null;
+    }
+    return toTopViewport(element.boundingClientRectValuesForVisible(frame), element.asNode(), frame);
+}
+
+// `rect` is in the viewport of the frame that owns `node`.
+fn toTopViewport(rect_: DOMNode.Element.DOMRect.Data, node: *DOMNode, frame: *Frame) DOMNode.Element.DOMRect.Data {
+    var rect = rect_;
+    const owner = node.ownerFrame(frame) orelse return rect;
     const point = Frame.user_input.pointInFrame(owner, frame, rect.x, rect.y);
     rect.x = point.x;
     rect.y = point.y;
@@ -490,8 +497,8 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
     // Only 1 of nodeId, backendNodeId, objectId may be set, but chrome just takes the first non-null
 
     // We retrieve the node to at least check if it exists and is valid.
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const target = try cmd.target();
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
     switch (node.dom._type) {
         .element => {
@@ -499,7 +506,7 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
             // then require its content quads to intersect the viewport.
             // `params.rect` (Playwright's click position) is ignored: the faux
             // layout scrolls the whole element into view.
-            const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+            const frame = target.mainFrame() orelse return error.FrameNotLoaded;
             const element = node.dom.is(DOMNode.Element).?;
             element.scrollIntoViewIfNeeded(null, element.ownerFrame(frame) orelse frame);
         },
@@ -513,21 +520,21 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
 
 /// `session_id` belongs to the command; a remote object id only resolves on
 /// the inspector session that minted it.
-pub fn getNode(arena: Allocator, bc: *CDP.BrowserContext, session_id: ?[]const u8, node_id: ?NodeRegistry.Id, backend_node_id: ?NodeRegistry.Id, object_id: ?[]const u8) !*NodeRegistry.Node {
+pub fn getNode(arena: Allocator, target: *CDP.Target, session_id: ?[]const u8, node_id: ?NodeRegistry.Id, backend_node_id: ?NodeRegistry.Id, object_id: ?[]const u8) !*NodeRegistry.Node {
     const input_node_id = node_id orelse backend_node_id;
     if (input_node_id) |input_node_id_| {
-        return bc.node_registry.lookup_by_id.get(input_node_id_) orelse return error.NodeNotFound;
+        return target.node_registry.lookup_by_id.get(input_node_id_) orelse return error.NodeNotFound;
     }
     if (object_id) |object_id_| {
-        const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+        const frame = target.mainFrame() orelse return error.FrameNotLoaded;
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
 
         // Retrieve the object from which ever context it is in.
-        const inspector_session = try bc.inspectorSession(session_id);
+        const inspector_session = try target.inspectorSession(session_id);
         const parser_node = try inspector_session.getNodePtr(arena, object_id_, &ls.local);
-        return try bc.node_registry.register(@ptrCast(@alignCast(parser_node)));
+        return try target.node_registry.register(@ptrCast(@alignCast(parser_node)));
     }
     return error.MissingParams;
 }
@@ -541,23 +548,33 @@ fn getContentQuads(cmd: *CDP.Command) !void {
         objectId: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
-    // TODO likely if the following CSS properties are set the quads should be empty
-    // visibility: hidden
-    // display: none
-
-    const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
-    // TODO implement for document or text
+    // TODO implement for document.
     // Most likely document would require some hierachgy in the renderer. It is left unimplemented till we have a good example.
-    // Text may be tricky, multiple quads in case of multiple lines? empty quads of text  = ""?
     // Elements like SVGElement may have multiple quads.
 
-    const quad = rectToQuad(viewportRect(element, frame));
-    return cmd.sendResult(.{ .quads = &.{quad} }, .{});
+    // Text gives one quad: the bounding box of all its lines. Chrome gives
+    // one quad per line, but the layout only measures the whole box.
+    const rect = if (node.dom.is(DOMNode.Element)) |element|
+        viewportRect(element, frame) orelse return cmd.sendError(-32000, "Could not compute content quads.", .{})
+    else if (node.dom.is(DOMNode.CData.Text)) |text|
+        textViewportRect(text, frame) orelse return cmd.sendError(-32000, "Could not compute content quads.", .{})
+    else
+        return cmd.sendError(-32000, "Could not compute content quads.", .{});
+
+    return cmd.sendResult(.{ .quads = &.{rectToQuad(rect)} }, .{});
+}
+
+// The bounding box of all the text's lines, in the top-level viewport.
+// null when the text has no box: a hidden parent, only whitespace.
+fn textViewportRect(text: *DOMNode.CData.Text, frame: *Frame) ?DOMNode.Element.DOMRect.Data {
+    const cdata = text.asCData();
+    const rect = Range.textRect(cdata, frame) orelse return null;
+    return toTopViewport(rect, cdata.asNode(), frame);
 }
 
 fn getBoxModel(cmd: *CDP.Command) !void {
@@ -567,17 +584,22 @@ fn getBoxModel(cmd: *CDP.Command) !void {
         objectId: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
-    // TODO implement for document or text
-    const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
+    // TODO implement for document.
+    // Text gets the bounding box of its lines, as in Chrome.
+    const rect = if (node.dom.is(DOMNode.Element)) |element|
+        viewportRect(element, frame) orelse return cmd.sendError(-32000, "Could not compute box model.", .{})
+    else if (node.dom.is(DOMNode.CData.Text)) |text|
+        textViewportRect(text, frame) orelse return cmd.sendError(-32000, "Could not compute box model.", .{})
+    else
+        return cmd.sendError(-32000, "Could not compute box model.", .{});
 
     // Without padding, border or margin in the layout, the four boxes coincide.
     // Drivers read `border` for boundingBox(), so it must not be zero.
-    const rect = viewportRect(element, frame);
     const quad = rectToQuad(rect);
 
     return cmd.sendResult(.{ .model = BoxModel{
@@ -598,15 +620,15 @@ fn requestChildNodes(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     if (params.depth == 0) return error.InvalidParams;
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const session_id = bc.session_id orelse return error.SessionIdNotLoaded;
-    const node = bc.node_registry.lookup_by_id.get(params.nodeId) orelse {
+    const target = try cmd.target();
+    const session_id = target.session_id orelse return error.SessionIdNotLoaded;
+    const node = target.node_registry.lookup_by_id.get(params.nodeId) orelse {
         return error.InvalidNode;
     };
 
     try cmd.sendEvent("DOM.setChildNodes", .{
         .parentId = node.id,
-        .nodes = bc.nodeWriter(node, .{ .depth = params.depth, .exclude_root = true }),
+        .nodes = try target.nodeWriter(node, .{ .depth = params.depth, .exclude_root = true, .pierce = params.pierce }),
     }, .{
         .session_id = session_id,
     });
@@ -619,10 +641,10 @@ fn getFrameOwner(cmd: *CDP.Command) !void {
         frameId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    const target = try cmd.target();
     const frame_id = try id.parseFrameId(params.frameId);
 
-    const frame = bc.session.findFrameByFrameId(frame_id) orelse {
+    const frame = target.findFrame(frame_id) orelse {
         return cmd.sendError(-32000, "Frame with the given id does not belong to the target.", .{});
     };
 
@@ -633,7 +655,7 @@ fn getFrameOwner(cmd: *CDP.Command) !void {
         return cmd.sendError(-32000, "Frame with the given id does not belong to the target.", .{});
     };
 
-    const node = try bc.node_registry.register(iframe.asNode());
+    const node = try target.node_registry.register(iframe.asNode());
     return cmd.sendResult(.{ .nodeId = node.id, .backendNodeId = node.id }, .{});
 }
 
@@ -648,10 +670,10 @@ fn getOuterHTML(cmd: *CDP.Command) !void {
     if (params.includeShadowDOM) {
         log.debug(.not_implemented, "DOM.getOuterHTML", .{ .param = "includeShadowDOM" });
     }
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
     var aw = std.Io.Writer.Allocating.init(cmd.arena);
     try dump.deep(node.dom, .{}, &aw.writer, frame);
@@ -664,15 +686,11 @@ fn requestNode(cmd: *CDP.Command) !void {
         objectId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, null, null, params.objectId);
+    const target = try cmd.target();
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, null, null, params.objectId);
 
     return cmd.sendResult(.{ .nodeId = node.id }, .{});
 }
-
-// Cap matches Chrome's effective per-file limit; large enough for realistic
-// uploads, small enough to avoid runaway reads from a misbehaving driver.
-const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
 fn setFileInputFiles(cmd: *CDP.Command) !void {
@@ -683,27 +701,17 @@ fn setFileInputFiles(cmd: *CDP.Command) !void {
         objectId: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const root = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
     const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
     const input = element.is(Input) orelse return error.NotAnInputElement;
     if (input._input_type != .file) return error.NotAFileInput;
     // input/change fire through the owner frame's EventManager.
     const frame = element.ownerFrame(root) orelse return error.InvalidNodeId;
 
-    var files = try cmd.arena.alloc(*File, params.files.len);
-    {
-        // Files are created at refcount 0; selectFiles takes ownership. If a later
-        // path fails to load, release the arenas of the ones already created.
-        var created: usize = 0;
-        errdefer for (files[0..created]) |f| f._proto.deinit(frame.page);
-        for (params.files, 0..) |path, i| {
-            files[i] = try fileFromDiskPath(path, frame.page);
-            created = i + 1;
-        }
-    }
+    const files = try file_input.loadFromDisk(cmd.arena, frame.page, params.files);
     try input.selectFiles(files, frame);
 
     return cmd.sendResult(null, .{});
@@ -716,10 +724,10 @@ fn focus(cmd: *CDP.Command) !void {
         objectId: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const frame = bc.mainFrame() orelse return error.FrameNotLoaded;
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-    const node = try getNode(cmd.arena, bc, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
     const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
     if (element.isFocusable(frame) == false) {
         return cmd.sendError(-32000, "Element is not focusable", .{});
@@ -729,62 +737,44 @@ fn focus(cmd: *CDP.Command) !void {
     return cmd.sendResult(null, .{});
 }
 
-fn fileFromDiskPath(path: []const u8, page: *Page) !*File {
-    // Mirror File.init: a Blob and File sharing one reference-counted arena,
-    // but read the bytes straight off disk into it (single copy, no JS parts).
-    const arena = try page.getArena(.large, "File");
-    errdefer arena.release();
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
+fn getNodeForLocation(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        x: i32,
+        y: i32,
+        // Lightpanda has no user agent shadow roots: nothing to retarget.
+        includeUserAgentShadowDOM: bool = false,
+        ignorePointerEventsNone: bool = false,
+    })) orelse return error.InvalidParams;
 
-    const data = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, arena.allocator(), .limited(MAX_FILE_BYTES));
-    const stat = try std.Io.Dir.cwd().statFile(lp.io, path, .{});
-    const basename = std.fs.path.basename(path);
+    if (params.ignorePointerEventsNone) {
+        log.debug(.not_implemented, "DOM.getNodeForLocation", .{ .param = "ignorePointerEventsNone" });
+    }
 
-    const file = try Factory.chainedWithAllocator(arena.allocator(), .{
-        Blob{
-            ._rc = .{},
-            ._arena = arena,
-            ._type = undefined,
-            ._slice = data,
-            ._mime = mimeFromExtension(basename),
-        },
-        File{
-            ._proto = undefined,
-            ._name = try arena.dupe(u8, basename),
-            ._last_modified = stat.mtime.toMilliseconds(),
-        },
-    });
-    file._proto._type = .{ .file = file };
-    return file;
-}
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-fn mimeFromExtension(name: []const u8) []const u8 {
-    const dot = std.mem.findScalarLast(u8, name, '.') orelse return "application/octet-stream";
-    if (dot + 1 >= name.len) return "application/octet-stream";
-    var buf: [16]u8 = undefined;
-    const ext_raw = name[dot + 1 ..];
-    if (ext_raw.len > buf.len) return "application/octet-stream";
-    const ext = std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    // As in Chrome, x and y are in the main frame's document: take its scroll
+    // off to get a viewport point. Like a mouse event, the hit goes into
+    // iframes and shadow trees.
+    const x = @as(f64, @floatFromInt(params.x)) - @as(f64, @floatFromInt(frame.window.getScrollX()));
+    const y = @as(f64, @floatFromInt(params.y)) - @as(f64, @floatFromInt(frame.window.getScrollY()));
+    const hit = try Frame.user_input.mouseHitTest(frame, x, y);
+    const element = hit.target orelse {
+        return cmd.sendError(-32000, "No node found at given location", .{});
+    };
 
-    const Map = std.StaticStringMap([]const u8);
-    const map = Map.initComptime(.{
-        .{ "txt", "text/plain" },
-        .{ "html", "text/html" },
-        .{ "htm", "text/html" },
-        .{ "css", "text/css" },
-        .{ "js", "text/javascript" },
-        .{ "json", "application/json" },
-        .{ "xml", "application/xml" },
-        .{ "pdf", "application/pdf" },
-        .{ "png", "image/png" },
-        .{ "jpg", "image/jpeg" },
-        .{ "jpeg", "image/jpeg" },
-        .{ "gif", "image/gif" },
-        .{ "webp", "image/webp" },
-        .{ "svg", "image/svg+xml" },
-        .{ "csv", "text/csv" },
-        .{ "zip", "application/zip" },
-    });
-    return map.get(ext) orelse "application/octet-stream";
+    const dom_node = element.asNode();
+    const node = try target.node_registry.register(dom_node);
+    // Send the path to the node so the client can use its nodeId.
+    var array = [1]*DOMNode{dom_node};
+    try dispatchSetChildNodes(cmd, array[0..]);
+
+    return cmd.sendResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(hit.frame._frame_id),
+        .nodeId = node.id,
+    }, .{});
 }
 
 const testing = @import("../testing.zig");
@@ -902,7 +892,7 @@ test "cdp.dom: focus makes the node activeElement and routes key events to it" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "mcp_actions.html" });
-    const frame = bc.mainFrame().?;
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
 
     var ls: lp.js.Local.Scope = undefined;
     frame.js.localScope(&ls);
@@ -941,7 +931,7 @@ test "cdp.dom: scrollIntoViewIfNeeded brings the node's quads into the viewport"
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "mcp_actions.html" });
-    const frame = bc.mainFrame().?;
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
 
     var ls: lp.js.Local.Scope = undefined;
     frame.js.localScope(&ls);
@@ -971,12 +961,52 @@ test "cdp.dom: scrollIntoViewIfNeeded brings the node's quads into the viewport"
     try testing.expect((try ls.local.compileAndRun("document.elementFromPoint(" ++ rect ++ ".x, " ++ rect ++ ".y) === far", null)).isTrue());
 }
 
+test "cdp.dom: scrollIntoViewIfNeeded scrolls the containers the node is in" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "mcp_actions.html" });
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.performSearch", .params = .{ .query = "#btn" } });
+    try ctx.expectSentResult(.{ .searchId = "0", .resultCount = 1 }, .{ .id = 1 });
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "DOM.getSearchResults",
+        .params = .{ .searchId = "0", .fromIndex = 0, .toIndex = 1 },
+    });
+    try ctx.expectSentResult(.{ .nodeIds = &.{1} }, .{ .id = 2 });
+
+    // Inside the window, but below the fold of a scrolling list: clipped
+    // from a click at its box until the list scrolls
+    _ = try ls.local.compileAndRun(
+        \\const far = document.getElementById('btn');
+        \\const list = document.createElement('div');
+        \\list.style.cssText = 'height:50px; overflow:auto';
+        \\list.innerHTML = '<div style="height:200px"></div>';
+        \\far.before(list);
+        \\list.appendChild(far);
+    , null);
+    const rect = "far.getBoundingClientRect()";
+    try testing.expect((try ls.local.compileAndRun(rect ++ ".bottom <= window.innerHeight && document.elementFromPoint(" ++ rect ++ ".x + 1, " ++ rect ++ ".y + 1) !== far", null)).isTrue());
+
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.scrollIntoViewIfNeeded", .params = .{ .nodeId = 1 } });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+
+    try testing.expect((try ls.local.compileAndRun("list.scrollTop > 0 && window.scrollY === 0", null)).isTrue());
+    try testing.expect((try ls.local.compileAndRun("document.elementFromPoint(" ++ rect ++ ".x + 1, " ++ rect ++ ".y + 1) === far", null)).isTrue());
+}
+
 test "cdp.dom: focus errors on an element that can't take focus" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "mcp_actions.html" });
-    const frame = bc.mainFrame().?;
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
 
     var ls: lp.js.Local.Scope = undefined;
     frame.js.localScope(&ls);
@@ -1080,7 +1110,7 @@ test "cdp.dom: setFileInputFiles exposes files to JS" {
         try b.writeStreamingAll(lp.io, "bbbb");
     }
 
-    const frame = bc.mainFrame().?;
+    const frame = (try testing.firstTarget(bc)).mainFrame().?;
     var ls: lp.js.Local.Scope = undefined;
     frame.js.localScope(&ls);
     defer ls.deinit();
@@ -1214,12 +1244,13 @@ test "cdp.dom: focus and setFileInputFiles fire in the node's own frame" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "cdp/input_iframe.html" });
-    const child = bc.mainFrame().?.child_frames.items[0];
+    const target = try testing.firstTarget(bc);
+    const child = target.mainFrame().?.child_frames.items[0];
 
-    const text = child.document.getElementById("text", child) orelse unreachable;
-    const upload = child.document.getElementById("upload", child) orelse unreachable;
-    const text_node = try bc.node_registry.register(text.asNode());
-    const upload_node = try bc.node_registry.register(upload.asNode());
+    const text = child.document.getElementById("text") orelse unreachable;
+    const upload = child.document.getElementById("upload") orelse unreachable;
+    const text_node = try target.node_registry.register(text.asNode());
+    const upload_node = try target.node_registry.register(upload.asNode());
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1320,7 +1351,7 @@ test "cdp.dom: querySelector Node not found" {
         .method = "DOM.querySelector",
         .params = .{ .nodeId = 1, .selector = "a" },
     });
-    try ctx.expectSentError(-31998, "NodeNotFoundForGivenId", .{ .id = 4 });
+    try ctx.expectSentResult(.{ .nodeId = 0 }, .{ .id = 4 });
 
     try ctx.processMessage(.{
         .id = 5,
@@ -1369,14 +1400,15 @@ test "cdp.dom: resolveNode into a child frame's context" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RN", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
     const child_main = try mainWorldContextId(bc, child);
     try testing.expect(child_main != try mainWorldContextId(bc, root));
 
     // Register the child's <html> the way DOM.describeNode(objectId) would.
     const html = child.document.getDocumentElement() orelse unreachable;
-    const node = try bc.node_registry.register(html.asNode());
+    const node = try target.node_registry.register(html.asNode());
 
     try ctx.processMessage(.{ .id = 10, .method = "Runtime.enable", .sessionId = "SID-X" });
 
@@ -1417,9 +1449,10 @@ test "cdp.dom: getFrameOwner returns the owner iframe element" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FO", .url = "cdp/isolated_world.html", .target_id = "FID-000000000X".* });
-    const root = bc.mainFrame() orelse unreachable;
+    const target = try testing.firstTarget(bc);
+    const root = target.mainFrame() orelse unreachable;
     const child = root.child_frames.items[0];
-    const iframe_node = try bc.node_registry.register(child.iframe.?.asNode());
+    const iframe_node = try target.node_registry.register(child.iframe.?.asNode());
 
     try ctx.processMessage(.{ .id = 10, .method = "DOM.getFrameOwner", .sessionId = "SID-X", .params = .{
         .frameId = &id.toFrameId(child._frame_id),
@@ -1436,7 +1469,7 @@ test "cdp.dom: getFrameOwner returns the owner iframe element" {
     } }, .{ .id = 11 });
 
     // So does the document element, for its own frame.
-    const child_html = try bc.node_registry.register(child.window._document.getDocumentElement().?.asNode());
+    const child_html = try target.node_registry.register(child.window._document.getDocumentElement().?.asNode());
     try ctx.processMessage(.{ .id = 12, .method = "DOM.describeNode", .sessionId = "SID-X", .params = .{
         .backendNodeId = child_html.id,
     } });
@@ -1464,12 +1497,13 @@ test "cdp.dom: remote object ids belong to the session that minted them" {
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RO", .url = "cdp/dom1.html", .target_id = "FID-000000000R".*, .session_id = "SID-PRIMARY" });
-    _ = try bc.attachSession("SID-AUX", null);
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
-    const root = bc.mainFrame() orelse unreachable;
+    const root = target.mainFrame() orelse unreachable;
     const html = root.document.getDocumentElement() orelse unreachable;
-    const html_node = try bc.node_registry.register(html.asNode());
-    const document_node = try bc.node_registry.register(root.document.asNode());
+    const html_node = try target.node_registry.register(html.asNode());
+    const document_node = try target.node_registry.register(root.document.asNode());
 
     // The auxiliary session mints an id for <html> and resolves it.
     try ctx.processMessage(.{ .id = 20, .method = "DOM.resolveNode", .sessionId = "SID-AUX", .params = .{ .backendNodeId = html_node.id } });
@@ -1526,17 +1560,17 @@ test "cdp.dom: getContentQuads of a node in a nested iframe is in the top-level 
     defer ctx.deinit();
 
     const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_frames.html" });
-    const main = bc.mainFrame().?;
+    const main = (try testing.firstTarget(bc)).mainFrame().?;
     const child = main.child_frames.items[0];
     const nested = child.child_frames.items[0];
-    const inner = nested.document.getElementById("inner", nested).?;
+    const inner = nested.document.getElementById("inner").?;
     const inner_rect = inner.boundingClientRectValues(nested);
     const child_rect = child.iframe.?.asElement().boundingClientRectValues(main);
     const nested_rect = nested.iframe.?.asElement().boundingClientRectValues(child);
     const x = inner_rect.x + nested_rect.x + child_rect.x;
     const y = inner_rect.y + nested_rect.y + child_rect.y;
 
-    const node = try bc.node_registry.register(inner.asNode());
+    const node = try (try testing.firstTarget(bc)).node_registry.register(inner.asNode());
     try ctx.processMessage(.{
         .id = 1,
         .method = "DOM.getContentQuads",
@@ -1556,6 +1590,73 @@ test "cdp.dom: getContentQuads of a node in a nested iframe is in the top-level 
     try ctx.processMessage(.{ .id = 2, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mousePressed", .x = cx, .y = cy, .button = "left", .clickCount = 1 } });
     try ctx.processMessage(.{ .id = 3, .method = "Input.dispatchMouseEvent", .params = .{ .type = "mouseReleased", .x = cx, .y = cy, .button = "left", .clickCount = 1 } });
     try testing.expect((try ls.local.compileAndRun("clicked", null)).isTrue());
+}
+
+test "cdp.dom: getContentQuads of a text node" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom2.html" });
+    const main = (try testing.firstTarget(bc)).mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        main.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\document.body.insertAdjacentHTML('beforeend',
+            \\  '<p id=t>hello world</p><p id=ws>   </p><p id=h style="display:none">x</p>');
+        , null);
+    }
+
+    const p = main.document.getElementById("t").?;
+    const text = p.asNode().firstChild().?;
+    const rect = Range.textRect(text.is(DOMNode.CData).?, main).?;
+    const p_rect = p.boundingClientRectValues(main);
+    try testing.expect(rect.width > 0);
+    try testing.expectEqual(p_rect.x, rect.x);
+    try testing.expectEqual(p_rect.y, rect.y);
+
+    const node = try (try testing.firstTarget(bc)).node_registry.register(text);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getContentQuads", .params = .{ .nodeId = node.id } });
+    try ctx.expectSentResult(.{ .quads = &[_]Quad{rectToQuad(rect)} }, .{ .id = 1 });
+
+    // Text without a box has no quads, as in Chrome.
+    const ws = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("ws").?.asNode().firstChild().?);
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.getContentQuads", .params = .{ .nodeId = ws.id } });
+    try ctx.expectSentError(-32000, "Could not compute content quads.", .{ .id = 2 });
+
+    const hidden = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("h").?.asNode().firstChild().?);
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.getContentQuads", .params = .{ .nodeId = hidden.id } });
+    try ctx.expectSentError(-32000, "Could not compute content quads.", .{ .id = 3 });
+}
+
+test "cdp.dom: getContentQuads of a text node in a nested iframe is in the top-level viewport" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_frames.html" });
+    const main = (try testing.firstTarget(bc)).mainFrame().?;
+    const child = main.child_frames.items[0];
+    const nested = child.child_frames.items[0];
+    {
+        var ls: js.Local.Scope = undefined;
+        nested.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("document.body.insertAdjacentHTML('beforeend', '<p id=t>hello</p>');", null);
+    }
+
+    const text = nested.document.getElementById("t").?.asNode().firstChild().?;
+    const rect = Range.textRect(text.is(DOMNode.CData).?, nested).?;
+    const child_rect = child.iframe.?.asElement().boundingClientRectValues(main);
+    const nested_rect = nested.iframe.?.asElement().boundingClientRectValues(child);
+    const x = rect.x + nested_rect.x + child_rect.x;
+    const y = rect.y + nested_rect.y + child_rect.y;
+
+    const node = try (try testing.firstTarget(bc)).node_registry.register(text);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getContentQuads", .params = .{ .nodeId = node.id } });
+    const right = x + rect.width;
+    const bottom = y + rect.height;
+    try ctx.expectSentResult(.{ .quads = &[_]Quad{.{ x, y, right, y, right, bottom, x, bottom }} }, .{ .id = 1 });
 }
 
 test "cdp.dom: getBoxModel" {
@@ -1584,19 +1685,217 @@ test "cdp.dom: getBoxModel" {
 
     // Box model on the <p> nodeId returned above.
     // Note: nodeId 6 is <head>, which is `display: none` per HTML Rendering
-    // §15.3.1, so its box model is all-zeros — exercise a visible element.
+    // §15.3.1, so it has no box model — exercise a visible element.
     try ctx.processMessage(.{
         .id = 5,
         .method = "DOM.getBoxModel",
         .params = .{ .nodeId = 3 },
     });
-    // A block in normal flow is as wide as the body.
+    // A block in normal flow is as wide as the body, and the first block
+    // starts at its parent's top. Its text makes it one line tall.
     try ctx.expectSentResult(.{ .model = BoxModel{
-        .content = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .padding = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .border = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .margin = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
+        .content = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
+        .padding = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
+        .border = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
+        .margin = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
         .width = 1920,
-        .height = 5,
+        .height = 20,
     } }, .{ .id = 5 });
+}
+
+test "cdp.dom: getBoxModel and getContentQuads distinguish missing boxes from hidden or empty boxes" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom2.html" });
+    const target = try testing.firstTarget(bc);
+    const frame = target.mainFrame().?;
+    {
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        _ = try scope.local.compileAndRun(
+            \\document.body.innerHTML = `
+            \\  <a id="absent" style="display:none">absent</a>
+            \\  <div style="display:none"><a id="child">child</a></div>
+            \\  <a id="invisible" style="visibility:hidden;display:block;width:12px;height:8px">link</a>
+            \\  <div id="empty" style="width:0;height:0"></div>`;
+        , null);
+    }
+
+    const Case = struct { dom_id: []const u8, size: ?[2]i64 = null };
+    const cases = [_]Case{
+        .{ .dom_id = "absent" },
+        .{ .dom_id = "child" },
+        .{ .dom_id = "invisible", .size = .{ 12, 8 } },
+        .{ .dom_id = "empty", .size = .{ 0, 0 } },
+    };
+    for (cases, 1..) |case, i| {
+        const msg_id: i64 = @intCast(i);
+        const node = try target.node_registry.register(frame.document.getElementById(case.dom_id).?.asNode());
+        try ctx.processMessage(.{ .id = msg_id, .method = "DOM.getBoxModel", .params = .{ .nodeId = node.id } });
+        if (case.size) |size| {
+            const model = (try testing.sentResult(&ctx, msg_id)).get("model").?.object;
+            try testing.expectEqual(size[0], model.get("width").?.integer);
+            try testing.expectEqual(size[1], model.get("height").?.integer);
+        } else {
+            try ctx.expectSentError(-32000, "Could not compute box model.", .{ .id = i });
+        }
+
+        const quads_id = msg_id + 100;
+        try ctx.processMessage(.{ .id = quads_id, .method = "DOM.getContentQuads", .params = .{ .nodeId = node.id } });
+        if (case.size) |size| {
+            const quads = (try testing.sentResult(&ctx, quads_id)).get("quads").?.array.items;
+            try testing.expectEqual(1, quads.len);
+            const quad = quads[0].array.items;
+            const num = struct {
+                fn f(v: std.json.Value) f64 {
+                    return switch (v) {
+                        .integer => |n| @floatFromInt(n),
+                        .float => |n| n,
+                        else => unreachable,
+                    };
+                }
+            }.f;
+            try testing.expectEqual(@as(f64, @floatFromInt(size[0])), num(quad[2]) - num(quad[0]));
+            try testing.expectEqual(@as(f64, @floatFromInt(size[1])), num(quad[5]) - num(quad[1]));
+        } else {
+            try ctx.expectSentError(-32000, "Could not compute content quads.", .{ .id = i + 100 });
+        }
+    }
+}
+
+test "cdp.dom: getBoxModel of a text node" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom2.html" });
+    const main = (try testing.firstTarget(bc)).mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        main.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\document.body.insertAdjacentHTML('beforeend',
+            \\  '<p id=t>hello world</p><p id=ws>   </p><p id=c><!--c--></p>');
+        , null);
+    }
+
+    const text = main.document.getElementById("t").?.asNode().firstChild().?;
+    const rect = Range.textRect(text.is(DOMNode.CData).?, main).?;
+    const quad = rectToQuad(rect);
+
+    const node = try (try testing.firstTarget(bc)).node_registry.register(text);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getBoxModel", .params = .{ .nodeId = node.id } });
+    try ctx.expectSentResult(.{ .model = BoxModel{
+        .content = quad,
+        .padding = quad,
+        .border = quad,
+        .margin = quad,
+        .width = @trunc(rect.width),
+        .height = @trunc(rect.height),
+    } }, .{ .id = 1 });
+
+    // Text without a box has no box model, as in Chrome.
+    const ws = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("ws").?.asNode().firstChild().?);
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.getBoxModel", .params = .{ .nodeId = ws.id } });
+    try ctx.expectSentError(-32000, "Could not compute box model.", .{ .id = 2 });
+
+    const comment = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("c").?.asNode().firstChild().?);
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.getBoxModel", .params = .{ .nodeId = comment.id } });
+    try ctx.expectSentError(-32000, "Could not compute box model.", .{ .id = 3 });
+}
+
+// The center of `element` in the main frame's document coordinates, as
+// DOM.getNodeForLocation takes them.
+fn locationOf(element: *DOMNode.Element, frame: *Frame, main: *Frame) struct { x: i32, y: i32 } {
+    const rect = toTopViewport(element.boundingClientRectValues(frame), element.asNode(), main);
+    return .{
+        .x = @intFromFloat(rect.x + rect.width / 2 + @as(f64, @floatFromInt(main.window.getScrollX()))),
+        .y = @intFromFloat(rect.y + rect.height / 2 + @as(f64, @floatFromInt(main.window.getScrollY()))),
+    };
+}
+
+test "cdp.dom: getNodeForLocation" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const a = main.document.getElementById("a").?;
+    const node = try target.node_registry.register(a.asNode());
+
+    const point = locationOf(a, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(main._frame_id),
+        .nodeId = node.id,
+    }, .{ .id = 1 });
+
+    // The nodeId is usable right away.
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.describeNode", .params = .{ .nodeId = node.id } });
+    try ctx.expectSentResult(.{ .node = .{ .nodeId = node.id, .localName = "div" } }, .{ .id = 2 });
+
+    // Outside the document, nothing is hit.
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.getNodeForLocation", .params = .{ .x = -10, .y = -10 } });
+    try ctx.expectSentError(-32000, "No node found at given location", .{ .id = 3 });
+}
+
+test "cdp.dom: getNodeForLocation takes document coordinates" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        main.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("window.scrollTo(0, document.getElementById('b').offsetTop - 50)", null);
+    }
+    try testing.expect(main.window.getScrollY() > 0);
+
+    const b = main.document.getElementById("b").?;
+    const node = try target.node_registry.register(b.asNode());
+    const point = locationOf(b, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id, .nodeId = node.id }, .{ .id = 1 });
+}
+
+test "cdp.dom: getNodeForLocation goes into nested iframes" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_frames.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const nested = main.child_frames.items[0].child_frames.items[0];
+    const inner = nested.document.getElementById("inner").?;
+    const node = try target.node_registry.register(inner.asNode());
+
+    const point = locationOf(inner, nested, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(nested._frame_id),
+        .nodeId = node.id,
+    }, .{ .id = 1 });
+}
+
+test "cdp.dom: getNodeForLocation goes into shadow trees" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_shadow.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const host = main.document.getElementById("host").?;
+    const inner = host.getShadowRoot(main).?.getElementById("inner").?;
+    const node = try target.node_registry.register(inner.asNode());
+
+    const point = locationOf(inner, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id, .nodeId = node.id }, .{ .id = 1 });
 }

@@ -15,6 +15,10 @@
 
 const std = @import("std");
 
+const h5e = @import("parser/html5ever.zig");
+const units = @import("css/units.zig");
+const SvgRect = @import("webapi/svg/Rect.zig");
+
 pub const Dimensions = struct { width: u32, height: u32 };
 
 /// Read only the image header. The caller supplies a bounded prefix; an
@@ -50,7 +54,215 @@ pub fn parse(bytes: []const u8) ?Dimensions {
             return valid(width + 1, height + 1);
         }
     }
+
+    if (bytes.len >= 16 and std.mem.eql(u8, bytes[4..8], "ftyp")) {
+        return avif(bytes);
+    }
+    return svg(bytes);
+}
+
+// An ISOBMFF box: its four-character type and its body (header skipped).
+const Box = struct { kind: []const u8, body: []const u8 };
+
+// The box at `pos.*` in `bytes`, moving `pos` past it; null at the end or
+// when its size runs past `bytes` (a truncated prefix).
+fn nextBox(bytes: []const u8, pos: *usize) ?Box {
+    if (bytes.len - pos.* < 8) {
+        return null;
+    }
+    const start = pos.*;
+    var header: usize = 8;
+    var size: u64 = std.mem.readInt(u32, bytes[start..][0..4], .big);
+    if (size == 1) {
+        if (bytes.len - start < 16) {
+            return null;
+        }
+        size = std.mem.readInt(u64, bytes[start + 8 ..][0..8], .big);
+        header = 16;
+    } else if (size == 0) {
+        size = bytes.len - start; // to the end
+    }
+    if (size < header or size > bytes.len - start) {
+        return null;
+    }
+    pos.* = start + @as(usize, @intCast(size));
+    return .{ .kind = bytes[start + 4 .. start + 8], .body = bytes[start + header .. pos.*] };
+}
+
+// AVIF (an HEIF still image): the size is the primary item's `ispe`
+// property, and an `irot` of 90° or 270° swaps it, as browsers apply it.
+fn avif(bytes: []const u8) ?Dimensions {
+    var pos: usize = 0;
+    const ftyp = nextBox(bytes, &pos) orelse return null;
+    if (!std.mem.eql(u8, ftyp.kind, "ftyp") or ftyp.body.len < 8) {
+        return null;
+    }
+    var is_avif = isAvifBrand(ftyp.body[0..4]);
+    var brand: usize = 8;
+    while (!is_avif and brand + 4 <= ftyp.body.len) : (brand += 4) {
+        is_avif = isAvifBrand(ftyp.body[brand..][0..4]);
+    }
+    if (!is_avif) {
+        return null;
+    }
+
+    const meta = while (nextBox(bytes, &pos)) |b| {
+        if (std.mem.eql(u8, b.kind, "meta")) break b;
+    } else return null;
+    if (meta.body.len < 4) {
+        return null;
+    }
+
+    var primary: ?u32 = null;
+    var ipco: ?[]const u8 = null;
+    var ipma: ?[]const u8 = null;
+    var mpos: usize = 4; // meta is a full box
+    while (nextBox(meta.body, &mpos)) |b| {
+        if (std.mem.eql(u8, b.kind, "pitm") and b.body.len >= 6) {
+            primary = if (b.body[0] == 0) std.mem.readInt(u16, b.body[4..6], .big) else if (b.body.len >= 8) std.mem.readInt(u32, b.body[4..8], .big) else null;
+        } else if (std.mem.eql(u8, b.kind, "iprp")) {
+            var ppos: usize = 0;
+            while (nextBox(b.body, &ppos)) |p| {
+                if (std.mem.eql(u8, p.kind, "ipco")) ipco = p.body;
+                if (std.mem.eql(u8, p.kind, "ipma") and ipma == null) ipma = p.body;
+            }
+        }
+    }
+    const props = ipco orelse return null;
+
+    var size: ?Dimensions = null;
+    var quarter_turn = false;
+    if (primary != null and ipma != null) {
+        // The properties associated with the primary item, by their 1-based
+        // index in ipco.
+        const m = ipma.?;
+        if (m.len < 8) {
+            return null;
+        }
+        const version = m[0];
+        const wide_index = m[3] & 1 == 1;
+        const count = std.mem.readInt(u32, m[4..8], .big);
+        var at: usize = 8;
+        for (0..count) |_| {
+            const id_len: usize = if (version < 1) 2 else 4;
+            if (m.len - at < id_len + 1) {
+                return null;
+            }
+            const id: u32 = if (version < 1) std.mem.readInt(u16, m[at..][0..2], .big) else std.mem.readInt(u32, m[at..][0..4], .big);
+            const n = m[at + id_len];
+            at += id_len + 1;
+            const entry_len: usize = if (wide_index) 2 else 1;
+            if (m.len - at < n * entry_len) {
+                return null;
+            }
+            if (id == primary.?) {
+                for (0..n) |k| {
+                    const index: u16 = if (wide_index) std.mem.readInt(u16, m[at + k * 2 ..][0..2], .big) & 0x7fff else m[at + k] & 0x7f;
+                    const prop = property(props, index) orelse continue;
+                    if (std.mem.eql(u8, prop.kind, "ispe") and prop.body.len >= 12) {
+                        size = .{ .width = std.mem.readInt(u32, prop.body[4..8], .big), .height = std.mem.readInt(u32, prop.body[8..12], .big) };
+                    } else if (std.mem.eql(u8, prop.kind, "irot") and prop.body.len >= 1) {
+                        quarter_turn = prop.body[0] & 1 == 1;
+                    }
+                }
+                break;
+            }
+            at += n * entry_len;
+        }
+    } else {
+        // No primary item or associations to go by: the first ispe.
+        var ppos: usize = 0;
+        while (nextBox(props, &ppos)) |prop| {
+            if (std.mem.eql(u8, prop.kind, "ispe") and prop.body.len >= 12) {
+                size = .{ .width = std.mem.readInt(u32, prop.body[4..8], .big), .height = std.mem.readInt(u32, prop.body[8..12], .big) };
+                break;
+            }
+        }
+    }
+
+    const d = size orelse return null;
+    return if (quarter_turn) valid(d.height, d.width) else valid(d.width, d.height);
+}
+
+fn isAvifBrand(brand: []const u8) bool {
+    return std.mem.eql(u8, brand, "avif") or std.mem.eql(u8, brand, "avis");
+}
+
+// The `index`th (1-based) property box in ipco.
+fn property(ipco: []const u8, index: u16) ?Box {
+    if (index == 0) {
+        return null;
+    }
+    var pos: usize = 0;
+    var i: u16 = 1;
+    while (nextBox(ipco, &pos)) |b| : (i += 1) {
+        if (i == index) return b;
+    }
     return null;
+}
+
+// As browsers size an SVG image, from its root element's attributes: width
+// and height when they're absolute lengths; a missing one from the other and
+// the viewBox's ratio, else 300 wide or 150 tall (the replaced-element
+// default). `style` is ignored, as in Chrome.
+fn svg(bytes: []const u8) ?Dimensions {
+    const root = "svg";
+    var attrs: SvgAttributes = .{};
+    if (!h5e.xml5ever_root_element(bytes.ptr, bytes.len, root, root.len, &attrs, SvgAttributes.collect)) {
+        return null;
+    }
+    var width = attrs.width;
+    var height = attrs.height;
+    if (width == null and height == null) {
+        width = 300;
+    }
+    if (width == null) {
+        width = if (attrs.ratio) |r| height.? * r else 300;
+    }
+    if (height == null) {
+        height = if (attrs.ratio) |r| width.? / r else 150;
+    }
+    const w = @round(width.?);
+    const h = @round(height.?);
+    if (w > std.math.maxInt(u32) or h > std.math.maxInt(u32)) {
+        return null;
+    }
+    return valid(@intFromFloat(w), @intFromFloat(h));
+}
+
+const SvgAttributes = struct {
+    width: ?f64 = null,
+    height: ?f64 = null,
+    ratio: ?f64 = null,
+
+    fn collect(ctx: *anyopaque, name: h5e.StringSlice, value: h5e.StringSlice) callconv(.c) void {
+        const self: *SvgAttributes = @ptrCast(@alignCast(ctx));
+        const n = name.slice();
+        if (std.mem.eql(u8, n, "width")) {
+            self.width = length(value.slice());
+        } else if (std.mem.eql(u8, n, "height")) {
+            self.height = length(value.slice());
+        } else if (std.mem.eql(u8, n, "viewBox")) {
+            const box = SvgRect.parse(value.slice()) orelse return;
+            if (box.width > 0 and box.height > 0) {
+                self.ratio = box.width / box.height;
+            }
+        }
+    }
+};
+
+// An absolute length in CSS pixels, em and rem at 16px; null for a
+// percentage, another relative unit or a negative length.
+pub fn length(text: []const u8) ?f64 {
+    const parsed = units.parse(text) catch return null;
+    if (parsed.value < 0) {
+        return null;
+    }
+    const factor = switch (parsed.unit) {
+        .em, .rem => 16,
+        else => units.absoluteLengthFactor(parsed.unit) orelse return null,
+    };
+    return parsed.value * factor;
 }
 
 fn jpeg(bytes: []const u8) ?Dimensions {
@@ -178,9 +390,72 @@ test "image dimensions: JPEG EXIF orientation" {
     try testing.expectEqual(Dimensions{ .width = 1000, .height = 750 }, parse(bogus).?);
 }
 
+// An AVIF header: ftyp, then meta with pitm (item 1), and iprp holding ipco
+// (`props`) and ipma (item 1 -> `assoc`, 1-based indexes into ipco).
+fn avifHeader(comptime brand: []const u8, comptime props: []const u8, comptime assoc: []const u8) []const u8 {
+    const ftyp = "\x00\x00\x00\x14ftyp" ++ brand ++ "\x00\x00\x00\x00mif1";
+    const pitm = "\x00\x00\x00\x0epitm\x00\x00\x00\x00\x00\x01";
+    const ipco = boxBytes("ipco", props);
+    const ipma = boxBytes("ipma", "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01" ++ .{@as(u8, assoc.len)} ++ assoc);
+    const iprp = boxBytes("iprp", ipco ++ ipma);
+    return ftyp ++ boxBytes("meta", "\x00\x00\x00\x00" ++ pitm ++ iprp) ++ "\x00\x00\x00\x10mdat\x00\x00\x00\x00\x00\x00\x00\x00";
+}
+
+fn boxBytes(comptime kind: []const u8, comptime body: []const u8) []const u8 {
+    const len = body.len + 8;
+    return .{ @as(u8, len >> 24), @as(u8, (len >> 16) & 0xff), @as(u8, (len >> 8) & 0xff), @as(u8, len & 0xff) } ++ kind ++ body;
+}
+
+test "image dimensions: AVIF" {
+    const ispe_992x558 = comptime boxBytes("ispe", "\x00\x00\x00\x00\x00\x00\x03\xe0\x00\x00\x02\x2e");
+    const ispe_64x64 = comptime boxBytes("ispe", "\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x40");
+    const irot_90 = comptime boxBytes("irot", "\x01");
+
+    try testing.expectEqual(Dimensions{ .width = 992, .height = 558 }, parse(comptime avifHeader("avif", ispe_992x558, "\x01")).?);
+    // The primary item's ispe, not the first one (a grid's tiles come first)
+    try testing.expectEqual(Dimensions{ .width = 992, .height = 558 }, parse(comptime avifHeader("avif", ispe_64x64 ++ ispe_992x558, "\x02")).?);
+    // An essential irot of 90°: portrait
+    try testing.expectEqual(Dimensions{ .width = 558, .height = 992 }, parse(comptime avifHeader("avif", ispe_992x558 ++ irot_90, "\x01\x82")).?);
+    // An animated AVIF's brand
+    try testing.expectEqual(Dimensions{ .width = 992, .height = 558 }, parse(comptime avifHeader("avis", ispe_992x558, "\x01")).?);
+    // HEIC isn't AVIF
+    try testing.expectEqual(null, parse(comptime avifHeader("heic", ispe_992x558, "\x01")));
+    // Cut off inside meta
+    const whole = comptime avifHeader("avif", ispe_992x558, "\x01");
+    try testing.expectEqual(null, parse(whole[0..60]));
+}
+
+test "image dimensions: SVG" {
+    const cases = [_]struct { []const u8, ?Dimensions }{
+        .{ "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'/>", .{ .width = 120, .height = 40 } },
+        .{ "<svg width=\"120px\" height=\"40.5px\">", .{ .width = 120, .height = 41 } },
+        .{ "<svg width='120' height='40' viewBox='0 0 10 10'>", .{ .width = 120, .height = 40 } },
+        .{ "<svg viewBox='0 0 200 50'>", .{ .width = 300, .height = 75 } },
+        .{ "<svg width='100' viewBox='0 0 200 50'>", .{ .width = 100, .height = 25 } },
+        .{ "<svg height='100' viewBox='0,0,200,50'>", .{ .width = 400, .height = 100 } },
+        .{ "<svg width='100'>", .{ .width = 100, .height = 150 } },
+        .{ "<svg>", .{ .width = 300, .height = 150 } },
+        .{ "<svg width='100%' height='50%' viewBox='0 0 200 50'>", .{ .width = 300, .height = 75 } },
+        .{ "<svg width='2em' height='1em'>", .{ .width = 32, .height = 16 } },
+        .{ "<svg width='72pt' height='36pt'>", .{ .width = 96, .height = 48 } },
+        .{ "<svg width='10mm' height='5mm'>", .{ .width = 38, .height = 19 } },
+        .{ "\xef\xbb\xbf<?xml version='1.0'?>\n<!-- logo -->\n<!DOCTYPE svg>\n<svg\n  data-x='width=\"9\"'\n  width = '64' height=\"32\">", .{ .width = 64, .height = 32 } },
+        .{ "<svg style='width:50px' width='100' height='40'>", .{ .width = 100, .height = 40 } },
+        .{ "<svgx width='1' height='1'>", null },
+        .{ "<html><svg width='1' height='1'>", null },
+        .{ "<svg width='10' height='1", null }, // cut off before '>'
+        // An internal DTD subset (old Illustrator exports): its '>'s don't end the doctype
+        .{ "<?xml version='1.0'?><!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'svg11.dtd' [ <!ENTITY ns_svg 'http://www.w3.org/2000/svg'> ]><svg xmlns='&ns_svg;' width='64' height='32'>", .{ .width = 64, .height = 32 } },
+        .{ "<svg data-a='x>y' width='64' height='32'>", .{ .width = 64, .height = 32 } },
+        .{ "text<svg width='64' height='32'>", null },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c[1], parse(c[0]));
+    }
+}
+
 test "image dimensions: truncated or invalid headers" {
     try testing.expectEqual(null, parse("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00"));
     try testing.expectEqual(null, parse("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x01"));
     try testing.expectEqual(null, parse("\xff\xd8\xff\xe1\x00\xff\x00"));
-    try testing.expectEqual(null, parse("<svg width='10' height='20'></svg>"));
 }

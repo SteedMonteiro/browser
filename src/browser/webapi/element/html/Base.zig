@@ -34,7 +34,6 @@ const Base = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Base) *Element {
@@ -47,9 +46,6 @@ pub fn asNode(self: *Base) *Node {
 pub fn getHref(self: *Base, frame: *Frame) ![]const u8 {
     const element = self.asElement();
     const href = element.getAttributeInterned("href") orelse return "";
-    if (href.len == 0) {
-        return "";
-    }
     const doc = element.asConstNode().ownerDocument(frame).?;
     return URL.resolve(frame.local_arena, doc.getURL(frame), href, .{});
 }

@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 
 const Event = @import("../Event.zig");
 const MessagePort = @import("../MessagePort.zig");
@@ -94,23 +95,14 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, opts_: ?Options, trusted: bool
     return event;
 }
 
-pub fn deinit(self: *MessageEvent, page: *Page) void {
+pub fn deinit(self: *MessageEvent, group: *PageGroup) void {
     if (self._data) |d| {
         switch (d) {
             .value => |js_val| js_val.release(),
-            .blob => |blob| blob.releaseRef(page),
+            .blob => |blob| blob.releaseRef(group),
             .string, .arraybuffer => {},
         }
     }
-    self._proto.deinit(page);
-}
-
-pub fn acquireRef(self: *MessageEvent) void {
-    self._proto.acquireRef();
-}
-
-pub fn releaseRef(self: *MessageEvent, page: *Page) void {
-    self._proto._rc.release(self, page);
 }
 
 pub fn asEvent(self: *MessageEvent) *Event {

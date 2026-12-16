@@ -45,6 +45,18 @@ pub const FragmentParseOpts = struct {
 };
 
 pub fn fragment(frame: *Frame, node: *Node, html: []const u8, opts: FragmentParseOpts) !void {
+    // Empty input yields nothing, except in an <html> context, where the
+    // parser still creates <head> and <body>.
+    if (html.len == 0) {
+        const context = opts.context orelse node.is(Element) orelse return;
+        if (context.is(Element.Html.Html) == null) {
+            return;
+        }
+    }
+
+    // Also on error: a terminated parse can leave nodes behind.
+    defer Frame.change.fragmentParsed(node, frame);
+
     const previous_parse_mode = frame._parse_mode;
     frame._parse_mode = .fragment;
     defer frame._parse_mode = previous_parse_mode;
@@ -52,7 +64,7 @@ pub fn fragment(frame: *Frame, node: *Node, html: []const u8, opts: FragmentPars
     // The html5ever wrapper-unwrap below rebinds children without going
     // through the insertion path, so recompute slot assignments for any
     // shadow tree this fragment landed in (idempotent; signals only on diff).
-    defer if (frame.page.element_shadow_roots.count() != 0) {
+    defer if (frame.page_group.element_shadow_roots.count() != 0) {
         const root = node.getRootNode(.{});
         if (root.is(ShadowRoot) != null) {
             slotting.assignSlottablesForTree(root, frame);

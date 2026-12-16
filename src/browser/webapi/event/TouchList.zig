@@ -17,36 +17,35 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const Touch = @import("Touch.zig");
 const TouchEvent = @import("TouchEvent.zig");
 
-// https://w3c.github.io/touch-events/#idl-def-touchlist
-//
-// Single-touch: at most one Touch.
+// One of a TouchEvent's touches, targetTouches or changedTouches. It's in the
+// event's arena and keeps the event alive, which keeps its touches alive.
 const TouchList = @This();
 
 _event: *TouchEvent,
-_touch: ?*Touch,
+_touches: []const *Touch,
 
 pub fn acquireRef(self: *TouchList) void {
     self._event.asEvent().acquireRef();
 }
 
-pub fn releaseRef(self: *TouchList, page: *Page) void {
-    self._event.asEvent().releaseRef(page);
+pub fn releaseRef(self: *TouchList, group: *PageGroup) void {
+    self._event.asEvent().releaseRef(group);
 }
 
 fn length(self: *const TouchList) u32 {
-    return if (self._touch != null) 1 else 0;
+    return @intCast(self._touches.len);
 }
 
-pub fn item(self: *TouchList, index: usize) ?*Touch {
-    if (index != 0) {
+pub fn item(self: *TouchList, index: u32) ?*Touch {
+    if (index >= self._touches.len) {
         return null;
     }
-    return self._touch;
+    return self._touches[index];
 }
 
 pub const JsApi = struct {
@@ -59,6 +58,7 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(TouchList.length, null, .{});
     pub const @"[]" = bridge.indexed(TouchList.item, getIndexes, .{ .null_as_undefined = true });
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     pub const item = bridge.function(TouchList.item, .{});
 
     fn getIndexes(self: *TouchList, frame: *Frame) !js.Array {

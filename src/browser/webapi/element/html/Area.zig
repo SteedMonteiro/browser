@@ -32,7 +32,6 @@ const Area = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Area) *Element {
@@ -47,9 +46,6 @@ pub fn asNode(self: *Area) *Node {
 
 pub fn getHref(self: *Area, frame: *Frame) ![]const u8 {
     const href = self.asElement().getAttributeInterned("href") orelse return "";
-    if (href.len == 0) {
-        return "";
-    }
     return self.asNode().resolveURL(href, frame, .{}) catch |err| switch (err) {
         // Per spec the getter must not throw; it returns the content attribute.
         error.TypeError => href,
@@ -140,7 +136,7 @@ pub fn getPort(self: *Area, frame: *Frame) ![]const u8 {
     return port;
 }
 
-fn setPort(self: *Area, value: ?[]const u8, frame: *Frame) !void {
+fn setPort(self: *Area, value: []const u8, frame: *Frame) !void {
     const href = try getResolvedHref(self, frame) orelse return;
     const new_href = try URL.setPort(href, value, frame.call_arena);
     try setHref(self, new_href, frame);
@@ -148,7 +144,9 @@ fn setPort(self: *Area, value: ?[]const u8, frame: *Frame) !void {
 
 pub fn getSearch(self: *Area, frame: *Frame) ![]const u8 {
     const href = try getResolvedHref(self, frame) orelse return "";
-    return URL.getSearch(href);
+    // Per spec an empty query is "", not "?".
+    const search = URL.getSearch(href);
+    return if (search.len == 1) "" else search;
 }
 
 fn setSearch(self: *Area, value: []const u8, frame: *Frame) !void {
@@ -159,7 +157,9 @@ fn setSearch(self: *Area, value: []const u8, frame: *Frame) !void {
 
 pub fn getHash(self: *Area, frame: *Frame) ![]const u8 {
     const href = try getResolvedHref(self, frame) orelse return "";
-    return URL.getHash(href);
+    // Per spec an empty fragment is "", not "#".
+    const hash = URL.getHash(href);
+    return if (hash.len == 1) "" else hash;
 }
 
 fn setHash(self: *Area, value: []const u8, frame: *Frame) !void {
@@ -206,9 +206,6 @@ fn setRelList(self: *Area, value: String, frame: *Frame) !void {
 
 fn getResolvedHref(self: *Area, frame: *Frame) !?[:0]const u8 {
     const href = self.asElement().getAttributeInterned("href") orelse return null;
-    if (href.len == 0) {
-        return null;
-    }
     return self.asNode().resolveURL(href, frame, .{}) catch |err| switch (err) {
         // Unparseable against the base: treat as no resolved URL so the
         // component getters return "" instead of throwing.

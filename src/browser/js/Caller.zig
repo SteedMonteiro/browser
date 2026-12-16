@@ -18,7 +18,14 @@
 
 const std = @import("std");
 const lp = @import("lightpanda");
+
 const string = @import("../../string.zig");
+const ArenaAllocator = @import("../../ArenaAllocator.zig");
+
+const Node = @import("../webapi/Node.zig");
+const Document = @import("../webapi/Document.zig");
+const HtmlElement = @import("../webapi/element/Html.zig");
+const DOMException = @import("../webapi/DOMException.zig");
 
 const Page = @import("../Page.zig");
 const Frame = @import("../Frame.zig");
@@ -26,15 +33,15 @@ const Factory = @import("../Factory.zig");
 const reflect = @import("../reflect.zig");
 
 const js = @import("js.zig");
+const bridge = @import("bridge.zig");
 const Local = @import("Local.zig");
 const Context = @import("Context.zig");
 const TaggedOpaque = @import("TaggedOpaque.zig");
 
 const v8 = js.v8;
 const log = lp.log;
-const ArenaAllocator = std.heap.ArenaAllocator;
 const CALL_ARENA_RETAIN = 1024 * 16;
-const LOCAL_ARENA_RETAIN = 1024 * 16;
+pub const LOCAL_ARENA_RETAIN = 1024 * 16;
 
 const Caller = @This();
 
@@ -104,6 +111,7 @@ pub fn initFromHandle(self: *Caller, handle: ?*const v8.FunctionCallbackInfo) bo
 pub fn deinit(self: *Caller) void {
     const ctx = self.local.ctx;
     const call_depth = ctx.call_depth - 1;
+    ctx.call_depth = call_depth;
 
     // Because of callbacks, calls can be nested. Because of this, we
     // can't clear the call_arena after _every_ call. Imagine we have
@@ -116,7 +124,13 @@ pub fn deinit(self: *Caller) void {
     //
     // Therefore, we keep a call_depth, and only reset the call_arena
     // when a top-level (call_depth == 0) function ends.
-    if (call_depth == 0) {
+    //
+    // Another context of the same global (an isolated world) can be mid-call
+    // underneath us, e.g. a DOM change made by the world delivers main-world
+    // MutationObservers. That Zig code allocates from frame.call_arena, which
+    // is this (the main) context's call_arena, but only the world's
+    // call_depth was raised.
+    if (call_depth == 0 and self.prev_context.call_depth == 0) {
         const arena: *ArenaAllocator = @ptrCast(@alignCast(ctx.call_arena.ptr));
         _ = arena.reset(.{ .retain_with_limit = CALL_ARENA_RETAIN });
     }
@@ -131,7 +145,6 @@ pub fn deinit(self: *Caller) void {
         _ = local_arena.reset(if (comptime lp.IS_DEBUG) .free_all else .{ .retain_with_limit = LOCAL_ARENA_RETAIN });
     }
 
-    ctx.call_depth = call_depth;
     ctx.local = self.prev_local;
     ctx.global.setJs(self.prev_context);
 }
@@ -151,12 +164,12 @@ pub fn constructor(self: *Caller, comptime T: type, func: anytype, handle: *cons
     const info = FunctionCallbackInfo{ .handle = handle };
 
     if (!info.isConstructCall()) {
-        handleError(T, @TypeOf(func), local, error.InvalidArgument, info);
+        handleError(local, error.InvalidArgument, info, comptime .of(T), @typeName(@TypeOf(func)), comptime reflect.returnsPromise(@TypeOf(func)));
         return;
     }
 
     self._constructor(func, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handleError(local, err, info, comptime .of(T), @typeName(@TypeOf(func)), comptime reflect.returnsPromise(@TypeOf(func)));
     };
 }
 
@@ -201,13 +214,9 @@ fn _constructor(self: *Caller, func: anytype, info: FunctionCallbackInfo, compti
 pub fn getIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _getIndex(T, local, func, idx, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -215,25 +224,21 @@ pub fn getIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, handle
 fn _getIndex(comptime T: type, local: *const Local, func: anytype, idx: u32, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = idx;
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, true, local, ret, info, opts);
+    return handleIndexedReturn(true, local, ret, info, opts);
 }
 
 pub fn getNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _getNamedIndex(T, local, func, name, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -241,25 +246,21 @@ pub fn getNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *cons
 fn _getNamedIndex(comptime T: type, local: *const Local, func: anytype, name: *const v8.Name, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = try nameToString(local, @TypeOf(args.@"1"), name);
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, true, local, ret, info, opts);
+    return handleIndexedReturn(true, local, ret, info, opts);
 }
 
 pub fn setIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, js_value: *const v8.Value, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _setIndex(T, local, func, idx, .{ .local = &self.local, .handle = js_value }, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -267,26 +268,22 @@ pub fn setIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, js_val
 fn _setIndex(comptime T: type, local: *const Local, func: anytype, idx: u32, js_value: js.Value, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = idx;
     @field(args, "2") = try local.jsValueToZig(@TypeOf(@field(args, "2")), js_value);
     if (@typeInfo(F).@"fn".param_types.len == 4) {
         @field(args, "3") = getGlobalArg(@TypeOf(args.@"3"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, comptime returnsBool(F), local, ret, info, opts);
+    return handleIndexedReturn(comptime returnsBool(F), local, ret, info, opts);
 }
 
 pub fn deleteOrDefineIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _deleteOrDefineIndex(T, local, func, idx, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -294,25 +291,21 @@ pub fn deleteOrDefineIndex(self: *Caller, comptime T: type, func: anytype, idx: 
 fn _deleteOrDefineIndex(comptime T: type, local: *const Local, func: anytype, idx: u32, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = idx;
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, comptime returnsBool(F), local, ret, info, opts);
+    return handleIndexedReturn(comptime returnsBool(F), local, ret, info, opts);
 }
 
 pub fn setNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, js_value: *const v8.Value, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _setNamedIndex(T, local, func, name, .{ .local = &self.local, .handle = js_value }, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -320,26 +313,22 @@ pub fn setNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *cons
 fn _setNamedIndex(comptime T: type, local: *const Local, func: anytype, name: *const v8.Name, js_value: js.Value, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = try nameToString(local, @TypeOf(args.@"1"), name);
     @field(args, "2") = try local.jsValueToZig(@TypeOf(@field(args, "2")), js_value);
     if (@typeInfo(F).@"fn".param_types.len == 4) {
         @field(args, "3") = getGlobalArg(@TypeOf(args.@"3"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, comptime returnsBool(F), local, ret, info, opts);
+    return handleIndexedReturn(comptime returnsBool(F), local, ret, info, opts);
 }
 
 pub fn deleteOrDefineNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _deleteOrDefineNamedIndex(T, local, func, name, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -347,25 +336,21 @@ pub fn deleteOrDefineNamedIndex(self: *Caller, comptime T: type, func: anytype, 
 fn _deleteOrDefineNamedIndex(comptime T: type, local: *const Local, func: anytype, name: *const v8.Name, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = try nameToString(local, @TypeOf(args.@"1"), name);
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, comptime returnsBool(F), local, ret, info, opts);
+    return handleIndexedReturn(comptime returnsBool(F), local, ret, info, opts);
 }
 
 pub fn getEnumerator(self: *Caller, comptime T: type, func: anytype, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _getEnumerator(T, local, func, info, opts) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -373,24 +358,20 @@ pub fn getEnumerator(self: *Caller, comptime T: type, func: anytype, handle: *co
 fn _getEnumerator(comptime T: type, local: *const Local, func: anytype, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     if (@typeInfo(F).@"fn".param_types.len == 2) {
         @field(args, "1") = getGlobalArg(@TypeOf(args.@"1"), local.ctx);
     }
     const ret = @call(.auto, func, args);
-    return handleIndexedReturn(T, F, true, local, ret, info, opts);
+    return handleIndexedReturn(true, local, ret, info, opts);
 }
 
 pub fn getIndexQuery(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _getIndexQuery(T, local, func, idx, info) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -398,7 +379,7 @@ pub fn getIndexQuery(self: *Caller, comptime T: type, func: anytype, idx: u32, h
 fn _getIndexQuery(comptime T: type, local: *const Local, func: anytype, idx: u32, info: PropertyCallbackInfo) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = idx;
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
@@ -409,13 +390,9 @@ fn _getIndexQuery(comptime T: type, local: *const Local, func: anytype, idx: u32
 pub fn getNamedQuery(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo) u32 {
     const local = &self.local;
 
-    var hs: js.HandleScope = undefined;
-    hs.init(local.isolate);
-    defer hs.deinit();
-
     const info = PropertyCallbackInfo{ .handle = handle };
     return _getNamedQuery(T, local, func, name, info) catch |err| {
-        handleError(T, @TypeOf(func), local, err, info);
+        handlePropertyError(local, err, info);
         return js.Intercepted.no;
     };
 }
@@ -423,7 +400,7 @@ pub fn getNamedQuery(self: *Caller, comptime T: type, func: anytype, name: *cons
 fn _getNamedQuery(comptime T: type, local: *const Local, func: anytype, name: *const v8.Name, info: PropertyCallbackInfo) !u32 {
     const F = @TypeOf(func);
     var args: ParameterTypes(F) = undefined;
-    @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+    @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
     @field(args, "1") = try nameToString(local, @TypeOf(args.@"1"), name);
     if (@typeInfo(F).@"fn".param_types.len == 3) {
         @field(args, "2") = getGlobalArg(@TypeOf(args.@"2"), local.ctx);
@@ -458,7 +435,7 @@ fn queryReturn(local: *const Local, ret: anytype, info: PropertyCallbackInfo) !u
     return js.Intercepted.yes;
 }
 
-fn handleIndexedReturn(comptime T: type, comptime F: type, comptime with_value: bool, local: *const Local, ret: anytype, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
+fn handleIndexedReturn(comptime with_value: bool, local: *const Local, ret: anytype, info: PropertyCallbackInfo, comptime opts: CallOpts) !u32 {
     // need to unwrap this error immediately for when opts.null_as_undefined == true
     // and we need to compare it to null;
     const non_error_ret = switch (@typeInfo(@TypeOf(ret))) {
@@ -472,7 +449,7 @@ fn handleIndexedReturn(comptime T: type, comptime F: type, comptime with_value: 
                         return js.Intercepted.no;
                     }
                 }
-                handleError(T, F, local, err, info);
+                handlePropertyError(local, err, info);
                 return js.Intercepted.no;
             };
         },
@@ -520,30 +497,15 @@ fn nameToString(local: *const Local, comptime T: type, name: *const v8.Name) !T 
 // (v8 API callbacks run in the caller's context, and our JS wrappers are
 // shared across the page's contexts). For DOM nodes, the relevant realm is
 // the node document's frame; otherwise fall back to the calling realm.
-fn errorLocal(comptime T: type, local: *const Local, info: anytype) Local {
-    if (@TypeOf(info) != FunctionCallbackInfo) {
-        return local.*;
-    }
+fn errorLocal(local: *const Local, info: FunctionCallbackInfo, receiver: *const Receiver) Local {
+    const nodeOf = receiver.node orelse return local.*;
 
     const frame = switch (local.ctx.global) {
         .frame => |f| f,
         .worker => return local.*,
     };
 
-    const Node = @import("../webapi/Node.zig");
-    const Document = @import("../webapi/Document.zig");
-
-    const is_node_type = comptime blk: {
-        if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "JsApi")) break :blk false;
-        break :blk @import("bridge.zig").inheritsOrIs(T.JsApi, Node.JsApi);
-    };
-    if (comptime !is_node_type) {
-        return local.*;
-    }
-
-    const instance = TaggedOpaque.fromJS(*T, info.getThis()) catch return local.*;
-    const node = protoNode(T, instance);
-
+    const node = nodeOf(info) orelse return local.*;
     const doc: *Document = node.ownerDocument(frame) orelse switch (node._type) {
         .document => node.subtype(Document),
         else => return local.*,
@@ -563,72 +525,112 @@ fn errorLocal(comptime T: type, local: *const Local, info: anytype) Local {
     };
 }
 
+// What handleError needs from the receiver type T. Keeps handleError non-generic.
+const Receiver = struct {
+    type_name: []const u8,
+    // Null unless T is a Node: see errorLocal.
+    node: ?*const fn (FunctionCallbackInfo) ?*Node,
+
+    fn of(comptime T: type) *const Receiver {
+        const is_node_type = @typeInfo(T) == .@"struct" and @hasDecl(T, "JsApi") and
+            @import("bridge.zig").inheritsOrIs(T.JsApi, Node.JsApi);
+        const receiver: Receiver = .{
+            .type_name = @typeName(T),
+            .node = if (is_node_type) receiverNode(T) else null,
+        };
+        return &receiver;
+    }
+};
+
+fn receiverNode(comptime T: type) *const fn (FunctionCallbackInfo) ?*Node {
+    return &struct {
+        fn get(info: FunctionCallbackInfo) ?*Node {
+            const instance = TaggedOpaque.fromJS(*T, v8.v8__FunctionCallbackInfo__GetIsolate(info.handle).?, info.getThis()) catch return null;
+            return protoNode(T, instance);
+        }
+    }.get;
+}
+
 // Upcast a Node-descendant instance to *Node by walking the Proto chain.
 // Not every node type defines an asNode() helper (e.g. Comment, Text), but
 // inheritsOrIs guarantees Node is in the chain
-fn protoNode(comptime T: type, instance: *T) *@import("../webapi/Node.zig") {
-    if (T == @import("../webapi/Node.zig")) {
+fn protoNode(comptime T: type, instance: *T) *Node {
+    if (T == Node) {
         return instance;
     }
     return protoNode(reflect.Proto(T).?, Factory.protoOf(instance));
 }
 
-fn handleError(comptime T: type, comptime F: type, local: *const Local, err: anyerror, info: anytype) void {
-    const isolate = local.isolate;
-
-    if (comptime lp.IS_DEBUG and @TypeOf(info) == FunctionCallbackInfo) {
+/// Converts a Zig error to JS error, then either throws it or, if function
+/// returns a promise, rejects with error.
+fn handleError(local: *const Local, err: anyerror, info: FunctionCallbackInfo, receiver: *const Receiver, func_name: []const u8, returns_promise: bool) void {
+    if (comptime lp.IS_DEBUG) {
         if (log.enabled(.js, .debug)) {
-            const DOMException = @import("../webapi/DOMException.zig");
             if (DOMException.fromError(err) == null) {
-                // This isn't a DOMException, let's log it
-                logFunctionCallError(local, @typeName(T), @typeName(F), err, info);
+                // This isn't a DOMException, let's log it.
+                logFunctionCallError(local, receiver.type_name, func_name, err, info);
             }
         }
     }
 
-    // early exit
-    switch (err) {
-        error.TryCatchRethrow => return,
+    if (isPending(err)) {
+        return;
+    }
+
+    // Get to correct realm.
+    const err_local = errorLocal(local, info, receiver);
+    const js_err = createError(local, &err_local, err);
+    if (returns_promise) {
+        rejectOperation(&err_local, .{ .local = &err_local, .handle = js_err }, info);
+        return;
+    }
+    info.getReturnValue().setValueHandle(local.isolate.throwException(js_err));
+}
+
+// Interceptors throw in the calling realm and never return promises.
+fn handlePropertyError(local: *const Local, err: anyerror, info: PropertyCallbackInfo) void {
+    if (isPending(err)) {
+        return;
+    }
+    const js_err = createError(local, local, err);
+    info.getReturnValue().setValueHandle(local.isolate.throwException(js_err));
+}
+
+fn isPending(err: anyerror) bool {
+    return switch (err) {
+        error.TryCatchRethrow => true,
         // A JS exception is already pending in the isolate (e.g. a value's
         // toString threw during argument conversion); throwing anything here
         // would replace the original exception the script expects to see.
-        error.JsException => return,
+        error.JsException => true,
         // The termination exception is pending; throwing here would replace
         // it with a catchable Error, letting the killed script keep running.
-        error.ExecutionTerminated => return,
-        else => {},
-    }
+        error.ExecutionTerminated => true,
+        else => false,
+    };
+}
 
-    const err_local = errorLocal(T, local, info);
+fn createError(local: *const Local, err_local: *const Local, err: anyerror) *const v8.Value {
+    const isolate = local.isolate;
     const env = local.ctx.env;
     const message = env.error_message orelse "";
     env.error_message = null;
 
-    const js_err: *const v8.Value = blk: {
-        // Error constructors use the isolate's current context: enter the
-        // receiver's realm so the exception gets its prototypes.
-        const entered = err_local.ctx != local.ctx;
-        if (entered) v8.v8__Context__Enter(err_local.handle);
-        defer if (entered) v8.v8__Context__Exit(err_local.handle);
+    // Error constructors use the isolate's current context: enter the
+    // receiver's realm so the exception gets its prototypes.
+    const entered = err_local.ctx != local.ctx;
+    if (entered) v8.v8__Context__Enter(err_local.handle);
+    defer if (entered) v8.v8__Context__Exit(err_local.handle);
 
-        break :blk switch (err) {
-            error.InvalidArgument => isolate.createTypeError("invalid argument"),
-            error.TypeError => isolate.createTypeError(message),
-            error.RangeError => isolate.createRangeError(""),
-            error.OutOfMemory => isolate.createError("out of memory"),
-            error.IllegalConstructor => isolate.createError("Illegal Constructor"),
-            error.TryCatchRethrow, error.JsException => unreachable, // early exited a few lines up
-            else => domExceptionToJs(&err_local, err) orelse isolate.createError(@errorName(err)),
-        };
+    return switch (err) {
+        error.InvalidArgument => isolate.createTypeError("invalid argument"),
+        error.TypeError => isolate.createTypeError(message),
+        error.RangeError => isolate.createRangeError(""),
+        error.InvalidStringLength => isolate.createRangeError("Invalid string length"),
+        error.OutOfMemory => isolate.createError("out of memory"),
+        error.IllegalConstructor => isolate.createTypeError("Illegal Constructor"),
+        else => domExceptionToJs(err_local, err) orelse isolate.createError(@errorName(err)),
     };
-
-    if (comptime returnsPromise(F) and @TypeOf(info) == FunctionCallbackInfo) {
-        rejectOperation(&err_local, .{ .local = &err_local, .handle = js_err }, info);
-        return;
-    }
-
-    const js_exception = isolate.throwException(js_err);
-    info.getReturnValue().setValueHandle(js_exception);
 }
 
 // An operation that returns a promise must not throw. It rejects.
@@ -640,18 +642,8 @@ fn rejectOperation(err_local: *const Local, value: js.Value, info: FunctionCallb
     info.getReturnValue().set(resolver.promise().toValue());
 }
 
-fn returnsPromise(comptime F: type) bool {
-    const R = @typeInfo(F).@"fn".return_type orelse return false;
-    const payload = switch (@typeInfo(R)) {
-        .error_union => |eu| eu.payload,
-        else => R,
-    };
-    return payload == js.Promise;
-}
-
 // Convert a Zig error to a DOMException. If the error is unknown, return null.
 fn domExceptionToJs(local: *const Local, err: anyerror) ?*const v8.Value {
-    const DOMException = @import("../webapi/DOMException.zig");
     const ex = DOMException.fromError(err) orelse return null;
     const value = local.zigValueToJs(ex, .{}) catch return local.isolate.createError("internal error");
     return value.handle;
@@ -851,6 +843,21 @@ pub const Function = struct {
     };
 
     pub fn call(comptime T: type, info_handle: *const v8.FunctionCallbackInfo, func: anytype, comptime opts: Opts) void {
+        const info = FunctionCallbackInfo{ .handle = info_handle };
+
+        // Set on a miss when the result can be stored for the next read.
+        var cache_state: ?CacheState = null;
+
+        // An internal-field hit needs nothing from the context, so it's
+        // answered before the context lookup.
+        if (comptime opts.cache) |cache| {
+            if (comptime cache == .internal) {
+                if (respondFromInternal(cache.internal, info, &cache_state)) {
+                    return;
+                }
+            }
+        }
+
         const v8_isolate = v8.v8__FunctionCallbackInfo__GetIsolate(info_handle).?;
         const ctx, const v8_context = Context.fromIsolate(.{ .handle = v8_isolate }) orelse {
             throwDetachedError(v8_isolate);
@@ -859,16 +866,12 @@ pub const Function = struct {
         if (refuseIfTerminating(ctx, v8_isolate)) {
             return;
         }
-        const info = FunctionCallbackInfo{ .handle = info_handle };
 
-        var cache_state: CacheState = undefined;
         if (comptime opts.cache) |cache| {
-            // This API is a bit weird. On
-            if (respondFromCache(cache, ctx, v8_context, info, &cache_state)) {
-                // Value was fetched from the cache and returned already
-                return;
-            } else {
-                // Cache miss: cache_state will have been populated
+            if (comptime cache == .private) {
+                if (respondFromPrivate(cache.private, ctx, v8_context, info, &cache_state)) {
+                    return;
+                }
             }
         }
 
@@ -896,16 +899,16 @@ pub const Function = struct {
             }
         };
 
-        const js_value = if (comptime returnsPromise(@TypeOf(func)))
+        const js_value = if (comptime reflect.returnsPromise(@TypeOf(func)))
             callRejecting(T, &caller.local, info, func, opts) orelse return
         else
             _call(T, &caller.local, info, func, opts) catch |err| {
-                handleError(T, @TypeOf(func), &caller.local, err, info);
+                handleError(&caller.local, err, info, comptime .of(T), @typeName(@TypeOf(func)), false);
                 return;
             };
 
-        if (comptime opts.cache) |cache| {
-            cache_state.save(cache, js_value);
+        if (cache_state) |state| {
+            state.save(js_value);
         }
     }
 
@@ -925,14 +928,14 @@ pub const Function = struct {
             if (try_catch.hasCaught()) {
                 if (local.ctx.env.terminatePending() == false) {
                     if (try_catch.exceptionValue()) |exception| {
-                        const err_local = errorLocal(T, local, info);
+                        const err_local = errorLocal(local, info, comptime .of(T));
                         rejectOperation(&err_local, exception, info);
                         return null;
                     }
                 }
                 try_catch.rethrow();
             }
-            handleError(T, @TypeOf(func), local, err, info);
+            handleError(local, err, info, comptime .of(T), @typeName(@TypeOf(func)), true);
             return null;
         };
         if (try_catch.hasCaught()) {
@@ -951,7 +954,7 @@ pub const Function = struct {
             @field(args, "0") = @ptrCast(@alignCast(info.getData() orelse unreachable));
         } else {
             args = try getArgs(F, 1, local, info);
-            @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+            @field(args, "0") = try TaggedOpaque.fromJS(*T, local.isolate.handle, info.getThis());
         }
         const res = @call(.auto, func, args);
         const js_value = try local.zigValueToJs(res, .{
@@ -970,89 +973,140 @@ pub const Function = struct {
     //       info.returnValue().set(cached_value);
     //   }
     //
-    // That above pseudocode snippet is largely what this respondFromCache is doing.
-    // But on miss, it's also setting the `cache_state` with all of the data it
-    // got checking the cache, so that, once we get the value from our Zig code,
-    // it's quick to store in the v8::Object for subsequent calls.
-    fn respondFromCache(comptime cache: Opts.Caching, ctx: *Context, v8_context: *const v8.Context, info: FunctionCallbackInfo, cache_state: *CacheState) bool {
+    // That above pseudocode snippet is largely what respondFromInternal and
+    // respondFromPrivate do. On a miss, they also set `cache_state` with what
+    // they found, so that once we get the value from our Zig code it's quick
+    // to store in the v8::Object for subsequent calls. They leave it null when
+    // the receiver can't hold the value.
+    //
+    // Neither can cache undefined: it's what a missing value reads as.
+    fn respondFromInternal(comptime idx: u8, info: FunctionCallbackInfo, cache_state: *?CacheState) bool {
         const js_this = info.getThis();
-        const return_value = info.getReturnValue();
 
-        switch (cache) {
-            .internal => |idx| {
-                // Defensive check: verify object has enough internal fields.
-                // This guards against edge cases where signature check passes but
-                // the receiver doesn't have expected internal fields (e.g., global
-                // proxy vs global object, cross-context scenarios).
-                if (v8.v8__Object__InternalFieldCount(js_this) <= idx) {
-                    if (comptime lp.IS_DEBUG) {
-                        std.debug.assert(false);
-                    }
-                    return false;
-                }
-
-                if (v8.v8__Object__GetInternalField(js_this, idx)) |cached| {
-                    // means we can't cache undefined, since we can't tell the
-                    // difference between "it isn't in the cache" and  "it's
-                    // in the cache with a value of undefined"
-                    if (!v8.v8__Value__IsUndefined(cached)) {
-                        return_value.set(cached);
-                        return true;
-                    }
-                }
-
-                // store this so that we can quickly save the result into the cache
-                cache_state.* = .{
-                    .js_this = js_this,
-                    .v8_context = v8_context,
-                    .mode = .{ .internal = idx },
-                };
-            },
-            .private => |private_symbol| {
-                const global_handle = &@field(ctx.env.private_symbols, private_symbol).handle;
-                const private_key: *const v8.Private = v8.v8__Global__Get(global_handle, ctx.isolate.handle).?;
-                if (v8.v8__Object__GetPrivate(js_this, v8_context, private_key)) |cached| {
-                    // This means we can't cache "undefined", since we can't tell
-                    // the difference between a (a) undefined == not in the cache
-                    // and (b) undefined == the cache value.  If this becomes
-                    // important, we can check HasPrivate first. But that requires
-                    // calling HasPrivate then GetPrivate.
-                    if (!v8.v8__Value__IsUndefined(cached)) {
-                        return_value.set(cached);
-                        return true;
-                    }
-                }
-
-                // store this so that we can quickly save the result into the cache
-                cache_state.* = .{
-                    .js_this = js_this,
-                    .v8_context = v8_context,
-                    .mode = .{ .private = private_key },
-                };
-            },
+        // Defensive check: verify object has enough internal fields.
+        // This guards against edge cases where signature check passes but
+        // the receiver doesn't have expected internal fields (e.g., global
+        // proxy vs global object, cross-context scenarios).
+        if (v8.v8__Object__InternalFieldCount(js_this) <= idx) {
+            if (comptime lp.IS_DEBUG) {
+                std.debug.assert(false);
+            }
+            return false;
         }
 
-        // cache miss
+        if (v8.v8__Object__GetInternalField(js_this, idx)) |cached| {
+            if (!v8.v8__Value__IsUndefined(cached)) {
+                info.getReturnValue().set(cached);
+                return true;
+            }
+        }
+
+        cache_state.* = .{ .internal = .{ .js_this = js_this, .idx = idx } };
         return false;
     }
 
-    const CacheState = struct {
-        js_this: *const v8.Object,
-        v8_context: *const v8.Context,
-        mode: union(enum) {
-            internal: u8,
-            private: *const v8.Private,
+    fn respondFromPrivate(comptime name: []const u8, ctx: *Context, v8_context: *const v8.Context, info: FunctionCallbackInfo, cache_state: *?CacheState) bool {
+        const js_this = info.getThis();
+        const global_handle = &@field(ctx.env.private_symbols, name).handle;
+        const key: *const v8.Private = v8.v8__Global__Get(global_handle, ctx.isolate.handle).?;
+
+        // If telling undefined apart from a miss ever matters, check
+        // HasPrivate first, at the cost of a second call.
+        if (v8.v8__Object__GetPrivate(js_this, v8_context, key)) |cached| {
+            if (!v8.v8__Value__IsUndefined(cached)) {
+                info.getReturnValue().set(cached);
+                return true;
+            }
+        }
+
+        cache_state.* = .{ .private = .{ .js_this = js_this, .v8_context = v8_context, .key = key } };
+        return false;
+    }
+
+    const CacheState = union(enum) {
+        internal: struct {
+            js_this: *const v8.Object,
+            idx: u8,
+        },
+        private: struct {
+            js_this: *const v8.Object,
+            v8_context: *const v8.Context,
+            key: *const v8.Private,
         },
 
-        pub fn save(self: *const CacheState, comptime cache: Opts.Caching, js_value: js.Value) void {
-            if (comptime cache == .internal) {
-                v8.v8__Object__SetInternalField(self.js_this, self.mode.internal, js_value.handle);
-            } else {
-                var out: v8.MaybeBool = undefined;
-                v8.v8__Object__SetPrivate(self.js_this, self.v8_context, self.mode.private, js_value.handle, &out);
+        fn save(self: CacheState, js_value: js.Value) void {
+            switch (self) {
+                .internal => |s| v8.v8__Object__SetInternalField(s.js_this, s.idx, js_value.handle),
+                .private => |s| {
+                    var out: v8.MaybeBool = undefined;
+                    v8.v8__Object__SetPrivate(s.js_this, s.v8_context, s.key, js_value.handle, &out);
+                },
             }
         }
     };
+};
+
+/// V8 Fast API integration.
+pub const FastFunction = struct {
+    /// Whether an object that passed V8's signature check for `T`'s interface
+    /// can still hold something other than a `T`. The check proves the object
+    /// was made from that interface, and an object normally holds the type it
+    /// was made for. HTML element interfaces are the exception: their
+    /// constructors come from `HtmlElement.BuiltinConstructor`, whose upgrade
+    /// path binds the custom element being upgraded to whichever of them got
+    /// constructed. A custom element whose class extends another interface
+    /// than its own is thus, say, an HTMLInputElement object that doesn't
+    /// hold an `Input`.
+    ///
+    /// `HtmlElement` itself is included to keep the rule simple. Its own
+    /// constructor binds the element being upgraded too, and only the fact
+    /// that such an element is always an HTML one makes that harmless.
+    fn canReceiverMismatch(comptime T: type) bool {
+        return bridge.inheritsOrIs(T.JsApi, HtmlElement.JsApi);
+    }
+
+    /// Creates a constant `v8.CFunction` that reads `field` off a `T`.
+    ///
+    /// A field read can't throw, makes no JS value and doesn't reach the
+    /// context, so the callback takes the receiver and nothing else: no
+    /// `Caller`, no `HandleScope`.
+    pub fn createFieldGetter(comptime T: type, comptime field: []const u8) *const v8.CFunction {
+        if (canReceiverMismatch(T)) {
+            @compileError("getter-by-field cannot be used for type: " ++ @typeName(T) ++ " and field: " ++ field);
+        }
+
+        const Return = @FieldType(T, field);
+        const return_info: v8.CTypeInfo = .{ .type = switch (Return) {
+            bool => v8.kCTypeInfoType_Bool,
+            i32 => v8.kCTypeInfoType_Int32,
+            u32 => v8.kCTypeInfoType_Uint32,
+            i64 => v8.kCTypeInfoType_Int64,
+            u64 => v8.kCTypeInfoType_Uint64,
+            f32 => v8.kCTypeInfoType_Float32,
+            f64 => v8.kCTypeInfoType_Float64,
+            else => @compileError("getter-by-field cannot return " ++ @typeName(Return) ++ ": " ++ @typeName(T) ++ "." ++ field),
+        } };
+
+        const func = struct {
+            fn wrap(recv: ?*const v8.Value) callconv(.c) Return {
+                // V8 only takes the fast path for a receiver that passed the
+                // accessor's signature check, and canReceiverMismatch ruled
+                // out the interfaces whose objects can hold another type.
+                const tao = TaggedOpaque.fromObjectNoIsolate(@ptrCast(recv)) orelse unreachable;
+                const self = tao.as(T) orelse unreachable;
+                return @field(self, field);
+            }
+        }.wrap;
+
+        const arg = v8.CTypeInfo{ .type = v8.kCTypeInfoType_V8Value };
+        const func_info: *const v8.CFunctionInfo = &.{
+            .return_info = return_info,
+            .arg_count = 1,
+            .arg_info = @ptrCast(&arg),
+        };
+
+        return &.{ .address = @ptrCast(&func), .type_info = func_info };
+    }
 };
 
 // If we call a method in javascript: cat.lives('nine');
@@ -1064,10 +1118,26 @@ pub const Function = struct {
 //
 // For constructors, setters and methods, we can further increase offset + 1
 // if the first parameter is an instance of Page/Frame/Execution.
-//
-// Finally, if the JS function is called with _more_ parameters and
-// the last parameter in Zig is an array, we'll try to slurp the additional
-// parameters into the array.
+
+// Only fold errors we don't recognize into InvalidArgument; let
+// domain-meaningful ones (e.g. InvalidCharacterError from a String.OneByte
+// param) propagate so handleError can map them to the right DOMException.
+// Compared by name because the per-type instantiation of jsValueToZig may not
+// include such errors in its inferred error set.
+fn argToZig(comptime T: type, local: *const Local, js_val: js.Value) !T {
+    return local.jsValueToZig(T, js_val) catch |err| {
+        if (err == error.JsException or err == error.ExecutionTerminated) {
+            // an exception thrown by user code (e.g. a toString getter), or
+            // the termination, is pending; propagate it untouched
+            return err;
+        }
+        if (DOMException.fromError(err) != null) {
+            return err;
+        }
+        return error.InvalidArgument;
+    };
+}
+
 fn getArgs(comptime F: type, comptime offset: usize, local: *const Local, info: FunctionCallbackInfo) !ParameterTypes(F) {
     var args: ParameterTypes(F) = undefined;
 
@@ -1098,78 +1168,44 @@ fn getArgs(comptime F: type, comptime offset: usize, local: *const Local, info: 
     }
 
     const js_parameter_count = info.length();
-    const last_js_parameter = params_to_map.len - 1;
-    var is_variadic = false;
 
-    {
-        // This is going to get complicated. If the last Zig parameter
-        // is a slice AND the corresponding javascript parameter is
-        // NOT an an array, then we'll treat it as a variadic.
+    // A trailing js.Variadic(T) takes every argument after the fixed ones.
+    const LastJsParam = params_to_map[params_to_map.len - 1].?;
+    const fixed_params = comptime if (isVariadic(LastJsParam)) params_to_map[0 .. params_to_map.len - 1] else params_to_map;
 
-        const last_parameter_type = params_to_map[params_to_map.len - 1].?;
-        const last_parameter_type_info = @typeInfo(last_parameter_type);
-        if (last_parameter_type_info == .pointer and last_parameter_type_info.pointer.size == .slice) {
-            const slice_type = last_parameter_type_info.pointer.child;
-            const corresponding_js_value = info.getArg(@intCast(last_js_parameter), local);
-            if (slice_type == js.Value or (corresponding_js_value.isArray() == false and corresponding_js_value.isTypedArray() == false and slice_type != u8)) {
-                is_variadic = true;
-                if (js_parameter_count == 0) {
-                    @field(args, tupleFieldName(params_to_map.len + offset - 1)) = &.{};
-                } else if (js_parameter_count >= params_to_map.len) {
-                    const arr = try local.call_arena.alloc(last_parameter_type_info.pointer.child, js_parameter_count - params_to_map.len + 1);
-                    for (arr, last_js_parameter..) |*a, i| {
-                        a.* = try local.jsValueToZig(slice_type, info.getArg(@intCast(i), local));
-                    }
-                    @field(args, tupleFieldName(params_to_map.len + offset - 1)) = arr;
-                } else {
-                    @field(args, tupleFieldName(params_to_map.len + offset - 1)) = &.{};
-                }
-            }
-        }
-    }
-
-    inline for (params_to_map, 0..) |param_type, i| {
+    inline for (fixed_params, 0..) |param_type, i| {
         const field_index = comptime i + offset;
-        if (comptime i == params_to_map.len - 1) {
-            if (is_variadic) {
-                break;
-            }
-        }
-
         if (comptime isFrame(param_type.?)) {
             @compileError("Frame must be the last parameter: " ++ @typeName(F));
         } else if (comptime isPage(param_type.?)) {
             @compileError("Page must be the last parameter: " ++ @typeName(F));
         } else if (comptime isExecution(param_type.?)) {
             @compileError("Execution must be the last parameter: " ++ @typeName(F));
+        } else if (comptime isVariadic(param_type.?)) {
+            @compileError("Variadic must be the last JS parameter: " ++ @typeName(F));
         } else if (i >= js_parameter_count) {
             if (@typeInfo(param_type.?) != .optional) {
                 return error.InvalidArgument;
             }
             @field(args, tupleFieldName(field_index)) = null;
         } else {
-            const js_val = info.getArg(@intCast(i), local);
-            // Only fold errors we don't recognize into InvalidArgument; let
-            // domain-meaningful ones (e.g. InvalidCharacterError from a
-            // String.OneByte param) propagate so handleError can map them
-            // to the right DOMException. Compared by name because the per-
-            // type instantiation of jsValueToZig may not include such errors
-            // in its inferred error set.
-            @field(args, tupleFieldName(field_index)) = local.jsValueToZig(param_type.?, js_val) catch |err| {
-                if (err == error.JsException or err == error.ExecutionTerminated) {
-                    // an exception thrown by user code (e.g. a toString
-                    // getter), or the termination, is pending; propagate it
-                    // untouched
-                    return err;
-                }
-                const DOMException = @import("../webapi/DOMException.zig");
-                if (DOMException.fromError(err) != null) {
-                    return err;
-                }
-                return error.InvalidArgument;
-            };
+            @field(args, tupleFieldName(field_index)) = try argToZig(param_type.?, local, info.getArg(@intCast(i), local));
         }
     }
 
+    if (comptime isVariadic(LastJsParam)) {
+        const T = LastJsParam.js_variadic;
+        const first = fixed_params.len;
+        const values = try local.call_arena.alloc(T, js_parameter_count -| first);
+        for (values, first..) |*value, i| {
+            value.* = try argToZig(T, local, info.getArg(@intCast(i), local));
+        }
+        @field(args, tupleFieldName(first + offset)) = .{ .values = values };
+    }
+
     return args;
+}
+
+fn isVariadic(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "js_variadic");
 }

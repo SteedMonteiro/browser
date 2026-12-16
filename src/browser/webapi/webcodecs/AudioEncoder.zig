@@ -22,9 +22,8 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const codec = @import("codec.zig");
-const common = @import("common.zig");
 
 const EventTarget = @import("../EventTarget.zig");
 const AudioData = @import("AudioData.zig");
@@ -122,9 +121,9 @@ fn init(callbacks: codec.Init, exec: *Execution) !*AudioEncoder {
     });
 }
 
-pub fn deinit(self: *AudioEncoder, page: *Page) void {
+pub fn deinit(self: *AudioEncoder, group: *PageGroup) void {
     self._core.deinit();
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
@@ -132,8 +131,8 @@ pub fn acquireRef(self: *AudioEncoder) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *AudioEncoder, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *AudioEncoder, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn asEventTarget(self: *AudioEncoder) *EventTarget {

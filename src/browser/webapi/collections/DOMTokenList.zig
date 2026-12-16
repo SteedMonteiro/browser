@@ -22,9 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const Element = @import("../Element.zig");
-const GenericIterator = @import("iterator.zig").Entry;
 
-const log = lp.log;
 const String = lp.String;
 
 pub const DOMTokenList = @This();
@@ -43,6 +41,7 @@ pub const Attribute = enum {
     sizes,
     sandbox,
     @"for",
+    blocking,
 
     fn name(self: Attribute) String {
         return switch (self) {
@@ -50,10 +49,6 @@ pub const Attribute = enum {
         };
     }
 };
-
-pub const KeyIterator = GenericIterator(Iterator, "0");
-pub const ValueIterator = GenericIterator(Iterator, "1");
-pub const EntryIterator = GenericIterator(Iterator, null);
 
 const Lookup = std.StringArrayHashMapUnmanaged(void);
 
@@ -96,7 +91,14 @@ pub fn supports(self: *const DOMTokenList, token: []const u8, frame: *Frame) !bo
             "allow-same-origin",                       "allow-scripts",                            "allow-storage-access-by-user-activation", "allow-top-navigation",
             "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols",
         },
-        .rel => &.{ "stylesheet", "preload", "modulepreload" },
+        .rel => switch (self._element.getTag()) {
+            // Resource hints are optional and ignored here, but reporting
+            // them unsupported sends prefetchers (quicklink, Gatsby) down
+            // their XHR fallback, fetching every link they would have hinted.
+            .link => &.{ "stylesheet", "preload", "modulepreload", "dns-prefetch", "preconnect", "prefetch" },
+            else => &.{ "noopener", "noreferrer", "opener" },
+        },
+        .blocking => &.{"render"},
         // no supported tokens defined
         .class, .part, .sizes, .@"for" => return error.TypeError,
     };
@@ -117,29 +119,29 @@ pub fn contains(self: *const DOMTokenList, search: []const u8) !bool {
     return false;
 }
 
-pub fn add(self: *DOMTokenList, tokens: []const []const u8, frame: *Frame) !void {
-    for (tokens) |token| {
+pub fn add(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Frame) !void {
+    for (tokens.values) |token| {
         try validateToken(token);
     }
 
     const allocator = frame.local_arena;
     var lookup = try self.getTokens(allocator);
-    try lookup.ensureUnusedCapacity(allocator, tokens.len);
+    try lookup.ensureUnusedCapacity(allocator, tokens.values.len);
 
-    for (tokens) |token| {
+    for (tokens.values) |token| {
         try lookup.put(allocator, token, {});
     }
 
     try self.updateAttribute(lookup, frame);
 }
 
-pub fn remove(self: *DOMTokenList, tokens: []const []const u8, frame: *Frame) !void {
-    for (tokens) |token| {
+pub fn remove(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Frame) !void {
+    for (tokens.values) |token| {
         try validateToken(token);
     }
 
     var lookup = try self.getTokens(frame.local_arena);
-    for (tokens) |token| {
+    for (tokens.values) |token| {
         _ = lookup.orderedRemove(token);
     }
     try self.updateAttribute(lookup, frame);
@@ -154,24 +156,24 @@ pub fn toggle(self: *DOMTokenList, token: []const u8, force: ?bool, frame: *Fram
         if (f) {
             if (!has_token) {
                 const tokens_to_add = [_][]const u8{token};
-                try self.add(&tokens_to_add, frame);
+                try self.add(.init(&tokens_to_add), frame);
             }
             return true;
         } else {
             if (has_token) {
                 const tokens_to_remove = [_][]const u8{token};
-                try self.remove(&tokens_to_remove, frame);
+                try self.remove(.init(&tokens_to_remove), frame);
             }
             return false;
         }
     } else {
         if (has_token) {
             const tokens_to_remove = [_][]const u8{token};
-            try self.remove(tokens_to_remove[0..], frame);
+            try self.remove(.init(&tokens_to_remove), frame);
             return false;
         } else {
             const tokens_to_add = [_][]const u8{token};
-            try self.add(tokens_to_add[0..], frame);
+            try self.add(.init(&tokens_to_add), frame);
             return true;
         }
     }
@@ -242,42 +244,6 @@ pub fn setValue(self: *DOMTokenList, value: String, frame: *Frame) !void {
     try self._element.setAttribute(self._attribute.name(), value, frame);
 }
 
-pub fn keys(self: *DOMTokenList, frame: *Frame) !*KeyIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn values(self: *DOMTokenList, frame: *Frame) !*ValueIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn entries(self: *DOMTokenList, frame: *Frame) !*EntryIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn forEach(self: *DOMTokenList, cb_: js.Function, js_this_: ?js.Object, frame: *Frame) !void {
-    const cb = if (js_this_) |js_this| try cb_.withThis(js_this) else cb_;
-
-    const allocator = frame.call_arena;
-
-    var i: i32 = 0;
-    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
-
-    var it = std.mem.tokenizeAny(u8, self.getValue(), WHITESPACE);
-    while (it.next()) |token| {
-        const gop = try seen.getOrPut(allocator, token);
-        if (gop.found_existing) {
-            continue;
-        }
-        var caught: js.TryCatch.Caught = .{};
-        cb.tryCall(void, .{ token, i, self }, &caught) catch |err| {
-            frame.page.recordJsError(err);
-            log.debug(.js, "forEach callback", .{ .caught = caught, .source = "DOMTokenList" });
-            return;
-        };
-        i += 1;
-    }
-}
-
 fn getTokens(self: *const DOMTokenList, allocator: std.mem.Allocator) !Lookup {
     const value = self.getValue();
     if (value.len == 0) {
@@ -316,20 +282,6 @@ fn updateAttribute(self: *DOMTokenList, tokens: Lookup, frame: *Frame) !void {
     }
 }
 
-const Iterator = struct {
-    index: u32 = 0,
-    list: *DOMTokenList,
-
-    const Entry = struct { u32, []const u8 };
-
-    pub fn next(self: *Iterator, frame: *Frame) !?Entry {
-        const index = self.index;
-        const node = try self.list.item(index, frame) orelse return null;
-        self.index = index + 1;
-        return .{ index, node };
-    }
-};
-
 pub const JsApi = struct {
     pub const bridge = js.Bridge(DOMTokenList);
 
@@ -355,10 +307,6 @@ pub const JsApi = struct {
     pub const replace = bridge.function(DOMTokenList.replace, .{ .ce_reactions = true });
     pub const value = bridge.accessor(DOMTokenList.getValue, DOMTokenList.setValue, .{ .ce_reactions = true });
     pub const toString = bridge.function(DOMTokenList.getValue, .{});
-    pub const keys = bridge.function(DOMTokenList.keys, .{});
-    pub const values = bridge.function(DOMTokenList.values, .{});
-    pub const entries = bridge.function(DOMTokenList.entries, .{});
-    pub const symbol_iterator = bridge.iterator(DOMTokenList.values, .{});
-    pub const forEach = bridge.function(DOMTokenList.forEach, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = true });
     pub const @"[]" = bridge.indexed(DOMTokenList.item, null, .{ .null_as_undefined = true });
 };

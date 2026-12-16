@@ -28,6 +28,7 @@ pub type CreateElementCallback = unsafe extern "C" fn(
 ) -> Ref;
 
 pub type CreateCommentCallback = unsafe extern "C" fn(ctx: Ref, str: StringSlice) -> Ref;
+pub type CreateCDATASectionCallback = unsafe extern "C" fn(ctx: Ref, str: StringSlice) -> Ref;
 
 pub type AppendDoctypeToDocumentCallback = unsafe extern "C" fn(
     ctx: Ref,
@@ -163,6 +164,14 @@ impl Default for CAttribute {
 pub struct CAttributeIterator {
     pub vec: Vec<Attribute>,
     pub pos: usize,
+}
+
+// 0-based, the column in UTF-16 code units: the unit of V8's script offsets.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TextPosition {
+    pub line: u32,
+    pub column: u32,
 }
 
 #[repr(C)]

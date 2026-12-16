@@ -19,7 +19,6 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 
-const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 
 const Node = @import("../Node.zig");
@@ -48,24 +47,33 @@ const Mode = enum {
     links,
     anchors,
     form,
+    listed,
     document_named,
 };
 
 const ClassNameFilter = struct {
+    arena: *lp.Arena,
     names: [][]const u8,
     // getElementsByClassName matches class names ASCII case-insensitively
     // when the document is in quirks mode.
     case_insensitive: bool = false,
 };
 
+const TagNameFilter = struct {
+    name: String,
+    arena: *lp.Arena,
+};
+
 const TagNameNsFilter = struct {
     namespace: ?Element.Namespace, // null means wildcard "*"
     local_name: String,
+    // null for a comptime local name (DataList's options), which owns nothing.
+    arena: ?*lp.Arena = null,
 };
 
 const Filters = union(Mode) {
     tag: Element.Tag,
-    tag_name: String,
+    tag_name: TagNameFilter,
     tag_name_ns: TagNameNsFilter,
     class_name: ClassNameFilter,
     name: []const u8,
@@ -79,6 +87,7 @@ const Filters = union(Mode) {
     links,
     anchors,
     form: struct { form: *Form, form_id: ?[]const u8, image_buttons: bool, outputs: bool, listed: bool },
+    listed,
     document_named: []const u8,
 
     fn TypeOf(comptime mode: Mode) type {
@@ -96,75 +105,85 @@ const Filters = union(Mode) {
 // But, if the version hasn't changed, then we can leverage other stateful data
 // to improve performance. For example, we cache the length property. So once
 // we've walked the tree to figure the length, we can re-use the cached property
-// if the DOM is unchanged (i.e. if our _cached_version == page.dom_version).
+// if the DOM is unchanged (i.e. if our _cached_version == page.collectionVersion()).
 //
 // We do something similar for indexed getter (e.g. coll[4]), by preserving the
 // last node visited in the tree (implicitly by not resetting the TreeWalker).
 // If the DOM version is unchanged and the new index >= the last one, we can do
 // not have to reset our TreeWalker. This optimizes the common case of accessing
 // the collection via incrementing indexes.
-// The element that walk returned is kept alongside its index (see Cursor), so
+// The element that walk returned is kept alongside its index (see _cursor_element), so
 // re-reading the same index - `coll[i].a` then `coll[i].b` - is free too.
 
 pub fn NodeLive(comptime mode: Mode) type {
     const Filter = Filters.TypeOf(mode);
     const TW = switch (mode) {
-        .tag, .tag_name, .tag_name_ns, .class_name, .name, .all_elements, .links, .anchors, .form, .document_named => TreeWalker.FullExcludeSelf,
+        .tag, .tag_name, .tag_name_ns, .class_name, .name, .all_elements, .links, .anchors, .form, .listed, .document_named => TreeWalker.FullExcludeSelf,
         .child_elements, .child_tag, .cells => TreeWalker.Children,
         .table_rows => Table.RowWalker,
-        // A select's options can sit one level down, inside an <optgroup>, so
-        // these two walk the subtree and filter on the parent instead.
+        // A select's options can sit anywhere below it, so these two walk the
+        // subtree and filter on the option's ancestors instead.
         .select_options, .selected_options => TreeWalker.FullExcludeSelf,
     };
     return struct {
         _tw: TW,
         _filter: Filter,
-        _cursor: ?Cursor,
-        _last_length: ?u32,
+        // The cursor is the last element we handed out, and the index it was
+        // handed out for. The TreeWalker is parked immediately after it, so the
+        // next element it yields is the one at `_cursor_index + 1`. A null
+        // element means there is no cursor: the TreeWalker is back at its start
+        // position and _cursor_index is meaningless.
+        _cursor_element: ?*Element,
+        // A collection's length is a u32, so an index always fits.
+        _cursor_index: u32,
+        // no_length until the length has been counted.
+        _last_length: u32,
         _cached_version: usize,
 
         const Self = @This();
 
-        // The last element we handed out, and the index it was handed out for.
-        // The TreeWalker is parked immediately after it, so the next element it
-        // yields is the one at `index + 1`. A null cursor means the TreeWalker
-        // is back at its start position.
-        const Cursor = struct {
-            index: usize,
-            element: *Element,
-        };
+        const no_length = std.math.maxInt(u32);
 
         pub fn init(root: *Node, filter: Filter, frame: *Frame) Self {
             return .{
-                ._cursor = null,
-                ._last_length = null,
+                ._cursor_element = null,
+                ._cursor_index = 0,
+                ._last_length = no_length,
                 ._filter = filter,
                 ._tw = TW.init(root, .{}),
-                ._cached_version = frame.page.dom_version,
+                ._cached_version = frame.page.collectionVersion(),
             };
+        }
+
+        pub fn deinit(self: *const Self) void {
+            switch (comptime mode) {
+                .tag_name, .class_name => self._filter.arena.release(),
+                .tag_name_ns => if (self._filter.arena) |arena| arena.release(),
+                else => {},
+            }
         }
 
         pub fn length(self: *Self, frame: *const Frame) u32 {
             if (self.versionCheck(frame)) {
                 // the DOM version hasn't changed, use the cached version if
                 // we have one
-                if (self._last_length) |cached_length| {
-                    return cached_length;
+                if (self._last_length != no_length) {
+                    return self._last_length;
                 }
                 // not ideal, but this can happen if list[x] is called followed
                 // by list.length.
                 self._tw.reset();
-                self._cursor = null;
+                self._cursor_element = null;
             }
             // If we're here, it means it's either the first time we're called
             // or the DOM version has changed. Either way, the _tw should be
-            // at the start position. It's important that self._cursor == null
+            // at the start position. It's important that there is no cursor
             // (which it always should be in these cases), because we're going to
             // reset _tw at the end of this, the cursor should always be null when
             // _tw is reset. Again, this should always be the case, but we're
             // asserting to make sure, else we'll have weird behavior, namely
             // the wrong item being returned for the wrong index.
-            lp.assert(self._cursor == null, "NodeLives.length", .{ .index = if (self._cursor) |c| c.index else 0 });
+            lp.assert(self._cursor_element == null, "NodeLives.length", .{ .index = self._cursor_index });
 
             var tw = &self._tw;
             defer tw.reset();
@@ -182,24 +201,26 @@ pub fn NodeLive(comptime mode: Mode) type {
             _ = self.versionCheck(frame);
 
             var current: usize = 0;
-            if (self._cursor) |cursor| {
-                if (index == cursor.index) {
+            if (self._cursor_element) |cursor_element| {
+                const cursor_index: usize = self._cursor_index;
+                if (index == cursor_index) {
                     // asking for the element we just handed out
-                    return cursor.element;
+                    return cursor_element;
                 }
-                if (index > cursor.index) {
-                    // the walker is parked after cursor.element
-                    current = cursor.index + 1;
+                if (index > cursor_index) {
+                    // the walker is parked after cursor_element
+                    current = cursor_index + 1;
                 } else {
                     self._tw.reset();
-                    self._cursor = null;
+                    self._cursor_element = null;
                 }
             }
 
             const tw = &self._tw;
             while (self.nextTw(tw)) |el| {
                 if (index == current) {
-                    self._cursor = .{ .index = current, .element = el };
+                    self._cursor_index = @intCast(current);
+                    self._cursor_element = el;
                     return el;
                 }
                 current += 1;
@@ -208,26 +229,41 @@ pub fn NodeLive(comptime mode: Mode) type {
             // Out of range, and the walker is now spent. Rewind, so that a
             // null cursor keeps meaning "the walker is at its start".
             tw.reset();
-            self._cursor = null;
+            self._cursor_element = null;
             return null;
         }
 
-        pub fn getByName(self: *Self, name: []const u8, frame: *Frame) ?*Element {
-            if (frame.getElementByIdFromNode(self._tw._root, name)) |element| {
+        pub fn getByName(self: *Self, name: []const u8) ?*Element {
+            // The id map holds the root's first element with that id.
+            const by_id = Frame.getElementByIdFromNode(self._tw._root, name);
+            if (by_id) |element| {
                 const node = element.asNode();
                 if (self._tw.contains(node) and self.matches(node)) {
                     return element;
                 }
             }
 
-            // Element not found by id, fallback to search by name. This isn't
-            // efficient!
+            // Walk the collection. That first element can be outside it while a
+            // later one with the same id is inside, so ids are checked here too
+            // (only when the id exists at all). An id match wins over a name match.
 
             // Gives us a TreeWalker based on the original, but reset to the
             // root. Doing this preserves any cache data we have for other calls
             // (like length or getAtIndex)
+            const check_id = by_id != null;
+            var first_named: ?*Element = null;
             var tw = self._tw.clone();
             while (self.nextTw(&tw)) |element| {
+                if (check_id) {
+                    if (element.getId()) |id| {
+                        if (std.mem.eql(u8, id, name)) {
+                            return element;
+                        }
+                    }
+                }
+                if (first_named != null) {
+                    continue;
+                }
                 // Per spec, only HTML-namespace elements are exposed via
                 // their name attribute (ids expose any element).
                 if (element._namespace != .html) {
@@ -235,18 +271,21 @@ pub fn NodeLive(comptime mode: Mode) type {
                 }
                 const element_name = element.getName() orelse continue;
                 if (std.mem.eql(u8, element_name, name)) {
-                    return element;
+                    if (check_id == false) {
+                        return element;
+                    }
+                    first_named = element;
                 }
             }
-            return null;
+            return first_named;
         }
 
         // Advances the shared TreeWalker, keeping the cursor in step with it so
         // that this can be mixed with getAtIndex.
         pub fn next(self: *Self) ?*Element {
             const el = self.nextTw(&self._tw) orelse return null;
-            const index = if (self._cursor) |cursor| cursor.index + 1 else 0;
-            self._cursor = .{ .index = index, .element = el };
+            self._cursor_index = if (self._cursor_element == null) 0 else self._cursor_index + 1;
+            self._cursor_element = el;
             return el;
         }
 
@@ -281,9 +320,9 @@ pub fn NodeLive(comptime mode: Mode) type {
                     const el = node.is(Element) orelse return false;
                     const element_tag = el.getTagNameLower();
                     if (el._namespace == .html) {
-                        return std.ascii.eqlIgnoreCase(element_tag, self._filter.str());
+                        return std.ascii.eqlIgnoreCase(element_tag, self._filter.name.str());
                     }
-                    return std.mem.eql(u8, element_tag, self._filter.str());
+                    return std.mem.eql(u8, element_tag, self._filter.name.str());
                 },
                 .tag_name_ns => {
                     const el = node.is(Element) orelse return false;
@@ -336,20 +375,11 @@ pub fn NodeLive(comptime mode: Mode) type {
                 .select_options, .selected_options => {
                     const opt = node.is(Element.Html.Option) orelse return false;
 
-                    // we have an option, but it's only a match IF
-                    // 1 - this is a direct child of the root (i.e. the <select>)
-                    // OR
-                    // 2 - this is a direct child of an <optgroup> which, itself
-                    //     is a direct child of the root (i.e. the <select>)
-
+                    // only if it's in the root <select>'s list of options
                     const parent = node.parentNode() orelse return false;
-                    if (parent == self._tw._root) {
-                        // case 1: it _is_ a direct child of the root
-                    } else {
-                        if (parent.is(Element.Html.OptGroup) == null or parent.parentNode() != self._tw._root) {
-                            return false;
-                        }
-                        // the parent is an optgroup and its parent is the root
+                    const pos = Element.Html.Select.listPosition(parent) orelse return false;
+                    if (pos.select.asNode() != self._tw._root) {
+                        return false;
                     }
 
                     return if (comptime mode == .selected_options) opt.getSelected() else true;
@@ -415,6 +445,16 @@ pub fn NodeLive(comptime mode: Mode) type {
                     // controls, this could be significantly faster.
                     return self._filter.form.asNode().contains(node);
                 },
+                .listed => {
+                    const el = node.is(Element) orelse return false;
+                    if (el._type != .html) {
+                        return false;
+                    }
+                    return isFormControl(el) or switch (el.getTag()) {
+                        .output, .fieldset, .object => true,
+                        else => false,
+                    };
+                },
                 .document_named => {
                     const el = node.is(Element) orelse return false;
                     return HTMLDocument.isNamed(el, self._filter);
@@ -432,25 +472,21 @@ pub fn NodeLive(comptime mode: Mode) type {
         }
 
         fn versionCheck(self: *Self, frame: *const Frame) bool {
-            const current = frame.page.dom_version;
+            const current = frame.page.collectionVersion();
             if (current == self._cached_version) {
                 return true;
             }
 
             self._tw.reset();
-            self._cursor = null;
-            self._last_length = null;
+            self._cursor_element = null;
+            self._last_length = no_length;
             self._cached_version = current;
             return false;
         }
 
         const HTMLCollection = @import("HTMLCollection.zig");
-        const NodeList = @import("NodeList.zig");
 
-        pub fn runtimeGenericWrap(self: Self, frame: *Frame) !if (mode == .name) *NodeList else *HTMLCollection {
-            if (comptime mode == .name) {
-                return frame._factory.create(NodeList{ ._data = .{ .name = self } });
-            }
+        pub fn runtimeGenericWrap(self: Self, frame: *Frame) !*HTMLCollection {
             return frame._factory.create(self.htmlCollectionValue());
         }
 
@@ -471,6 +507,7 @@ pub fn NodeLive(comptime mode: Mode) type {
                 .links => .{ ._data = .{ .links = self } },
                 .anchors => .{ ._data = .{ .anchors = self } },
                 .form => .{ ._data = .{ .form = self } },
+                .listed => .{ ._data = .{ .listed = self } },
                 .document_named => .{ ._data = .{ .document_named = self } },
             };
         }
@@ -545,13 +582,20 @@ fn growth(
     large_count: usize,
     scan: fn (*Node, usize, *Frame) void,
 ) f64 {
-    const start_small = lp.datetime.microTimestamp(.awake);
-    scan(small, small_count, frame);
-    const small_us = lp.datetime.microTimestamp(.awake) - start_small;
+    var small_us: u64 = std.math.maxInt(u64);
+    var large_us: u64 = std.math.maxInt(u64);
+    // A pause (preemption, page fault) only ever adds time, so the fastest of
+    // a few runs is the work itself. A single run is ~1ms on the large set, so
+    // one 2ms hiccup on a busy CI runner was enough to trip LIMIT.
+    for (0..5) |_| {
+        const start_small = lp.datetime.microTimestamp(.awake);
+        scan(small, small_count, frame);
+        small_us = @min(small_us, lp.datetime.microTimestamp(.awake) - start_small);
 
-    const start_large = lp.datetime.microTimestamp(.awake);
-    scan(large, large_count, frame);
-    const large_us = lp.datetime.microTimestamp(.awake) - start_large;
+        const start_large = lp.datetime.microTimestamp(.awake);
+        scan(large, large_count, frame);
+        large_us = @min(large_us, lp.datetime.microTimestamp(.awake) - start_large);
+    }
 
     return @as(f64, @floatFromInt(large_us)) / @as(f64, @floatFromInt(@max(small_us, 1)));
 }

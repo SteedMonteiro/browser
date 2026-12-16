@@ -21,8 +21,9 @@
 //! svg/Angle, webapi/CSS, StyleManager's font-size resolution) map the
 //! result onto their own domain, rejecting units that don't apply.
 //!
-//! css/MediaQuery keeps its own parser on purpose: MQ4 is fail-closed and
-//! deliberately more restrictive than this lenient attribute-value lexer.
+//! css/MediaQuery keeps its own tokenizing on purpose (MQ4 is fail-closed and
+//! deliberately more restrictive than this lenient attribute-value lexer)
+//! but shares the unit table.
 
 const std = @import("std");
 
@@ -73,6 +74,16 @@ const suffixes = [_]struct { []const u8, Unit }{
     .{ "vh", .vh },
     .{ "vw", .vw },
 };
+
+/// The unit a suffix names (`px`, `rem`, `%`...), any case.
+pub fn lookup(sfx: []const u8) ?Unit {
+    for (suffixes) |entry| {
+        if (std.ascii.eqlIgnoreCase(sfx, entry[0])) {
+            return entry[1];
+        }
+    }
+    return null;
+}
 
 pub fn parse(input: []const u8) error{SyntaxError}!Parsed {
     const value = std.mem.trim(u8, input, WHITESPACE);

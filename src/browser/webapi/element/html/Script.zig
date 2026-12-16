@@ -32,10 +32,20 @@ const Script = @This();
 pub const Proto = HtmlElement;
 
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
-_src: []const u8 = "",
+// null without a src attribute: src="" still makes the script external
+_src: ?[]const u8 = null,
 _executed: bool = false,
 // dynamic scripts are forced to be async by default
 _force_async: bool = true,
+// Created by the document parser and not yet prepared (the spec's "parser
+// document"): setting src doesn't prepare it, the parser will.
+_parser_inserted: bool = false,
+// Where the document parser found the script's text.
+_text_position: js.Local.SourcePosition = .{},
+
+pub fn asHtml(self: *Script) *HtmlElement {
+    return Factory.protoOf(self);
+}
 
 pub fn asElement(self: *Script) *Element {
     return Factory.protoOf(self).asElement();
@@ -50,8 +60,8 @@ pub fn asNode(self: *Script) *Node {
 }
 
 pub fn getSrc(self: *Script, frame: *Frame) ![]const u8 {
-    if (self._src.len == 0) return "";
-    return self.asNode().resolveURLReflect(self._src, frame, .{});
+    const src = self._src orelse return "";
+    return self.asNode().resolveURLReflect(src, frame, .{});
 }
 
 fn setSrc(self: *Script, src: []const u8, frame: *Frame) !void {
@@ -104,7 +114,6 @@ pub const JsApi = struct {
     pub const @"defer" = reflect.boolean("defer");
     pub const async = bridge.accessor(Script.getAsync, Script.setAsync, .{ .ce_reactions = true });
     pub const @"type" = reflect.string("type");
-    pub const nonce = reflect.string("nonce");
     pub const charset = reflect.string("charset");
     pub const noModule = reflect.boolean("nomodule");
     pub const supports = bridge.function(Script.supports, .{ .static = true });
@@ -123,27 +132,50 @@ pub const JsApi = struct {
 };
 
 pub const Build = struct {
-    pub fn complete(node: *Node, _: *Frame) !void {
+    // The parser sets attributes before inserting the element, and a
+    // MutationObserver can read src before the parser completes the element.
+    pub fn created(node: *Node, _: *Frame) !void {
         const self = node.as(Script);
-        const element = self.asElement();
-        self._src = element.getAttributeInterned("src") orelse "";
+        self._src = self.asElement().getAttributeInterned("src");
+    }
+
+    // The parser prepares the script now, whether or not it then runs it
+    // (detached, in a template): it stops being parser-inserted, and is
+    // force-async until the prepare goes ahead (Frame.scriptAddedCallback).
+    // A fragment parse (innerHTML, DOMParser) doesn't prepare.
+    pub fn complete(node: *Node, frame: *Frame) !void {
+        if (frame._parse_mode == .fragment) {
+            return;
+        }
+        const self = node.as(Script);
+        self._parser_inserted = false;
+        self._force_async = self.asElement().getAttributeInterned("async") == null;
     }
 
     pub fn attributeChange(element: *Element, name: String, _: String, frame: *Frame) !void {
+        if (name.eql(comptime .wrap("async"))) {
+            // https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+            element.as(Script)._force_async = false;
+            return;
+        }
+
         if (!name.eql(comptime .wrap("src"))) {
             return;
         }
 
         const self = element.as(Script);
-        self._src = element.getAttributeInterned("src") orelse "";
-        if (self._src.len > 0 and element.asNode().isConnected()) {
+        self._src = element.getAttributeInterned("src");
+        const src = self._src orelse return;
+        // Unlike the spec, Chrome doesn't prepare the script when src is set
+        // to empty.
+        if (src.len > 0 and !self._parser_inserted and element.asNode().isConnected()) {
             try frame.scriptAddedCallback(false, self);
         }
     }
 
     pub fn attributeRemove(element: *Element, name: String, _: *Frame) !void {
         if (name.eql(comptime .wrap("src"))) {
-            element.as(Script)._src = "";
+            element.as(Script)._src = null;
         }
     }
 

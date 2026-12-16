@@ -1,9 +1,12 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 <div id="anchor">anchor</div>
 
 <script id="style_change_delivers" type=module>
-  // Changing an element's size delivers a fresh notification.
+  // Changing an element's size delivers a fresh notification. Callbacks in
+  // this file resize via setTimeout: a same-depth change made inside the
+  // callback makes Chrome report a ResizeObserver loop error.
   const state = await testing.async();
   const t = document.createElement('div');
   t.style.width = '100px';
@@ -15,7 +18,7 @@
     step += 1;
     if (step === 1) {
       testing.expectEqual(100, entries[0].contentRect.width);
-      t.style.width = '25px';
+      setTimeout(() => { t.style.width = '25px'; });
     } else if (step === 2) {
       testing.expectEqual(25, entries[0].contentRect.width);
       observer.disconnect();
@@ -40,7 +43,7 @@
   const observer = new ResizeObserver((entries) => {
     widths.push(entries[0].contentRect.width);
     if (widths.length === 1) {
-      t.remove();
+      setTimeout(() => t.remove());
     } else if (widths.length === 2) {
       observer.disconnect();
       state.resolve();
@@ -67,7 +70,7 @@
   const observer = new ResizeObserver((entries) => {
     widths.push(entries[0].contentRect.width);
     if (widths.length === 1) {
-      host.style.display = 'none';
+      setTimeout(() => { host.style.display = 'none'; });
     } else if (widths.length === 2) {
       observer.disconnect();
       state.resolve();
@@ -78,5 +81,63 @@
   await state.done(() => {
     testing.expectEqual(60, widths[0]);
     testing.expectEqual(0, widths[1]);
+  });
+</script>
+
+<script id="content_change_delivers" type=module>
+  // A box without a declared height follows its content: a new child or
+  // longer text grows it.
+  const state = await testing.async();
+  const t = document.createElement('div');
+  t.textContent = 'one';
+  document.body.appendChild(t);
+
+  const heights = [];
+  const observer = new ResizeObserver((entries) => {
+    heights.push(entries[0].contentRect.height);
+    if (heights.length === 1) {
+      setTimeout(() => t.appendChild(document.createElement('div')).textContent = 'two');
+    } else if (heights.length === 2) {
+      setTimeout(() => { t.firstChild.data = 'one '.repeat(1000); });
+    } else if (heights.length === 3) {
+      observer.disconnect();
+      state.resolve();
+    }
+  });
+  observer.observe(t);
+
+  await state.done(() => {
+    testing.expectEqual(3, heights.length);
+    testing.expectTrue(heights[1] > heights[0]);
+    testing.expectTrue(heights[2] > heights[1]);
+  });
+</script>
+
+<script id="intersection_sees_resize_callback" type=module>
+  // A rendering update runs the ResizeObservers before computing the
+  // intersections: what a resize callback moves, the same frame reports.
+  // Above the page, so the move doesn't flip a scrollbar (resizing the other
+  // tests' targets in that callback's frame is a loop error in Chrome).
+  const state = await testing.async();
+  const t = document.createElement('div');
+  t.style.cssText = 'position: absolute; left: 0; top: -5000px; width: 50px; height: 50px';
+  document.body.appendChild(t);
+
+  const order = [];
+  const ro = new ResizeObserver(() => {
+    order.push('resize');
+    t.style.top = '0px';
+  });
+  const io = new IntersectionObserver((entries) => {
+    order.push(entries[0].isIntersecting);
+    ro.disconnect();
+    io.disconnect();
+    state.resolve();
+  });
+  ro.observe(t);
+  io.observe(t);
+
+  await state.done(() => {
+    testing.expectEqual(['resize', true], order);
   });
 </script>

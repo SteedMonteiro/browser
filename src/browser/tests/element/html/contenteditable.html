@@ -8,7 +8,6 @@
   invalid values inherit. Attribute reflection and invalid IDL rejection remain
   separate contracts. This does not assert a complete rich-text input pipeline.
 -->
-
 <div id="own-true" contenteditable="true">own true</div>
 <div id="own-empty" contenteditable="">own empty</div>
 <div id="own-false" contenteditable="false">own false</div>
@@ -31,7 +30,7 @@
 
 <div id="plain"><span id="child-of-plain">no editing context</span></div>
 
-<script id="effective-editing-state">
+<script id="is-content-editable">
   {
     testing.expectEqual(true, document.getElementById('own-true').isContentEditable);
     testing.expectEqual(true, document.getElementById('own-empty').isContentEditable);
@@ -56,6 +55,7 @@
 <script id="dynamic-attribute">
   {
     const el = document.createElement('div');
+    document.body.appendChild(el);
     testing.expectEqual(false, el.isContentEditable);
 
     el.setAttribute('contenteditable', 'true');
@@ -66,6 +66,41 @@
 
     el.removeAttribute('contenteditable');
     testing.expectEqual(false, el.isContentEditable);
+
+    const child = document.createElement('span');
+    el.appendChild(child);
+    testing.expectEqual(false, child.isContentEditable);
+    el.setAttribute('contenteditable', 'plaintext-only');
+    testing.expectEqual(true, child.isContentEditable);
+    child.setAttribute('contenteditable', 'false');
+    testing.expectEqual(false, child.isContentEditable);
+    el.remove();
+  }
+</script>
+
+<div id="invalid-alone" contenteditable="bogus">invalid</div>
+<div contenteditable="true">
+  <div id="invalid-in-true" contenteditable="bogus">invalid inherits true</div>
+</div>
+<div contenteditable="false">
+  <div id="invalid-in-false" contenteditable="bogus">invalid inherits false</div>
+</div>
+
+<svg contenteditable="true"><foreignObject><div id="in-svg">in svg</div></foreignObject></svg>
+
+<script id="invalid-value-inherits">
+  {
+    const alone = document.getElementById('invalid-alone');
+    testing.expectEqual('inherit', alone.contentEditable);
+    testing.expectEqual(false, alone.isContentEditable);
+    testing.expectEqual(true, document.getElementById('invalid-in-true').isContentEditable);
+    testing.expectEqual(false, document.getElementById('invalid-in-false').isContentEditable);
+  }
+</script>
+
+<script id="svg-attribute-ignored">
+  {
+    testing.expectEqual(false, document.getElementById('in-svg').isContentEditable);
   }
 </script>
 

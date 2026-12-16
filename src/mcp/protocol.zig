@@ -50,13 +50,6 @@ pub const ErrorCode = enum(i64) {
     InternalError = -32603,
     FrameNotLoaded = -32604,
     NotFound = -32605,
-    /// Application-range code: tool call was aborted by the caller (SIGINT,
-    /// session shutdown). Distinct from InternalError so MCP clients don't
-    /// retry into a loop on intentional cancellation.
-    Cancelled = -32001,
-    /// Application-range code: tool call exceeded its deadline. Distinct
-    /// from Cancelled — Timeout is a tool-state outcome, not a caller signal.
-    Timeout = -32002,
 };
 
 // Core MCP Types mapping to official specification
@@ -118,6 +111,18 @@ const ServerCapabilities = struct {
 };
 
 const LoggingCapability = struct {};
+
+/// Syslog severities, least severe first.
+pub const LogLevel = enum {
+    debug,
+    info,
+    notice,
+    warning,
+    @"error",
+    critical,
+    alert,
+    emergency,
+};
 const PromptsCapability = struct {
     listChanged: ?bool = null,
 };
@@ -213,8 +218,17 @@ pub fn CallToolResult(comptime Content: type) type {
     return struct {
         content: Content,
         isError: bool = false,
+        _meta: ?ResultMeta = null,
     };
 }
+
+/// Facts about how a call was served, for the client rather than the model.
+pub const ResultMeta = struct {
+    @"io.lightpanda/searchEngine": ?[]const u8 = null,
+    /// Set when `isError` is: a tag of `browser.tools.ErrorCode`, so a
+    /// client needn't parse the text.
+    @"io.lightpanda/errorCode": ?[]const u8 = null,
+};
 
 /// The text block stays alongside `structuredContent`: it is what the model
 /// reads, and the spec asks for the serialized form next to it anyway.
@@ -223,42 +237,9 @@ pub fn StructuredCallToolResult(comptime Content: type, comptime Structured: typ
         content: Content,
         structuredContent: Structured,
         isError: bool = false,
+        _meta: ?ResultMeta = null,
     };
 }
-
-pub const JsonEscapingWriter = struct {
-    inner_writer: *std.Io.Writer,
-    writer: std.Io.Writer,
-
-    pub fn init(inner_writer: *std.Io.Writer) JsonEscapingWriter {
-        return .{
-            .inner_writer = inner_writer,
-            .writer = .{
-                .vtable = &vtable,
-                .buffer = &.{},
-            },
-        };
-    }
-
-    const vtable = std.Io.Writer.VTable{
-        .drain = drain,
-    };
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *JsonEscapingWriter = @alignCast(@fieldParentPtr("writer", w));
-        var total: usize = 0;
-        for (data[0 .. data.len - 1]) |slice| {
-            std.json.Stringify.encodeJsonStringChars(slice, .{}, self.inner_writer) catch return error.WriteFailed;
-            total += slice.len;
-        }
-        const pattern = data[data.len - 1];
-        for (0..splat) |_| {
-            std.json.Stringify.encodeJsonStringChars(pattern, .{}, self.inner_writer) catch return error.WriteFailed;
-            total += pattern.len;
-        }
-        return total;
-    }
-};
 
 const testing = @import("../testing.zig");
 
@@ -346,19 +327,6 @@ test "MCP.protocol - error formatting" {
     try std.json.Stringify.value(response, .{ .emit_null_optional_fields = false }, &aw.writer);
 
     try testing.expectString("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", aw.written());
-}
-
-test "MCP.protocol - JsonEscapingWriter" {
-    var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
-    defer aw.deinit();
-
-    var escaping_writer = JsonEscapingWriter.init(&aw.writer);
-
-    // test newlines and quotes
-    try escaping_writer.writer.writeAll("hello\n\"world\"");
-
-    // the writer outputs escaped string chars without surrounding quotes
-    try testing.expectString("hello\\n\\\"world\\\"", aw.written());
 }
 
 test "MCP.protocol - Tool serialization" {

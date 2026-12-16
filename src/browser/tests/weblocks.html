@@ -440,19 +440,41 @@
   const state = await testing.async();
   const order = [];
 
-  navigator.locks.request('c', () => {
+  navigator.locks.request('steal-sync', () => {
     order.push('A');
-    navigator.locks.request('c', { steal: true }, () => {});
+    navigator.locks.request('steal-sync', { steal: true }, () => {});
     order.push('B');
     return new Promise(() => {});
-  }).catch(() => order.push('C'));
-
-  setTimeout(() => {
+  }).catch(() => {
+    order.push('C');
     state.resolve(order.join(','));
-  }, 50);
+  });
 
   await state.done((v) => {
     testing.expectEqual('A,B,C', v);
+  });
+}
+</script>
+
+<script id=callbackMicrotasksRunBeforeNextCallback type=module>
+{
+  // Each callback is a task of its own: what the first one queues runs before
+  // the second one starts.
+  const state = await testing.async();
+  const order = [];
+
+  navigator.locks.request('checkpoint-a', async () => {
+    order.push('A');
+    await null;
+    order.push('A-continued');
+  });
+  await navigator.locks.request('checkpoint-b', async () => {
+    order.push('B');
+  });
+
+  state.resolve(order.join(','));
+  await state.done((v) => {
+    testing.expectEqual('A,A-continued,B', v);
   });
 }
 </script>

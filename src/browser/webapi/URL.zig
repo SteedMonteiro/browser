@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 
 const U = @import("../../sys/url.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const URLSearchParams = @import("net/URLSearchParams.zig");
 const Blob = @import("Blob.zig");
 const Execution = js.Execution;
@@ -58,12 +58,12 @@ pub fn parse(url: []const u8, maybe_base: ?[]const u8, exec: *const Execution) ?
     return URL.init(url, maybe_base, exec) catch null;
 }
 
-pub fn deinit(self: *URL, page: *Page) void {
+pub fn deinit(self: *URL, group: *PageGroup) void {
     if (self._search_params) |search_params| {
         // The params can outlive the URL. Unlink it.
         search_params._url = null;
         // And, remove the RC that we (URL) were holding on it.
-        search_params.releaseRef(page);
+        search_params.releaseRef(group);
     }
     // Not tracked by arena.
     U.url_free(self._url);
@@ -73,8 +73,8 @@ pub fn acquireRef(self: *URL) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *URL, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *URL, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 fn getUsername(self: *const URL) []const u8 {
@@ -157,21 +157,8 @@ pub fn getPort(self: *URL) []const u8 {
     return std.mem.print(&self._port, "{d}", .{port}) catch unreachable;
 }
 
-/// Spec requires us to silently ignore errors of this setter.
-fn setPort(self: *URL, maybe_value: ?[]const u8) void {
-    // A null or empty value clears the port.
-    const value = maybe_value orelse {
-        _ = U.url_set_port_to_null(self._url);
-        return;
-    };
-    if (value.len == 0) {
-        _ = U.url_set_port_to_null(self._url);
-        return;
-    }
-
-    // Ignore invalid port numbers, leaving the port unchanged.
-    const port = std.fmt.parseInt(u16, value, 10) catch return;
-    _ = U.url_set_port(self._url, port);
+fn setPort(self: *URL, value: []const u8) void {
+    _ = U.url_set_port(self._url, value.ptr, value.len);
 }
 
 // searchParam pushes its mutations to URL, so self._url is always in sync
@@ -304,8 +291,6 @@ pub fn toString(self: *const URL, _: *const Execution) ![]const u8 {
     return out[0..len];
 }
 
-const canParse = @import("../URL.zig").canParse;
-
 fn createObjectURL(blob: *Blob, exec: *const Execution) ![]const u8 {
     return exec.page.createBlobUrl(blob, exec.origin(), exec.frameId());
 }
@@ -329,7 +314,7 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(URL.init, .{});
     pub const parse = bridge.function(URL.parse, .{ .static = true });
-    pub const canParse = bridge.function(URL.canParse, .{ .static = true });
+    pub const canParse = bridge.function(@import("../URL.zig").canParse, .{ .static = true });
     pub const createObjectURL = bridge.function(URL.createObjectURL, .{ .static = true });
     pub const revokeObjectURL = bridge.function(URL.revokeObjectURL, .{ .static = true });
     pub const toString = bridge.function(URL.toString, .{});

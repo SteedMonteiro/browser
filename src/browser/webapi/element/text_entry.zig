@@ -30,6 +30,13 @@ const InputEvent = @import("../event/InputEvent.zig");
 
 pub fn TextEntry(comptime T: type) type {
     return struct {
+        fn editingValue(self: *const T, frame: *Frame) ![]const u8 {
+            if (!@hasField(T, "_input_type")) {
+                return self.getValue(frame.call_arena);
+            }
+            return self.getValue();
+        }
+
         /// Whether typing edits the control's value. Checkbox and radio share
         /// Input's value machinery but no text goes into them.
         pub fn acceptsTextEntry(self: *const T) bool {
@@ -64,16 +71,15 @@ pub fn TextEntry(comptime T: type) type {
             if (tracksSelection(self) == false) {
                 return;
             }
-            const len: u32 = @intCast(self.getValue().len);
+            const len: u32 = @intCast((try editingValue(self, frame)).len);
             try applySelectionRange(self, 0, len, .none, frame);
-            const event = try Event.init("select", .{ .bubbles = true }, frame.page);
-            try frame._event_manager.dispatch(self.asElement().asEventTarget(), event);
+            try frame.queueElementEvent(self.asHtml(), .select);
         }
 
         pub fn innerInsert(self: *T, str: []const u8, data: ?[]const u8, input_type: []const u8, frame: *Frame) !void {
-            const current_value = self.getValue();
+            const current_value = try editingValue(self, frame);
             const value_len: u32 = @intCast(current_value.len);
-            const start: u32, const end: u32 = switch (howSelected(self)) {
+            const start: u32, const end: u32 = switch (howSelected(self, value_len)) {
                 .full => .{ 0, value_len },
                 .partial => |range| range,
                 .none => blk: {
@@ -92,11 +98,11 @@ pub fn TextEntry(comptime T: type) type {
 
             if (tracksSelection(self)) {
                 // the sanitized value can be shorter than what was inserted
-                const new_pos: u32 = @intCast(@min(start + str.len, self.getValue().len));
+                const new_pos: u32 = @intCast(@min(start + str.len, (try editingValue(self, frame)).len));
                 self._selection_start = new_pos;
                 self._selection_end = new_pos;
                 self._selection_direction = .none;
-                try dispatchSelectionChangeEvent(self, frame);
+                try scheduleSelectionChange(self, frame);
             }
             try dispatchInputEvent(self, data, input_type, frame);
         }
@@ -104,12 +110,12 @@ pub fn TextEntry(comptime T: type) type {
         // forward == delete
         // !forward == backspace
         pub fn innerDelete(self: *T, forward: bool, input_type: []const u8, frame: *Frame) !void {
-            const current_value = self.getValue();
+            const current_value = try editingValue(self, frame);
             const value_len: u32 = @intCast(current_value.len);
 
             var start: u32 = undefined;
             var end: u32 = undefined;
-            switch (howSelected(self)) {
+            switch (howSelected(self, value_len)) {
                 .full => {
                     start = 0;
                     end = value_len;
@@ -151,15 +157,25 @@ pub fn TextEntry(comptime T: type) type {
             self._selection_start = start;
             self._selection_end = start;
             self._selection_direction = .none;
-            try dispatchSelectionChangeEvent(self, frame);
+            try scheduleSelectionChange(self, frame);
             try dispatchInputEvent(self, null, input_type, frame);
+        }
+
+        // The selected part of the value, "" for a collapsed selection.
+        pub fn selectedText(self: *const T, frame: *Frame) ![]const u8 {
+            const value = try editingValue(self, frame);
+            return switch (howSelected(self, @intCast(value.len))) {
+                .full => value,
+                .partial => |range| value[range[0]..range[1]],
+                .none => "",
+            };
         }
 
         pub fn rememberValueBeforeEdit(self: *T, frame: *Frame) !void {
             if (self._value_before_edit != null) {
                 return;
             }
-            const value = self.getValue();
+            const value = try editingValue(self, frame);
             // _value is never mutated in place, so it can be kept as is. A
             // textarea without one shows its text child's data, which can change.
             if (@hasField(T, "_input_type") or self._value != null) {
@@ -175,7 +191,7 @@ pub fn TextEntry(comptime T: type) type {
         pub fn dispatchChangeIfEdited(self: *T, frame: *Frame) !void {
             const before = self._value_before_edit orelse return;
             self._value_before_edit = null;
-            if (std.mem.eql(u8, before, self.getValue())) {
+            if (std.mem.eql(u8, before, try editingValue(self, frame))) {
                 return;
             }
             const event = try Event.initTrusted(comptime .wrap("change"), .{ .bubbles = true }, frame.page);
@@ -188,7 +204,7 @@ pub fn TextEntry(comptime T: type) type {
             if (tracksSelection(self) == false) {
                 return;
             }
-            const len: u32 = @intCast(self.getValue().len);
+            const len: u32 = @intCast((try editingValue(self, frame)).len);
             try applySelectionRange(self, len, len, .none, frame);
         }
 
@@ -203,7 +219,7 @@ pub fn TextEntry(comptime T: type) type {
             if (tracksSelection(self) == false) {
                 return;
             }
-            const value = self.getValue();
+            const value = try editingValue(self, frame);
             const len: u32 = @intCast(value.len);
             const start = @min(self._selection_start, len);
             const end = @min(self._selection_end, len);
@@ -239,7 +255,7 @@ pub fn TextEntry(comptime T: type) type {
             self._selection_start = new_start;
             self._selection_end = new_end;
             self._selection_direction = new_direction;
-            try dispatchSelectionChangeEvent(self, frame);
+            try scheduleSelectionChange(self, frame);
         }
 
         // Byte offset the caret lands on when moved from `pos`. Steps over
@@ -277,29 +293,28 @@ pub fn TextEntry(comptime T: type) type {
 
         // Selection offsets are kept as byte offsets into the UTF-8 value, while
         // the JS API counts UTF-16 code units.
-        pub fn selectionOffsetToJs(self: *const T, offset: u32) u32 {
-            const value = self.getValue();
+        pub fn selectionOffsetToJs(value: []const u8, offset: u32) u32 {
             return @intCast(CData.utf16Len(value[0..@min(offset, value.len)]));
         }
 
-        fn selectionOffsetFromJs(self: *const T, offset: u32) u32 {
-            return @intCast(CData.utf16OffsetToUtf8Floor(self.getValue(), offset));
+        fn selectionOffsetFromJs(value: []const u8, offset: u32) u32 {
+            return @intCast(CData.utf16OffsetToUtf8Floor(value, offset));
         }
 
         pub fn setSelectionStart(self: *T, value: u32, frame: *Frame) !void {
             if (self.selectionAvailable() == false) {
                 return error.InvalidStateError;
             }
-            self._selection_start = selectionOffsetFromJs(self, value);
-            try dispatchSelectionChangeEvent(self, frame);
+            // Spec: the end is raised to the new start, then set-range runs.
+            const start = selectionOffsetFromJs(try editingValue(self, frame), value);
+            return applySelectionRange(self, start, @max(start, self._selection_end), self._selection_direction, frame);
         }
 
         pub fn setSelectionEnd(self: *T, value: u32, frame: *Frame) !void {
             if (self.selectionAvailable() == false) {
                 return error.InvalidStateError;
             }
-            self._selection_end = selectionOffsetFromJs(self, value);
-            try dispatchSelectionChangeEvent(self, frame);
+            return applySelectionRange(self, self._selection_start, selectionOffsetFromJs(try editingValue(self, frame), value), self._selection_direction, frame);
         }
 
         pub fn setSelectionRange(
@@ -319,7 +334,98 @@ pub fn TextEntry(comptime T: type) type {
                 } else break :blk .none;
             };
 
-            return applySelectionRange(self, selectionOffsetFromJs(self, selection_start), selectionOffsetFromJs(self, selection_end), direction, frame);
+            const value = try editingValue(self, frame);
+            return applySelectionRange(self, selectionOffsetFromJs(value, selection_start), selectionOffsetFromJs(value, selection_end), direction, frame);
+        }
+
+        const SelectionMode = enum { select, start, end, preserve };
+
+        // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
+        pub fn setRangeText(
+            self: *T,
+            replacement: []const u8,
+            range_start: ?u32,
+            range_end: ?u32,
+            selection_mode: ?[]const u8,
+            frame: *Frame,
+        ) !void {
+            // Argument errors come first: Chrome throws them while converting
+            // the arguments. A start needs an end.
+            const mode: SelectionMode = if (selection_mode) |m|
+                std.meta.stringToEnum(SelectionMode, m) orelse return error.TypeError
+            else
+                .preserve;
+            if (range_start != null and range_end == null) {
+                return error.TypeError;
+            }
+
+            if (self.selectionAvailable() == false) {
+                return error.InvalidStateError;
+            }
+
+            // Offsets are in UTF-16 code units, like the spec, and only become
+            // byte offsets against a given value: setValue can sanitize the new
+            // one (newlines, CRLF), so its byte offsets differ from the concat's.
+            const value = try editingValue(self, frame);
+            const value_len: u32 = @intCast(CData.utf16Len(value));
+            const sel_start = selectionOffsetToJs(value, self._selection_start);
+            const sel_end = selectionOffsetToJs(value, self._selection_end);
+
+            // setRangeText(replacement) replaces the selection
+            var start = sel_start;
+            var end = sel_end;
+            if (range_start) |js_start| {
+                const js_end = range_end.?;
+                if (js_start > js_end) {
+                    return error.IndexSizeError;
+                }
+                start = @min(js_start, value_len);
+                end = @min(js_end, value_len);
+            }
+
+            {
+                const byte_start = selectionOffsetFromJs(value, start);
+                const byte_end = selectionOffsetFromJs(value, end);
+                const scratch = try frame.getArena(value.len + replacement.len, "TextEntry.setRangeText");
+                defer scratch.release();
+                const new_value = try std.mem.concat(scratch.allocator(), u8, &.{ value[0..byte_start], replacement, value[byte_end..] });
+                try self.setValue(new_value, frame);
+            }
+
+            const new_end: u32 = start + @as(u32, @intCast(CData.utf16Len(replacement)));
+            var new_start = sel_start;
+            var new_sel_end = sel_end;
+            switch (mode) {
+                .select => {
+                    new_start = start;
+                    new_sel_end = new_end;
+                },
+                .start => {
+                    new_start = start;
+                    new_sel_end = start;
+                },
+                .end => {
+                    new_start = new_end;
+                    new_sel_end = new_end;
+                },
+                .preserve => {
+                    // keep the selection on the same text: shift it past the
+                    // replaced range, or snap it to the range's edges inside it
+                    const delta: i64 = @as(i64, @intCast(replacement.len)) - @as(i64, end - start);
+                    if (sel_start > end) {
+                        new_start = @intCast(@as(i64, sel_start) + delta);
+                    } else if (sel_start > start) {
+                        new_start = start;
+                    }
+                    if (sel_end > end) {
+                        new_sel_end = @intCast(@as(i64, sel_end) + delta);
+                    } else if (sel_end > start) {
+                        new_sel_end = new_end;
+                    }
+                },
+            }
+            const updated = try editingValue(self, frame);
+            return applySelectionRange(self, selectionOffsetFromJs(updated, new_start), selectionOffsetFromJs(updated, new_sel_end), .none, frame);
         }
 
         fn applySelectionRange(
@@ -329,7 +435,7 @@ pub fn TextEntry(comptime T: type) type {
             direction: Selection.SelectionDirection,
             frame: *Frame,
         ) !void {
-            const len_u32: u32 = @intCast(self.getValue().len);
+            const len_u32: u32 = @intCast((try editingValue(self, frame)).len);
             var start: u32 = if (selection_start > len_u32) len_u32 else selection_start;
             const end: u32 = if (selection_end > len_u32) len_u32 else selection_end;
 
@@ -338,20 +444,22 @@ pub fn TextEntry(comptime T: type) type {
                 start = end;
             }
 
+            if (start == self._selection_start and end == self._selection_end and direction == self._selection_direction) {
+                return;
+            }
             self._selection_direction = direction;
             self._selection_start = start;
             self._selection_end = end;
 
-            try dispatchSelectionChangeEvent(self, frame);
+            try scheduleSelectionChange(self, frame);
         }
 
         const HowSelected = union(enum) { partial: struct { u32, u32 }, full, none };
 
-        fn howSelected(self: *const T) HowSelected {
+        fn howSelected(self: *const T, value_len: u32) HowSelected {
             if (tracksSelection(self) == false) {
                 return .none;
             }
-            const value_len: u32 = @intCast(self.getValue().len);
             const start = @min(self._selection_start, value_len);
             const end = @min(self._selection_end, value_len);
 
@@ -364,9 +472,13 @@ pub fn TextEntry(comptime T: type) type {
             return .{ .partial = .{ start, end } };
         }
 
-        fn dispatchSelectionChangeEvent(self: *T, frame: *Frame) !void {
-            const event = try Event.init("selectionchange", .{ .bubbles = true }, frame.page);
-            try frame._event_manager.dispatch(self.asElement().asEventTarget(), event);
+        // https://w3c.github.io/selection-api/#scheduling-selectionchange-event
+        fn scheduleSelectionChange(self: *T, frame: *Frame) !void {
+            if (self._selectionchange_pending) {
+                return;
+            }
+            try frame.queueElementEvent(self.asHtml(), .selectionchange);
+            self._selectionchange_pending = true;
         }
 
         fn dispatchInputEvent(self: *T, data: ?[]const u8, input_type: []const u8, frame: *Frame) !void {

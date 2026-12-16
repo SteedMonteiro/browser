@@ -18,10 +18,12 @@
 const lp = @import("lightpanda");
 
 const js = @import("../../../js/js.zig");
+const Frame = @import("../../../Frame.zig");
 const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const collections = @import("../../collections.zig");
 
 const HtmlElement = @import("../Html.zig");
 
@@ -29,7 +31,6 @@ const FieldSet = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *FieldSet) *Element {
@@ -37,6 +38,10 @@ pub fn asElement(self: *FieldSet) *Element {
 }
 pub fn asNode(self: *FieldSet) *Node {
     return self.asElement().asNode();
+}
+
+fn getElements(self: *FieldSet, frame: *Frame) collections.NodeLive(.listed) {
+    return collections.NodeLive(.listed).init(self.asNode(), {}, frame);
 }
 
 pub const JsApi = struct {
@@ -52,6 +57,7 @@ pub const JsApi = struct {
     pub const disabled = reflect.boolean("disabled");
     pub const name = reflect.string("name");
     pub const @"type" = bridge.property("fieldset", .{ .template = false, .readonly = true });
+    pub const elements = bridge.accessor(FieldSet.getElements, null, .{ .cache = .{ .internal = 1 } });
 };
 
 const testing = @import("../../../../testing.zig");

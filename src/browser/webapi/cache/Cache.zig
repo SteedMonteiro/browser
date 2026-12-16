@@ -24,7 +24,6 @@ const URL = @import("../../URL.zig");
 const http = @import("../../../network/http.zig");
 
 const Fetch = @import("../net/Fetch.zig");
-const Headers = @import("../net/Headers.zig");
 const Request = @import("../net/Request.zig");
 const Response = @import("../net/Response.zig");
 
@@ -63,7 +62,7 @@ pub fn matchIn(buckets: []const *Store.Bucket, input: Request.Input, ignore_sear
             const entry = bucket.match(key.url, ignore_search) orelse continue;
             const response = try toResponse(entry, exec);
             response.acquireRef();
-            defer response.releaseRef(exec.page); // safely transfered to v8, release
+            defer response.releaseRef(exec.page.group); // safely transfered to v8, release
             return local.resolvePromise(response);
         }
     }
@@ -109,7 +108,7 @@ fn keys(self: *Cache, exec: *const Execution) !js.Promise {
     var requests: std.ArrayList(*Request) = try .initCapacity(exec.call_arena, entries.len);
     defer for (requests.items) |request| {
         // once we know they've safely been transfered to v8, we can release them
-        request.releaseRef(exec.page);
+        request.releaseRef(exec.page.group);
     };
 
     for (entries) |entry| {
@@ -133,7 +132,7 @@ fn addAll(self: *Cache, inputs: []const Request.Input, exec: *const Execution) !
     const requests = try exec.call_arena.alloc(*Request, inputs.len);
     var added_count: usize = 0;
     defer for (requests[0..added_count]) |request| {
-        request.releaseRef(exec.page);
+        request.releaseRef(exec.page.group);
     };
 
     for (inputs, requests) |input, *request| {
@@ -165,7 +164,7 @@ fn addAll(self: *Cache, inputs: []const Request.Input, exec: *const Execution) !
 // An addAll in flight.
 const Batch = struct {
     arena: *lp.Arena,
-    exec: *const Execution,
+    exec: js.ExecutionHandle,
     origin: *Store.Origin,
     bucket: *Store.Bucket,
     resolver: js.PromiseResolver.Global,
@@ -186,7 +185,7 @@ const Batch = struct {
         const self = try arena.create(Batch);
         self.* = .{
             .arena = arena,
-            .exec = exec,
+            .exec = exec.handle(),
             .origin = cache._origin,
             .bucket = cache._bucket,
             .resolver = resolver,
@@ -246,8 +245,9 @@ const Batch = struct {
             return;
         }
 
+        const context = self.exec.js() orelse return;
         var ls: js.Local.Scope = undefined;
-        self.exec.js.localScope(&ls);
+        context.localScope(&ls);
         defer ls.deinit();
 
         const resolver = ls.toLocal(self.resolver);
@@ -350,7 +350,10 @@ fn toResponse(entry: *const Store.Entry, exec: *const Execution) !*Response {
         ._body = .{ .bytes = try arena.dupe(u8, entry.body) },
         ._type = entry.response_type,
         ._is_redirected = entry.is_redirected,
-        ._headers = try .initGuarded(.{ .strings = entry.headers }, .immutable, exec),
+        // pretty sure, by the spec, this should be .immutable, but both Firefox
+        // and Chrome allow mutation to the header, and I found no WPT tests that
+        // checks either way.
+        ._headers = try .initGuarded(.{ .strings = entry.headers }, .response, exec),
     };
     arena.report();
     return response;

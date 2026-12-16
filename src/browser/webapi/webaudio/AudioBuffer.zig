@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 
 const AudioBuffer = @This();
@@ -92,7 +93,7 @@ pub fn validate(number_of_channels: u32, length: u32, sample_rate: f32) !void {
     }
 }
 
-pub fn deinit(self: *AudioBuffer, _: *Page) void {
+pub fn deinit(self: *AudioBuffer, _: *PageGroup) void {
     for (self._channels) |c| c.release();
     self._arena.release();
 }
@@ -101,8 +102,8 @@ pub fn acquireRef(self: *AudioBuffer) void {
     self._rc.acquire();
 }
 
-pub fn releaseRef(self: *AudioBuffer, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *AudioBuffer, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn numberOfChannels(self: *const AudioBuffer) u32 {
@@ -142,7 +143,7 @@ fn copyFromChannel(self: *const AudioBuffer, destination: js.Value, channel: u32
     if (channel >= self._channels.len) {
         return error.IndexSizeError;
     }
-    const into = try destination.toZig([]f32);
+    const into = (js.ArrayBufferRef(.float32){ .local = local, .handle = destination.handle }).slice();
     const from = self.channelData(channel, local);
     const offset = buffer_offset_ orelse 0;
     if (offset >= from.len) {
@@ -160,7 +161,7 @@ fn copyToChannel(self: *const AudioBuffer, source: js.Value, channel: u32, buffe
     if (channel >= self._channels.len) {
         return error.IndexSizeError;
     }
-    const from = try source.toZig([]f32);
+    const from = (js.ArrayBufferRef(.float32){ .local = local, .handle = source.handle }).slice();
     const into = self.channelData(channel, local);
     const offset = buffer_offset_ orelse 0;
     if (offset >= into.len) {
@@ -179,8 +180,8 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(AudioBuffer.constructor, .{});
-    pub const sampleRate = bridge.accessor(AudioBuffer.sampleRate, null, .{});
-    pub const length = bridge.accessor(AudioBuffer.frameCount, null, .{});
+    pub const sampleRate = bridge.fastAccessor("_sample_rate", null);
+    pub const length = bridge.fastAccessor("_length", null);
     pub const duration = bridge.accessor(AudioBuffer.getDuration, null, .{});
     pub const numberOfChannels = bridge.accessor(AudioBuffer.numberOfChannels, null, .{});
     pub const getChannelData = bridge.function(AudioBuffer.getChannelData, .{});

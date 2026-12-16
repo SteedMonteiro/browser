@@ -33,6 +33,7 @@ const Session = @import("../../browser/Session.zig");
 const http = @import("../http.zig");
 const Link = @import("../Link.zig");
 const Server = @import("../Server.zig");
+const json_input = @import("../json_input.zig");
 
 const script = @import("script.zig");
 const http_command = @import("http_command.zig");
@@ -60,7 +61,7 @@ mode: Mode,
 // one message at a time.
 message_arena: std.heap.ArenaAllocator,
 
-// Allocations that live for the whole session (subscriptions).
+// Allocations that live for the whole session (subscriptions, preload scripts).
 session_arena: std.heap.ArenaAllocator,
 
 // The active session
@@ -88,6 +89,26 @@ pending: std.ArrayList(*script.Pending) = .empty,
 // The HTTP session's execute/sync and execute/async, awaiting a promise or
 // the callback an async script was handed.
 execute_pending: std.ArrayList(*execute.Pending) = .empty,
+
+// script.addPreloadScript registrations, run in each new document
+preload_scripts: std.ArrayList(script.PreloadScript) = .empty,
+
+// network.addIntercept registrations: the spec's intercept map.
+intercepts: std.ArrayList(@import("network.zig").Intercept) = .empty,
+
+// The requests an intercept blocks, waiting for a network command: the
+// spec's blocked request map. Transfer id (the BiDi request id) to the
+// phase it's blocked in.
+blocked_requests: std.AutoHashMapUnmanaged(u32, @import("network.zig").InterceptPhase) = .empty,
+
+// The requests whose responseStarted was sent when an intercept blocked
+// their response: it isn't sent again when the response is delivered.
+response_started: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+// How many messages are being dispatched. More than 1 when a message is
+// dispatched during a sync wait (a blocking script or a sync XHR waiting for
+// network.continueRequest), from inside the command that runs the script.
+dispatch_depth: u8 = 0,
 
 // The HTTP session's timeouts. BiDi has no equivalent.
 timeouts: Timeouts = .{},
@@ -121,15 +142,29 @@ pub const Reply = union(enum) {
 // GET /session/{id}); never both.
 pub const Origin = union(enum) {
     socket: posix.socket_t,
-    session: struct { id: [36]u8, worker: *Server.Worker },
+    session: struct { id: [36]u8, worker: *Server.Worker, accept_insecure_certs: bool },
 };
 
-const InputMessage = struct {
+// The fields of a command every message is dispatched by. Command.params
+// parses the params out of the raw message.
+pub const InputMessage = struct {
     id: ?u64 = null,
     method: ?[]const u8 = null,
 };
 
-pub const Timeouts = struct {
+// Parses a raw frame's InputMessage, null when it isn't valid JSON. `raw`
+// is updated when the parser had to fix the message (json_input): the
+// params must be parsed from the same bytes.
+pub fn parseInput(arena: Allocator, raw: *[]const u8) !?InputMessage {
+    return json_input.parseLeaky(InputMessage, arena, raw, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+}
+
+const Timeouts = struct {
     script: ?u32 = 30_000,
     pageLoad: u32 = 300_000,
     implicit: u32 = 0,
@@ -176,11 +211,17 @@ pub fn init(self: *BiDi, app: *App, inbox: *Inbox, origin: Origin) !void {
     try self.browser.init(app, .{});
     errdefer self.browser.deinit();
 
+    if (origin == .session and origin.session.accept_insecure_certs) {
+        try self.browser.http_client.setTlsVerify(false);
+    }
+
     self.notification = try Notification.init(allocator);
     errdefer self.notification.deinit();
 
     try self.newUserContext("default");
     try @import("browsing_context.zig").registerNotifications(self);
+    try script.registerNotifications(self);
+    try @import("network.zig").registerNotifications(self);
 }
 
 pub fn deinit(self: *BiDi) void {
@@ -199,6 +240,8 @@ pub fn deinit(self: *BiDi) void {
     self.pending.deinit(allocator);
     self.execute_pending.deinit(allocator);
     self.input_state.deinit(allocator);
+    self.blocked_requests.deinit(allocator);
+    self.response_started.deinit(allocator);
 
     self.node_registry.deinit();
     self.notification.deinit();
@@ -259,17 +302,31 @@ pub fn replaceSession(self: *BiDi, id: []const u8) !void {
 
 fn newUserContext(self: *BiDi, id: []const u8) !void {
     const session = try self.browser.newSession(self.notification);
-    self.user_context = .{ .session = session, .id_len = @intCast(id.len), .id_buf = undefined };
-    @memcpy(self.user_context.id_buf[0..id.len], id);
+    self.user_context = .{ .session = session, ._id = .init(id) };
 }
 
-const UserContext = struct {
-    id_len: u8,
-    id_buf: [36]u8, // "default" or uuid
+pub const UserContext = struct {
+    _id: Id,
     session: *Session,
 
+    // "default" or a uuid, so it fits a fixed buffer.
+    pub const Id = struct {
+        len: u8,
+        buf: [36]u8,
+
+        pub fn init(value: []const u8) Id {
+            var self: Id = .{ .len = @intCast(value.len), .buf = undefined };
+            @memcpy(self.buf[0..value.len], value);
+            return self;
+        }
+
+        pub fn slice(self: *const Id) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
     pub fn id(self: *const UserContext) []const u8 {
-        return self.id_buf[0..self.id_len];
+        return self._id.slice();
     }
 
     pub fn isDefault(self: *const UserContext) bool {
@@ -291,19 +348,32 @@ pub fn resetRealm(self: *BiDi) void {
     }
 }
 
-// Dispatch a single BiDi frame from the inbox. Unlike CDP, frames aren't
-// parsed on the Network thread, so `data` is the raw JSON.
-pub fn onMessage(self: *BiDi, data: []const u8) anyerror!void {
+// Dispatch a single BiDi frame from the inbox, already parsed on the
+// Network thread. The inbox message outlives the dispatch.
+pub fn onMessage(self: *BiDi, msg: *const Inbox.Message.Bidi) anyerror!void {
+    return self.dispatch(msg.raw, msg.input);
+}
+
+// Parse + dispatch a raw frame. Used by tests, which don't go through the
+// Network thread.
+pub fn processMessage(self: *BiDi, data: []const u8) anyerror!void {
+    var json = data;
+    const input = try parseInput(self.message_arena.allocator(), &json);
+    return self.dispatch(json, input);
+}
+
+// `json` is the raw message `input` was parsed from: Command.params parses
+// the params out of it.
+fn dispatch(self: *BiDi, json: []const u8, input_: ?InputMessage) anyerror!void {
     if (self.browser.env.terminatePending()) {
         return;
     }
 
-    defer _ = self.message_arena.reset(.{ .retain_with_limit = 4096 });
+    self.dispatch_depth += 1;
+    defer self.endDispatch();
     const arena = self.message_arena.allocator();
 
-    const input = std.json.parseFromSliceLeaky(InputMessage, arena, data, .{
-        .ignore_unknown_fields = true,
-    }) catch {
+    const input = input_ orelse {
         return self.sendError(null, "invalid argument", "invalid JSON message");
     };
 
@@ -313,7 +383,7 @@ pub fn onMessage(self: *BiDi, data: []const u8) anyerror!void {
     var cmd: Command = .{
         .bidi = self,
         .arena = arena,
-        .input = .{ .bidi = .{ .id = id, .json = data } },
+        .input = .{ .bidi = .{ .id = id, .json = json } },
     };
 
     const method = input.method orelse {
@@ -333,6 +403,11 @@ pub fn onMessage(self: *BiDi, data: []const u8) anyerror!void {
         input,
         storage,
         emulation,
+        network,
+        // An implementation may define extension modules. These must have a
+        // module name that contains a single colon ":" character.
+        // https://www.w3.org/TR/webdriver-bidi/#protocol-modules
+        @"lp:browsingContext",
     }, method[0..i]) orelse return unknownCommand(&cmd, method);
 
     // Only the session module is reachable without a session (it's what
@@ -350,13 +425,24 @@ pub fn onMessage(self: *BiDi, data: []const u8) anyerror!void {
         .input => @import("input.zig").processMessage(&cmd, action),
         .storage => @import("storage.zig").processMessage(&cmd, action),
         .emulation => @import("emulation.zig").processMessage(&cmd, action),
+        .network => @import("network.zig").processMessage(&cmd, action),
+        .@"lp:browsingContext" => @import("lp.zig").processMessage(&cmd, action),
     };
     result catch |err| {
         if (err == error.UnknownCommand and cmd.answered == false) {
             return unknownCommand(&cmd, method);
         }
-        cmd.failed(err);
+        cmd.failed(method, err);
     };
+}
+
+// The message arena is only reset by the outermost dispatch: a message
+// dispatched during a sync wait runs inside a command still using it.
+fn endDispatch(self: *BiDi) void {
+    self.dispatch_depth -= 1;
+    if (self.dispatch_depth == 0) {
+        _ = self.message_arena.reset(.{ .retain_with_limit = 4096 });
+    }
 }
 
 fn unknownCommand(cmd: *Command, method: []const u8) !void {
@@ -379,7 +465,8 @@ pub fn onHttpCommand(self: *BiDi, command: http_command.Command) void {
         return;
     }
 
-    defer _ = self.message_arena.reset(.{ .retain_with_limit = 4096 });
+    self.dispatch_depth += 1;
+    defer self.endDispatch();
     lp.metrics.serve_commands.incr(.bidi);
 
     var cmd: Command = .{
@@ -388,7 +475,7 @@ pub fn onHttpCommand(self: *BiDi, command: http_command.Command) void {
         .input = .{ .http = command },
     };
     http_command.process(&cmd) catch |err| {
-        cmd.failed(err);
+        cmd.failed(@tagName(command), err);
     };
 }
 
@@ -471,22 +558,22 @@ pub const Command = struct {
         return self.bidi.sendEvent(method, p);
     }
 
-    fn failed(self: *Command, err: anyerror) void {
+    fn failed(self: *Command, name: []const u8, err: anyerror) void {
         if (self.answered) {
             if (err != error.InvalidParams) {
                 // params answers its own error.InvalidParams
-                lp.log.warn(.bidi, "command failed after answering", .{ .err = err, .reply = self.reply() });
+                lp.log.warn(.bidi, "command failed after answering", .{ .command = name, .err = err });
             }
             return;
         }
-        lp.log.err(.bidi, "command failed", .{ .err = err, .reply = self.reply() });
+        lp.log.err(.bidi, "command failed", .{ .command = name, .err = err });
         self.sendError("unknown error", @errorName(err)) catch {};
     }
 };
 
 // An event is delivered when its name is subscribed exactly, or its module
 // is ("browsingContext" covers "browsingContext.load").
-fn subscribed(self: *const BiDi, name: []const u8) bool {
+pub fn subscribed(self: *const BiDi, name: []const u8) bool {
     for (self.subscriptions.items) |sub| {
         if (std.mem.eql(u8, sub.event, name)) {
             return true;

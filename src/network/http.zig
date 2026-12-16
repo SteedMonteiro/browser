@@ -19,8 +19,10 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 
+const URL = @import("../browser/URL.zig");
 const Config = @import("../Config.zig");
 const sys_net = @import("../sys/net.zig");
+const brotli = @import("../sys/brotli.zig");
 const libcurl = @import("../sys/libcurl.zig");
 const crypto = @import("../sys/libcrypto.zig");
 
@@ -30,6 +32,7 @@ const repeat = @import("../string.zig").repeat;
 
 const log = lp.log;
 const posix = std.posix;
+const Allocator = std.mem.Allocator;
 
 // Tests run several processes, each with its own ephemeral test servers, while
 // fixtures keep addressing the fixed ports. Routes those to the real ones.
@@ -38,6 +41,7 @@ pub var test_connect_to: ?*libcurl.CurlSList = null;
 pub const readfunc_pause = libcurl.curl_readfunc_pause;
 pub const writefunc_error = libcurl.curl_writefunc_error;
 pub const WsFrameType = libcurl.WsFrameType;
+pub const WsFrameMeta = libcurl.WsFrameMeta;
 
 const Error = libcurl.Error;
 
@@ -74,7 +78,7 @@ pub const Header = struct {
         value: []const u8,
     };
 
-    pub fn normalize(self: Header, allocator: std.mem.Allocator) !Header {
+    pub fn normalize(self: Header, allocator: Allocator) !Header {
         return .{
             .name = try std.ascii.allocLowerString(allocator, self.name),
             .value = try allocator.dupe(u8, self.value),
@@ -144,41 +148,94 @@ const HeaderValue = struct {
     amount: usize,
 };
 
+// The answer to an AuthChallenge.
+pub const AuthCredentials = struct {
+    username: []const u8,
+    password: []const u8,
+};
+
 pub const AuthChallenge = struct {
     const Source = enum { server, proxy };
     const Scheme = enum { basic, digest };
 
+    // The scheme and realm of a WWW-Authenticate or Proxy-Authenticate
+    // value, whatever the scheme. Both point into the value.
+    pub const Parsed = struct {
+        scheme: []const u8,
+        realm: []const u8,
+
+        // Null without a scheme. Only the first challenge of the value is
+        // read, and a quoted realm ends at the next quote, even an escaped
+        // one.
+        pub fn parse(value: []const u8) ?Parsed {
+            const challenge = std.mem.trim(u8, value, " \t");
+            // A comma ends a challenge with no parameters:
+            // `Negotiate, Basic ...`.
+            const scheme_end = std.mem.findAny(u8, challenge, " \t,") orelse challenge.len;
+            if (scheme_end == 0) {
+                return null;
+            }
+            const scheme = challenge[0..scheme_end];
+
+            // The auth-params: `name=token` or `name="quoted"`, comma
+            // separated.
+            var rest = challenge[scheme_end..];
+            while (true) {
+                rest = std.mem.trimStart(u8, rest, " \t,");
+                const eq = std.mem.findScalar(u8, rest, '=') orelse break;
+                const param = std.mem.trim(u8, rest[0..eq], " \t");
+                // A name with a space in it is the start of the next
+                // challenge (`Basic realm`): its realm isn't this one's.
+                if (std.mem.findAny(u8, param, " \t") != null) {
+                    break;
+                }
+                rest = std.mem.trimStart(u8, rest[eq + 1 ..], " \t");
+
+                var param_value: []const u8 = undefined;
+                if (rest.len > 0 and rest[0] == '"') {
+                    const close = std.mem.findScalarPos(u8, rest, 1, '"') orelse rest.len;
+                    param_value = rest[1..close];
+                    rest = rest[@min(close + 1, rest.len)..];
+                } else {
+                    const comma = std.mem.findScalar(u8, rest, ',') orelse rest.len;
+                    param_value = std.mem.trim(u8, rest[0..comma], " \t");
+                    rest = rest[comma..];
+                }
+                if (std.ascii.eqlIgnoreCase(param, "realm")) {
+                    return .{ .scheme = scheme, .realm = param_value };
+                }
+            }
+            return .{ .scheme = scheme, .realm = "" };
+        }
+    };
+
     status: u16,
     source: ?Source,
     scheme: ?Scheme,
+    // Points into `value`.
     realm: ?[]const u8,
 
     pub fn parse(status: u16, source: Source, value: []const u8) !AuthChallenge {
-        var ac: AuthChallenge = .{
+        const challenge = Parsed.parse(value) orelse return error.UnknownAuthChallengeScheme;
+        const scheme: Scheme = if (std.ascii.eqlIgnoreCase(challenge.scheme, "basic"))
+            .basic
+        else if (std.ascii.eqlIgnoreCase(challenge.scheme, "digest"))
+            .digest
+        else
+            return error.UnknownAuthChallengeScheme;
+
+        return .{
             .status = status,
             .source = source,
-            .realm = null,
-            .scheme = null,
+            .scheme = scheme,
+            .realm = challenge.realm,
         };
-
-        const challenge_value = std.mem.trim(u8, value, std.ascii.whitespace[0..]);
-        const pos = std.mem.findPos(u8, challenge_value, 0, " ") orelse challenge_value.len;
-        const _scheme = challenge_value[0..pos];
-        if (std.ascii.eqlIgnoreCase(_scheme, "basic")) {
-            ac.scheme = .basic;
-        } else if (std.ascii.eqlIgnoreCase(_scheme, "digest")) {
-            ac.scheme = .digest;
-        } else {
-            return error.UnknownAuthChallengeScheme;
-        }
-
-        return ac;
     }
 };
 
 // The actual reason phrase from the server, verbatim. HTTP/2 has none, so "".
 pub const StatusText = struct {
-    pub const MAX_LEN = 128;
+    const MAX_LEN = 128;
 
     _len: ?u8 = null,
     _buf: [MAX_LEN]u8 = undefined,
@@ -186,10 +243,24 @@ pub const StatusText = struct {
     pub fn fromStatusLine(line: []const u8) StatusText {
         const trimmed = std.mem.trimEnd(u8, line, "\r\n");
         // HTTP-version SP status-code SP [ reason-phrase ]
-        const sp1 = std.mem.findScalar(u8, trimmed, ' ') orelse return .{ ._len = 0 };
-        const sp2 = std.mem.findScalarPos(u8, trimmed, sp1 + 1, ' ') orelse return .{ ._len = 0 };
-        const phrase = trimmed[sp2 + 1 ..];
-        const len = @min(phrase.len, MAX_LEN);
+        // Like libcurl, accept a tab wherever SP is expected.
+        const sp1 = std.mem.findAny(u8, trimmed, " \t") orelse return .{ ._len = 0 };
+        const sp2 = std.mem.findAnyPos(u8, trimmed, sp1 + 1, " \t") orelse return .{ ._len = 0 };
+        return .init(trimmed[sp2 + 1 ..]);
+    }
+
+    // A reason phrase given on its own (BiDi's network.provideResponse),
+    // cut to MAX_LEN like one read from a status line.
+    pub fn init(phrase: []const u8) StatusText {
+        var len: usize = @min(phrase.len, MAX_LEN);
+        if (len < phrase.len) {
+            // Don't cut a UTF-8 sequence in half
+            var back: usize = 0;
+            while (back < 3 and phrase[len - back] & 0xC0 == 0x80) : (back += 1) {}
+            if (phrase[len - back] & 0xC0 != 0x80) {
+                len -= back;
+            }
+        }
 
         var st: StatusText = .{ ._len = @intCast(len) };
         @memcpy(st._buf[0..len], phrase[0..len]);
@@ -283,6 +354,11 @@ pub const Connection = struct {
     _approved_addresses: ?[]const []const u8 = null,
     _ip_filter: ?*const IpFilter = null,
 
+    // Headers destined for the proxy only (e.g. Proxy-Authorization), never
+    // the origin. curl's CURLOPT_HEADEROPT defaults to CURLHEADER_SEPARATE,
+    // so _header_list is never sent to the proxy.
+    _proxy_header_list: ?*libcurl.CurlSList = null,
+
     pub const Transport = union(enum) {
         none, // used for cases that manage their own connection, e.g. telemetry
         http: *@import("HttpClient.zig").Transfer,
@@ -301,6 +377,11 @@ pub const Connection = struct {
 
         try self.reset(config, certificates, ip_filter);
         return self;
+    }
+
+    // Survives curl_easy_reset, so once per easy is enough.
+    pub fn setDnsShare(self: *const Connection, share: *const DnsShare) !void {
+        try libcurl.curl_easy_setopt(self._easy, .share, share.handle);
     }
 
     pub fn deinit(self: *Connection) void {
@@ -405,7 +486,7 @@ pub const Connection = struct {
     // "name;" when the value is empty — curl reads "name:" as
     // remove-this-header and the ";" form as send-an-empty-value. curl
     // copies the string, so `allocator` only backs the transient join.
-    pub fn addHeader(self: *Connection, allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+    pub fn addHeader(self: *Connection, allocator: Allocator, name: []const u8, value: []const u8) !void {
         const joined = if (value.len == 0)
             try allocator.printSentinel("{s};", .{name}, 0)
         else
@@ -423,14 +504,29 @@ pub const Connection = struct {
         self._header_list = updated;
     }
 
+    // `header` is raw curl header syntax; sent to the proxy (CONNECT and
+    // plain-HTTP-via-proxy requests) only, never to the origin.
+    pub fn addRawProxyHeader(self: *Connection, header: [*c]const u8) !void {
+        const updated = libcurl.curl_slist_append(self._proxy_header_list, header);
+        if (updated == null) {
+            return error.OutOfMemory;
+        }
+        self._proxy_header_list = updated;
+    }
+
     pub fn commitHeaders(self: *const Connection) !void {
         try libcurl.curl_easy_setopt(self._easy, .http_header, self._header_list);
+        try libcurl.curl_easy_setopt(self._easy, .proxy_header, self._proxy_header_list);
     }
 
     pub fn clearHeaders(self: *Connection) void {
         if (self._header_list) |list| {
             libcurl.curl_slist_free_all(list);
             self._header_list = null;
+        }
+        if (self._proxy_header_list) |list| {
+            libcurl.curl_slist_free_all(list);
+            self._proxy_header_list = null;
         }
     }
 
@@ -453,6 +549,12 @@ pub const Connection = struct {
     pub fn setConnectOnly(self: *const Connection, connect_only: bool) !void {
         const value: c_long = if (connect_only) 2 else 0;
         try libcurl.curl_easy_setopt(self._easy, .connect_only, value);
+    }
+
+    // Keep a proxy's CONNECT response out of the header callback, so it only
+    // sees the origin's.
+    pub fn setSuppressConnectHeaders(self: *const Connection) !void {
+        try libcurl.curl_easy_setopt(self._easy, .suppress_connect_headers, true);
     }
 
     // Close this connection when the transfer ends instead of returning it to
@@ -539,27 +641,12 @@ pub const Connection = struct {
         try libcurl.curl_easy_setopt(self._easy, .pinned_public_key, if (config.tlsSpkiPins()) |pins| pins.ptr else null);
 
         // TLS.
+        try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_function, sslCtxCallback);
         if (config.tlsVerifyHost()) {
-            // Provide certificate store to connection's SSL_CTX.
-            try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_function, &(struct {
-                fn wrap(
-                    _: *libcurl.Curl,
-                    raw_ssl_ctx: *anyopaque,
-                    raw_x509_store: *anyopaque,
-                ) callconv(.c) libcurl.CurlCode {
-                    const ssl_ctx: *crypto.SSL_CTX = @ptrCast(raw_ssl_ctx);
-                    const store: *crypto.X509_STORE = @ptrCast(raw_x509_store);
-
-                    const result = crypto.SSL_CTX_set1_verify_cert_store(ssl_ctx, store);
-                    if (result != 1) {
-                        return libcurl.CURLE.ABORTED_BY_CALLBACK;
-                    }
-                    return libcurl.CURLE.OK;
-                }
-            }).wrap);
-            // Pass our store to CURLOPT_SSL_CTX_FUNCTION.
             try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_data, certificates.store);
         } else {
+            // No store: if CDP turns verification back on, curl keeps its defaults.
+            try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_data, null);
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_host, false);
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_peer, false);
 
@@ -591,6 +678,43 @@ pub const Connection = struct {
             try libcurl.curl_easy_setopt(self._easy, .opensocket_function, opensocketCallback);
             try libcurl.curl_easy_setopt(self._easy, .opensocket_data, @constCast(filter));
         }
+    }
+
+    // Runs for every new TLS connection. `data` is our X509_STORE or null when
+    // verification is off
+    fn sslCtxCallback(_: *libcurl.Curl, raw_ssl_ctx: *anyopaque, data: ?*anyopaque) callconv(.c) libcurl.CurlCode {
+        const ssl_ctx: *crypto.SSL_CTX = @ptrCast(raw_ssl_ctx);
+        if (data) |raw_store| {
+            const store: *crypto.X509_STORE = @ptrCast(raw_store);
+            if (crypto.SSL_CTX_set1_verify_cert_store(ssl_ctx, store) != 1) {
+                return libcurl.CURLE.ABORTED_BY_CALLBACK;
+            }
+        }
+
+        // keeps servers from breaking on values they don't know.
+        crypto.SSL_CTX_set_grease_enabled(ssl_ctx, 1);
+
+        // the server's chain arrives brotli-compressed
+        if (crypto.SSL_CTX_add_cert_compression_alg(ssl_ctx, cert_compression_brotli, null, decompressCertBrotli) != 1) {
+            return libcurl.CURLE.ABORTED_BY_CALLBACK;
+        }
+        return libcurl.CURLE.OK;
+    }
+
+    const cert_compression_brotli: u16 = 2;
+
+    // BoringSSL has already capped uncompressed_len at max_cert_list.
+    fn decompressCertBrotli(_: *crypto.SSL, out: **crypto.CRYPTO_BUFFER, uncompressed_len: usize, in: [*]const u8, in_len: usize) callconv(.c) c_int {
+        var buf: [*]u8 = undefined;
+        const decompressed = crypto.CRYPTO_BUFFER_alloc(&buf, uncompressed_len) orelse return 0;
+
+        var len = uncompressed_len;
+        if (brotli.BrotliDecoderDecompress(in_len, in, &len, buf) != .success or len != uncompressed_len) {
+            crypto.CRYPTO_BUFFER_free(decompressed);
+            return 0;
+        }
+        out.* = decompressed;
+        return 1;
     }
 
     fn discardBody(_: [*]const u8, count: usize, len: usize, _: ?*anyopaque) callconv(.c) usize {
@@ -645,10 +769,12 @@ pub const Connection = struct {
         return inHttpRange(status);
     }
 
-    /// 0 outside 100..599, which is curl's own value for having no status.
-    /// Consumers cast this into `std.http.Status`, an enum(u10).
+    /// 0 outside 100..999, which is curl's own value for having no status.
+    /// Every three-digit code is kept, as browsers do: some servers answer
+    /// with codes above 599, such as LinkedIn's 999. Consumers cast this into
+    /// `std.http.Status`, an enum(u10), which holds them all.
     fn inHttpRange(status: c_long) u16 {
-        if (status < 100 or status > 599) return 0;
+        if (status < 100 or status > 999) return 0;
         return @intCast(status);
     }
 
@@ -708,6 +834,13 @@ pub const Connection = struct {
         return @intCast(@max(0, size));
     }
 
+    // Bytes of every response header received, status lines included.
+    pub fn getHeaderSize(self: *const Connection) !u64 {
+        var size: c_long = undefined;
+        try libcurl.curl_easy_getinfo(self._easy, .header_size, &size);
+        return @intCast(@max(0, size));
+    }
+
     pub fn getHttpVersion(self: *const Connection) !libcurl.CurlHttpVersion {
         var version: c_long = undefined;
         try libcurl.curl_easy_getinfo(self._easy, .http_version, &version);
@@ -733,7 +866,7 @@ pub const Connection = struct {
     }
 
     // Copies the response headers, names lowercased, into `allocator`.
-    pub fn collectResponseHeaders(self: *const Connection, allocator: std.mem.Allocator) ![]const Header {
+    pub fn collectResponseHeaders(self: *const Connection, allocator: Allocator) ![]const Header {
         var list: std.ArrayList(Header) = .empty;
         var prev: ?*libcurl.CurlHeader = null;
         while (libcurl.curl_easy_nextheader(self._easy, .header, -1, prev)) |h| {
@@ -766,9 +899,14 @@ pub const Connection = struct {
     }
 
     // These are headers that may not be send to the users for inteception.
-    pub fn secretHeaders(self: *Connection, http_headers: *const Config.HttpHeaders) !void {
-        if (http_headers.proxy_bearer_header) |hdr| {
-            try self.addRawHeader(hdr);
+    // The proxy bearer token is proxy-only: use_proxy must be true, and it's
+    // sent via addRawProxyHeader so it never reaches the origin (see
+    // commitHeaders/CURLHEADER_SEPARATE).
+    pub fn secretHeaders(self: *Connection, http_headers: *const Config.HttpHeaders, use_proxy: bool) !void {
+        if (use_proxy) {
+            if (http_headers.proxy_bearer_header) |hdr| {
+                try self.addRawProxyHeader(hdr);
+            }
         }
     }
 
@@ -783,8 +921,62 @@ pub const Connection = struct {
         try libcurl.curl_ws_start_frame(self._easy, frame_type, @intCast(size));
     }
 
-    pub fn wsMeta(self: *const Connection) ?libcurl.WsFrameMeta {
+    pub fn wsMeta(self: *const Connection) ?WsFrameMeta {
         return libcurl.curl_ws_meta(self._easy);
+    }
+};
+
+// A DNS cache, using curl_share. Connection sharing isn't support and TLS
+// is limited to 25 hosts (so caching it would be worse than then 25 host per
+// multi we currently have).
+pub const DnsShare = struct {
+    handle: *libcurl.CurlSH,
+    dns_mutex: std.Io.Mutex = .init,
+    share_mutex: std.Io.Mutex = .init,
+
+    pub fn init(allocator: Allocator) !*DnsShare {
+        // needs to be on the heap, libcurl takes the address as user_data
+        const self = try allocator.create(DnsShare);
+        errdefer allocator.destroy(self);
+
+        const handle = libcurl.curl_share_init() orelse return error.FailedToInitializeShare;
+        errdefer libcurl.curl_share_cleanup(handle) catch {};
+
+        self.* = .{ .handle = handle };
+        try libcurl.curl_share_setopt(handle, .share, .dns);
+        try libcurl.curl_share_setopt(handle, .lock_function, &lock);
+        try libcurl.curl_share_setopt(handle, .unlock_function, &unlock);
+        try libcurl.curl_share_setopt(handle, .user_data, self);
+        return self;
+    }
+
+    // Every easy using the share must be cleaned up first.
+    pub fn deinit(self: *DnsShare, allocator: Allocator) void {
+        libcurl.curl_share_cleanup(self.handle) catch |err| {
+            // An easy still points at us: leak rather than free under it.
+            log.err(.http, "curl_share_cleanup", .{ .err = err });
+            return;
+        };
+        allocator.destroy(self);
+    }
+
+    fn lock(_: ?*libcurl.Curl, data: libcurl.CurlLockData, _: libcurl.CurlLockAccess, ptr: ?*anyopaque) callconv(.c) void {
+        const self: *DnsShare = @ptrCast(@alignCast(ptr));
+        self.mutexFor(data).lockUncancelable(lp.io);
+    }
+
+    fn unlock(_: ?*libcurl.Curl, data: libcurl.CurlLockData, ptr: ?*anyopaque) callconv(.c) void {
+        const self: *DnsShare = @ptrCast(@alignCast(ptr));
+        self.mutexFor(data).unlock(lp.io);
+    }
+
+    fn mutexFor(self: *DnsShare, data: libcurl.CurlLockData) *std.Io.Mutex {
+        return switch (data) {
+            .dns => &self.dns_mutex,
+            .share => &self.share_mutex,
+            // curl only locks the types we share
+            _ => unreachable,
+        };
     }
 };
 
@@ -796,9 +988,12 @@ pub const Handles = struct {
         errdefer libcurl.curl_multi_cleanup(multi) catch {};
 
         try libcurl.curl_multi_setopt(multi, .max_host_connections, config.httpMaxHostOpen());
-        // Default is 4x the attached easy handles, i.e. ~0 between page loads,
-        // so keepalive connections were evicted on every cross-site navigation.
-        try libcurl.curl_multi_setopt(multi, .max_connects, 4 * @as(u32, config.httpMaxConcurrent()));
+        // --http-max-concurrent is dynamic (based on --cdp-max-connections in
+        // serve), so we don't want this to be based on that, since it could
+        // result in an unexpected large # of keepalive connection. Instead, we
+        // hard-code 160, which used to be the default when --cdp-max-connections
+        // was fixed (and it seemed to be safe/work well, so why mess with it?)
+        try libcurl.curl_multi_setopt(multi, .max_connects, 160);
 
         return .{ .multi = multi };
     }
@@ -870,8 +1065,19 @@ pub fn statusCategory(status: u16) StatusCategory {
     };
 }
 
+// A url whose explicit port is one of the Fetch "bad ports". No port means
+// the scheme's default, which never is. An unparsable or out-of-range port is
+// left to the transport to reject.
+pub fn isBadPortUrl(url: []const u8) bool {
+    const port = URL.getPort(url);
+    if (port.len == 0) {
+        return false;
+    }
+    return isBadPort(std.fmt.parseInt(u16, port, 10) catch return false);
+}
+
 // https://fetch.spec.whatwg.org/#bad-port
-pub fn isBadPort(port: u16) bool {
+fn isBadPort(port: u16) bool {
     return switch (port) {
         1, // tcpmux
         7, // echo
@@ -969,7 +1175,10 @@ pub const ErrorReason = enum {
     too_large,
     aborted,
     robots_blocked,
+    robots_unreachable,
     bot_challenge,
+    // Network.emulateNetworkConditions' offline
+    offline,
     other,
 };
 
@@ -996,9 +1205,12 @@ pub fn errorReason(err: anyerror) ErrorReason {
         error.AbortedByCallback,
         error.AbortAuthChallenge,
         error.SyncWaitInterrupted,
+        error.WaitDeadlineExceeded,
         => .aborted,
         error.RobotsBlocked => .robots_blocked,
+        error.RobotsUnreachable => .robots_unreachable,
         error.BotChallenge => .bot_challenge,
+        error.InternetDisconnected => .offline,
         else => .other,
     };
 }
@@ -1035,6 +1247,12 @@ fn makeSockAddrV4(ip: [4]u8) libcurl.CurlSockAddr {
 
 const testing = @import("../testing.zig");
 
+test "errorReason" {
+    try testing.expectEqual(ErrorReason.offline, errorReason(error.InternetDisconnected));
+    try testing.expectEqual(ErrorReason.robots_blocked, errorReason(error.RobotsBlocked));
+    try testing.expectEqual(ErrorReason.other, errorReason(error.UrlBlocked));
+}
+
 test "isBadPort" {
     for ([_]u16{ 1, 22, 25, 143, 6697, 10080 }) |port| {
         try testing.expect(isBadPort(port));
@@ -1042,6 +1260,20 @@ test "isBadPort" {
     for ([_]u16{ 0, 80, 443, 8000, 8080, 9584, 65535 }) |port| {
         try testing.expect(!isBadPort(port));
     }
+}
+
+test "isBadPortUrl" {
+    try testing.expect(isBadPortUrl("http://example.com:22/"));
+    try testing.expect(isBadPortUrl("https://example.com:25/x"));
+    try testing.expect(isBadPortUrl("ws://example.com:5060/"));
+    try testing.expect(isBadPortUrl("http://[::1]:110/"));
+
+    try testing.expect(!isBadPortUrl("http://example.com/"));
+    try testing.expect(!isBadPortUrl("https://example.com:443/"));
+    try testing.expect(!isBadPortUrl("ws://127.0.0.1:9584/"));
+    try testing.expect(!isBadPortUrl("http://[::1]/"));
+    try testing.expect(!isBadPortUrl("http://example.com:abc/"));
+    try testing.expect(!isBadPortUrl("http://example.com:99999/"));
 }
 
 test "Header.parse" {
@@ -1108,6 +1340,42 @@ test "Header.param" {
     try testing.expect((Header{ .name = "Content-Disposition", .value = "attachment; filename=\"\"" }).param("filename") == null);
 }
 
+test "AuthChallenge.Parsed.parse" {
+    const cases = [_]struct { []const u8, ?AuthChallenge.Parsed }{
+        .{ "Basic realm=\"test\"", .{ .scheme = "Basic", .realm = "test" } },
+        .{ "  Digest  nonce=\"a, b\", realm=\"r 1\", qop=auth ", .{ .scheme = "Digest", .realm = "r 1" } },
+        .{ "Basic charset=UTF-8, REALM=plain", .{ .scheme = "Basic", .realm = "plain" } },
+        .{ "Negotiate", .{ .scheme = "Negotiate", .realm = "" } },
+        .{ "Bearer abc==", .{ .scheme = "Bearer", .realm = "" } },
+        .{ "Basic realm=\"open", .{ .scheme = "Basic", .realm = "open" } },
+        // Only the first challenge is read.
+        .{ "Negotiate, Basic realm=\"x\"", .{ .scheme = "Negotiate", .realm = "" } },
+        .{ "Negotiate,Basic realm=\"x\"", .{ .scheme = "Negotiate", .realm = "" } },
+        .{ "Newauth abc=, Basic realm=\"x\"", .{ .scheme = "Newauth", .realm = "" } },
+        .{ "Newauth, Basic charset=UTF-8, realm=\"x\"", .{ .scheme = "Newauth", .realm = "" } },
+        .{ "Basic realm=\"a\", Digest realm=\"b\"", .{ .scheme = "Basic", .realm = "a" } },
+        .{ "  ", null },
+    };
+    for (cases) |case| {
+        const got = AuthChallenge.Parsed.parse(case[0]);
+        if (case[1]) |expected| {
+            try testing.expectEqualSlices(u8, expected.scheme, got.?.scheme);
+            try testing.expectEqualSlices(u8, expected.realm, got.?.realm);
+        } else {
+            try testing.expectEqual(null, got);
+        }
+    }
+}
+
+test "AuthChallenge.parse" {
+    const ac = try AuthChallenge.parse(401, .server, "Digest qop=auth, realm=\"r\"");
+    try testing.expectEqual(.digest, ac.scheme.?);
+    try testing.expectEqualSlices(u8, "r", ac.realm.?);
+    try testing.expectEqual(.basic, (try AuthChallenge.parse(407, .proxy, "basic,")).scheme.?);
+    try testing.expectError(error.UnknownAuthChallengeScheme, AuthChallenge.parse(401, .server, "Bearer realm=\"r\""));
+    try testing.expectError(error.UnknownAuthChallengeScheme, AuthChallenge.parse(401, .server, ""));
+}
+
 test "StatusText.fromStatusLine" {
     try testing.expect((StatusText{}).get() == null);
     try testing.expectEqualSlices(u8, "OK", StatusText.fromStatusLine("HTTP/1.1 200 OK\r\n").get().?);
@@ -1117,6 +1385,15 @@ test "StatusText.fromStatusLine" {
     try testing.expectEqualSlices(u8, "", StatusText.fromStatusLine("HTTP/2 200 \r\n").get().?);
     try testing.expectEqualSlices(u8, "", StatusText.fromStatusLine("HTTP/1.1 200\r\n").get().?);
     try testing.expectEqual(StatusText.MAX_LEN, StatusText.fromStatusLine("HTTP/1.1 200 " ++ repeat("x", 200)).get().?.len);
+    try testing.expectEqualSlices(u8, "OK", StatusText.fromStatusLine("HTTP/1.1\t200\tOK\r\n").get().?);
+
+    // the cap backs off to a UTF-8 boundary: 127 x's + "é" would split at 128
+    try testing.expectEqualSlices(u8, repeat("x", 127), StatusText.fromStatusLine("HTTP/1.1 200 " ++ repeat("x", 127) ++ "é").get().?);
+    try testing.expectEqualSlices(u8, repeat("x", 126) ++ "é", StatusText.fromStatusLine("HTTP/1.1 200 " ++ repeat("x", 126) ++ "éé").get().?);
+    // 4-byte sequence straddling the cap
+    try testing.expectEqualSlices(u8, repeat("x", 126), StatusText.fromStatusLine("HTTP/1.1 200 " ++ repeat("x", 126) ++ "😀").get().?);
+    // Latin-1 continuation-looking bytes: hard cut, no unbounded walk back
+    try testing.expectEqual(StatusText.MAX_LEN, StatusText.fromStatusLine("HTTP/1.1 200 " ++ repeat("\xa1", 200)).get().?.len);
 }
 
 test "opensocketCallback: private IPv4 returns CURL_SOCKET_BAD" {
@@ -1156,13 +1433,100 @@ test "opensocketCallback: block_private=false allows private IP" {
     try testing.expect(fd >= 0);
 }
 
+test "Connection.secretHeaders: the proxy bearer token only goes on the proxy-only list, and only when a proxy is configured" {
+    const network = &testing.test_app.network;
+    var conn = try Connection.init(network.certificates, network.config, null);
+    defer conn.deinit();
+
+    const headers = Config.HttpHeaders{
+        .user_agent = "x",
+        .proxy_bearer_header = "Proxy-Authorization: Bearer secret-token",
+        .accept_language = network.config.http_headers.accept_language,
+    };
+
+    try conn.secretHeaders(&headers, true);
+    try testing.expect(conn._header_list == null);
+    try testing.expect(conn._proxy_header_list != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        std.mem.span(conn._proxy_header_list.?.data),
+        "Proxy-Authorization: Bearer secret-token",
+    ) != null);
+
+    conn.clearHeaders();
+    try conn.secretHeaders(&headers, false);
+    try testing.expect(conn._header_list == null);
+    try testing.expect(conn._proxy_header_list == null);
+}
+
+test "Connection: a proxy bearer header is sent in CONNECT and kept off the origin header list" {
+    const network = &testing.test_app.network;
+
+    const listen_sock = try sys_net.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer sys_net.close(listen_sock);
+
+    var addr: posix.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try sys_net.bind(listen_sock, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
+    try sys_net.listen(listen_sock, 1);
+
+    const bound = try sys_net.boundAddress(listen_sock);
+    const proxy_port = bound.ip4.port;
+
+    const Capture = struct {
+        bytes: [1024]u8 = undefined,
+        len: usize = 0,
+    };
+    var capture: Capture = .{};
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(sock: sys_net.socket_t, cap: *Capture) void {
+            const client_sock = sys_net.accept(sock, null, null, 0) catch return;
+            defer sys_net.close(client_sock);
+            cap.len = posix.read(client_sock, &cap.bytes) catch 0;
+            // Enough for curl to consider the tunnel established; the test
+            // only inspects the CONNECT request, so the tunnel is never used.
+            _ = sys_net.write(client_sock, "HTTP/1.1 200 Connection Established\r\n\r\n") catch {};
+        }
+    }.run, .{ listen_sock, &capture });
+
+    var conn = try Connection.init(network.certificates, network.config, null);
+    defer conn.deinit();
+
+    var proxy_buf: [32]u8 = undefined;
+    const proxy_url = try std.fmt.bufPrintSentinel(&proxy_buf, "http://127.0.0.1:{d}", .{proxy_port}, 0);
+    try conn.setProxy(proxy_url);
+    try conn.setConnectOnly(true);
+
+    const headers = Config.HttpHeaders{
+        .user_agent = "x",
+        .proxy_bearer_header = "Proxy-Authorization: Bearer secret-token",
+        .accept_language = network.config.http_headers.accept_language,
+    };
+    try conn.secretHeaders(&headers, true);
+    try conn.commitHeaders();
+
+    // The proxy bearer header must land only on _proxy_header_list, never on
+    // the origin-bound _header_list (setConnectOnly means curl never gets
+    // far enough to send an origin request, so this is the only way to
+    // check it wasn't merged in).
+    try testing.expect(conn._header_list == null);
+
+    try conn.setURL("https://example.invalid/");
+    _ = conn.perform() catch {};
+
+    thread.join();
+    const received = capture.bytes[0..capture.len];
+    try testing.expect(std.mem.startsWith(u8, received, "CONNECT example.invalid:443"));
+    try testing.expect(std.mem.indexOf(u8, received, "Proxy-Authorization: Bearer secret-token") != null);
+}
+
 test "Connection.inHttpRange: only a real status survives" {
-    const kept = [_]c_long{ 100, 200, 404, 503, 599 };
+    const kept = [_]c_long{ 100, 200, 404, 503, 599, 600, 999 };
     for (kept) |status| {
         try std.testing.expectEqual(@as(u16, @intCast(status)), Connection.inHttpRange(status));
     }
     // 9999 used to survive and then panic in every std.http.Status cast.
-    const dropped = [_]c_long{ -1, 0, 99, 600, 1024, 9999, 65536 };
+    const dropped = [_]c_long{ -1, 0, 99, 1000, 1024, 9999, 65536 };
     for (dropped) |status| {
         try std.testing.expectEqual(0, Connection.inHttpRange(status));
     }

@@ -19,7 +19,7 @@
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 
 const Node = @import("../Node.zig");
@@ -37,16 +37,16 @@ _select: *Select,
 
 // The refcount lives on the proto, but the finalizer anchors here so deinit
 // destroys the whole {HTMLCollection, self} chain from its leaf.
-pub fn deinit(self: *HTMLOptionsCollection, page: *Page) void {
-    page.factory.destroy(self);
+pub fn deinit(self: *HTMLOptionsCollection, group: *PageGroup) void {
+    group.factory.destroy(self);
 }
 
 pub fn acquireRef(self: *HTMLOptionsCollection) void {
     self._proto.acquireRef();
 }
 
-pub fn releaseRef(self: *HTMLOptionsCollection, page: *Page) void {
-    self._proto._rc.release(self, page);
+pub fn releaseRef(self: *HTMLOptionsCollection, group: *PageGroup) void {
+    self._proto._rc.release(self, group);
 }
 
 // Forward length to HTMLCollection
@@ -63,12 +63,12 @@ pub fn getAtIndex(self: *HTMLOptionsCollection, index: usize, frame: *Frame) ?*E
     return self._proto.getAtIndex(index, frame);
 }
 
-pub fn getByName(self: *HTMLOptionsCollection, name: []const u8, frame: *Frame) ?*Element {
-    return self._proto.getByName(name, frame);
+pub fn getByName(self: *HTMLOptionsCollection, name: []const u8) ?*Element {
+    return self._proto.getByName(name);
 }
 
 // Forward selectedIndex to the owning select element
-pub fn getSelectedIndex(self: *const HTMLOptionsCollection) i32 {
+fn getSelectedIndex(self: *const HTMLOptionsCollection) i32 {
     return self._select.getSelectedIndex();
 }
 
@@ -166,8 +166,8 @@ pub const JsApi = struct {
     // Indexed access
     pub const @"[int]" = bridge.indexedReadWrite(HTMLOptionsCollection.getAtIndex, setAtIndex, null, null, null, .{ .null_as_undefined = true, .ce_reactions = true });
     pub const @"[str]" = bridge.namedIndexed(HTMLOptionsCollection.getByName, null, null, null, struct {
-        fn wrap(self: *HTMLOptionsCollection, name: []const u8, frame: *Frame) !u32 {
-            if (self.getByName(name, frame) != null) {
+        fn wrap(self: *HTMLOptionsCollection, name: []const u8) !u32 {
+            if (self.getByName(name) != null) {
                 // Named properties are [LegacyUnenumerableNamedProperties]: the query
                 return js.v8.DontEnum;
             }

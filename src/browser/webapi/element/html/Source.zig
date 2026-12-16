@@ -36,7 +36,6 @@ const Source = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Source) *Element {
@@ -52,9 +51,6 @@ pub fn asNode(self: *Source) *Node {
 pub fn getSrc(self: *const Source, frame: *Frame) ![]const u8 {
     const element = self.asConstElement();
     const src = element.getAttributeInterned("src") orelse return "";
-    if (src.len == 0) {
-        return "";
-    }
     return element.asConstNode().resolveURLReflect(src, frame, .{});
 }
 
@@ -143,7 +139,7 @@ pub const Build = struct {
     }
 
     fn isSelectionAttribute(name: String) bool {
-        return name.eql(comptime .wrap("srcset")) or name.eql(comptime .wrap("media")) or name.eql(comptime .wrap("type"));
+        return name.eql(comptime .wrap("srcset")) or name.eql(comptime .wrap("media")) or name.eql(comptime .wrap("type")) or name.eql(comptime .wrap("sizes"));
     }
 };
 
