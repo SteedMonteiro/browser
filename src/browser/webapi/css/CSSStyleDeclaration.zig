@@ -244,7 +244,10 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
                     return value;
                 }
             }
-            return uaDefaultValue(element, id) orelse initialValue(id);
+            const is_inherited = if (properties.propertyOf(id)) |prop| prop.inherited else true;
+            if (!is_inherited) {
+                return uaDefaultValue(element, id) orelse initialValue(id);
+            }
         }
         if (element.asNode().isConnected() and element.isVisible(frame)) {
             if (id == .@"grid-template-columns" or id == .@"grid-template-rows") {

@@ -1004,7 +1004,7 @@ unsafe fn nodes_from_ffi<'a>(
             node.style.align_items = Some("center".parse().unwrap());
             node.style.justify_content = Some("center".parse().unwrap());
         }
-        if !foreign && tag == "iframe" {
+        if !foreign && matches!(tag, "iframe" | "video") {
             node.inline = false;
             node.style.item_is_replaced = true;
             node.style.size.width = Dimension::length(300.0);
@@ -1089,6 +1089,7 @@ unsafe fn nodes_from_ffi<'a>(
         if native_menu {
             node.visual.border_colors = [[118, 118, 118, 255]; 4];
         }
+        let is_doc_root = !foreign && tag == "html" && parent.is_some_and(|p| p.tag == "document");
         let mut inline_container = false;
         let mut floated = false;
         let mut contain_inline = false;
@@ -1138,8 +1139,6 @@ unsafe fn nodes_from_ffi<'a>(
             }
             match name {
                 "display" => {
-                    let is_doc_root =
-                        tag == "html" && parent.is_some_and(|p| p.tag == "document");
                     inline_container = matches!(v, "inline-block" | "inline-flex" | "inline-grid");
                     node.inline = v == "inline";
                     node.contents = v == "contents" && !is_doc_root;
@@ -1172,7 +1171,16 @@ unsafe fn nodes_from_ffi<'a>(
                 "bottom" => set!(LengthPercentageAuto, node.style.inset.bottom, true),
                 "left" => set!(LengthPercentageAuto, node.style.inset.left, true),
                 "width" => set!(Dimension, node.style.size.width),
-                "height" => set!(Dimension, node.style.size.height),
+                "height" => {
+                    if is_doc_root {
+                        if let Some(pct) = v.trim().strip_suffix('%').and_then(number) {
+                            node.style.size.height =
+                                Dimension::length((viewport.height * pct / 100.0).max(0.0));
+                            continue;
+                        }
+                    }
+                    set!(Dimension, node.style.size.height);
+                }
                 "min-width" => set!(LengthPercentageAuto, node.style.min_size.width),
                 "min-height" => set!(LengthPercentageAuto, node.style.min_size.height),
                 "max-width" => set!(LengthPercentageAuto, node.style.max_size.width),
@@ -2177,25 +2185,37 @@ impl<'a> Scene<'a> {
         let mut keyed: Vec<_> = out.into_iter().enumerate().map(|(order, p)| {
             let item = &self.items[p.item];
             let mut ancestors = Vec::new();
-            let mut parent = self.nodes[item.source].parent;
-            let mut in_positioned = !item.anonymous && self.nodes[item.source].positioned && !is_context(item.source);
-            let mut saw_context = false;
+            let self_ctx = !item.anonymous && is_context(item.source);
+            let self_pos = !item.anonymous && self.nodes[item.source].positioned;
+            // CSS 2.1 Appendix E: a positioned box with z-index:auto acts as a
+            // pseudo-stacking-context for its in-flow descendants, while positioned
+            // and stacking-context descendants escape it to the nearest real context.
+            let mut need_pseudo = !self_ctx && !self_pos;
+            let mut parent = if item.anonymous {
+                Some(item.source)
+            } else {
+                self.nodes[item.source].parent
+            };
             while let Some(source) = parent {
                 if is_context(source) && source_order[source] != usize::MAX {
                     let z = self.nodes[source].visual.z.unwrap_or(0);
                     let layer: u8 = if z < 0 { 0 } else { 1 };
                     ancestors.push((z, layer, source, source_order[source]));
-                    saw_context = true;
-                } else if !saw_context && self.nodes[source].positioned {
-                    in_positioned = true;
+                    need_pseudo = false;
+                } else if need_pseudo
+                    && self.nodes[source].positioned
+                    && source_order[source] != usize::MAX
+                {
+                    ancestors.push((0, 1, source, source_order[source]));
+                    need_pseudo = false;
                 }
                 parent = self.nodes[source].parent;
             }
             ancestors.reverse();
-            let (z, layer): (i32, u8) = if !item.anonymous && is_context(item.source) {
+            let (z, layer): (i32, u8) = if self_ctx {
                 let z = self.nodes[item.source].visual.z.unwrap_or(0);
                 (z, if z < 0 { 0 } else { 1 })
-            } else if in_positioned {
+            } else if self_pos {
                 (0, 1)
             } else {
                 (0, 0)

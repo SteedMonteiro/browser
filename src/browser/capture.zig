@@ -126,15 +126,15 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
     try elements.append(arena, null);
     const root_tag: []const u8 = if (state.root._type == .document) "document" else "capture";
     try boxes.append(arena, .{ .parent = 0, .kind = 0, .tag = root_tag.ptr, .tag_len = root_tag.len, .text = "", .text_len = 0, .declarations = &.{}, .declarations_len = 0 });
-    const Entry = struct { parent: u32, iter: RenderTree.Slotted };
+    const Entry = struct { parent: u32, boxed: bool, iter: RenderTree.Slotted };
     var stack: std.ArrayList(Entry) = .empty;
     if (state.root._type == .document or state.root._type == .document_fragment) {
-        try stack.append(arena, .{ .parent = 0, .iter = .init(tree.children(state.root, false)) });
+        try stack.append(arena, .{ .parent = 0, .boxed = false, .iter = .init(tree.children(state.root, false)) });
     } else {
         // A one-node iterator preserves the requested root and pruning rules.
         var it = tree.children(state.root.parentNode() orelse state.root, false);
         it.next_node = state.root;
-        try stack.append(arena, .{ .parent = 0, .iter = .init(it) });
+        try stack.append(arena, .{ .parent = 0, .boxed = false, .iter = .init(it) });
     }
     while (stack.items.len > 0) {
         const entry = &stack.items[stack.items.len - 1];
@@ -143,6 +143,7 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
             continue;
         };
         const parent = entry.parent;
+        const parent_boxed = entry.boxed;
         const owner_tree = entry.iter.tree;
         if (stack.items.len == 1 and state.root._type != .document and state.root._type != .document_fragment) entry.iter.fallback.next_node = null;
         if (boxes.items.len >= 65536 or stack.items.len >= 256) return error.CaptureTreeLimit;
@@ -200,7 +201,7 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                         kind = 3;
                     } else text = el.getAttributeInterned("alt") orelse "";
                     replaced = true;
-                } else if (el.is(Element.Html.IFrame) != null) {
+                } else if (el.is(Element.Html.IFrame) != null or el.getTag() == .video) {
                     replaced = true;
                 }
                 // SVG and replaced-element dimensions often live in attributes.
@@ -280,14 +281,15 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                             }
                             try boxes.append(arena, .{ .parent = index, .kind = 4, .tag = "document", .tag_len = 8, .text = "", .text_len = 0, .declarations = viewport.ptr, .declarations_len = viewport.len, .scroll_x = @floatFromInt(child_frame.window.getScrollX()), .scroll_y = @floatFromInt(child_frame.window.getScrollY()) });
                             try elements.append(arena, null);
-                            try stack.append(arena, .{ .parent = child_root, .iter = .init(child_tree.children(child_frame.document.asNode(), false)) });
+                            try stack.append(arena, .{ .parent = child_root, .boxed = false, .iter = .init(child_tree.children(child_frame.document.asNode(), false)) });
                             continue;
                         }
                     }
                 };
                 if (!replaced) {
-                    const iter = if (el.is(Slot)) |slot| owner_tree.slotted(slot) else RenderTree.Slotted.init(owner_tree.content(el, display == .flex or display == .grid));
-                    try stack.append(arena, .{ .parent = index, .iter = iter });
+                    const child_boxed = if (owner._style_manager.hasDisplayContents(el)) parent_boxed else (display == .flex or display == .grid);
+                    const iter = if (el.is(Slot)) |slot| owner_tree.slotted(slot) else RenderTree.Slotted.init(owner_tree.content(el, child_boxed));
+                    try stack.append(arena, .{ .parent = index, .boxed = child_boxed, .iter = iter });
                 }
             },
         }
