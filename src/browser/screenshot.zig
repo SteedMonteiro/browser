@@ -297,7 +297,7 @@ pub const GeometryCache = struct {
             if (self.rects[parent].flags & 1 == 0) continue;
             rect.x += self.boxes[parent].translate_x;
             if (self.elements[parent]) |element| {
-                if (frame.page.element_scroll_positions.get(element)) |pos| {
+                if (frame.page_group.element_scroll_positions.get(element)) |pos| {
                     rect.x -= @floatFromInt(pos.x);
                     rect.y -= @floatFromInt(pos.y);
                 }

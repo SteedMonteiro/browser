@@ -1223,8 +1223,8 @@ fn extractSecretFromElement(arena: std.mem.Allocator, el: *Element, frame: *lp.F
         if (v.len > 0) return try arena.dupe(u8, v);
     }
     if (el.is(Element.Html.TextArea)) |ta| {
-        const v = ta.getValue();
-        if (v.len > 0) return try arena.dupe(u8, v);
+        const v = try ta.getValue(arena);
+        if (v.len > 0) return v;
     }
     return try el.asNode().getTextContentAlloc(arena);
 }
