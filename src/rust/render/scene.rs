@@ -20,6 +20,7 @@ use taffy::geometry::Point;
 use taffy::prelude::*;
 use taffy::style::{BoxSizing, GridAutoTracks, GridTemplateTracks, Overflow};
 use taffy::tree::Cache;
+use taffy::util::{MaybeResolve, ResolveOrZero};
 use tiny_skia::{
     Color, FillRule, GradientStop, IntRect, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
     PixmapPaint, Rect, Shader, SpreadMode, Transform,
@@ -74,6 +75,7 @@ struct Typography {
     spacing: f32,
     align: Alignment,
     whitespace: String,
+    text_wrap_nowrap: bool,
     transform: String,
     overflow_wrap: OverflowWrap,
     word_break: WordBreak,
@@ -92,6 +94,7 @@ impl Default for Typography {
             spacing: 0.0,
             align: Alignment::Start,
             whitespace: "normal".into(),
+            text_wrap_nowrap: false,
             transform: String::new(),
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
@@ -174,6 +177,30 @@ impl Default for Visual {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum FloatSide {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ClearSide {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum TableRole {
+    #[default]
+    None,
+    Table,
+    RowGroup,
+    Row,
+    Cell,
+}
 struct Node<'a> {
     parent: Option<usize>,
     style: Style,
@@ -181,11 +208,17 @@ struct Node<'a> {
     inline: bool,
     contents: bool,
     atomic_inline: bool,
+    float_side: FloatSide,
+    clear_side: ClearSide,
+    table_role: TableRole,
+    control_width: f32,
     text_background: Option<usize>,
     fixed: bool,
+    icb_absolute: bool,
     positioned: bool,
     frame_fixed: bool,
     foreign: bool,
+    contain_block: bool,
     scroll_x: f32,
     scroll_y: f32,
     translate_x: f32,
@@ -785,29 +818,72 @@ fn color_at(v: &str, current: [u8; 4], depth: u8) -> Option<[u8; 4]> {
         .map(|c| c.to_rgba8())
 }
 
-fn is_inline(tag: &str) -> bool {
+fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "span"
-            | "a"
-            | "b"
-            | "strong"
-            | "i"
-            | "em"
-            | "u"
-            | "s"
-            | "del"
-            | "ins"
-            | "small"
-            | "code"
-            | "label"
-            | "br"
-            | "svg"
-            | "img"
-            | "input"
-            | "button"
-            | "textarea"
+        "document"
+            | "html"
+            | "body"
+            | "div"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "blockquote"
+            | "address"
+            | "article"
+            | "aside"
+            | "details"
+            | "dialog"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "nav"
+            | "search"
+            | "section"
+            | "summary"
+            | "fieldset"
+            | "legend"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "colgroup"
+            | "col"
+            | "center"
+            | "dir"
+            | "menu"
+            | "listing"
+            | "plaintext"
+            | "xmp"
+            | "iframe"
+            | "video"
+            | "canvas"
+            | "select"
     )
+}
+
+fn is_inline(tag: &str) -> bool {
+    !tag.is_empty() && !is_block_tag(tag)
 }
 
 unsafe fn nodes_from_ffi<'a>(
@@ -883,15 +959,21 @@ unsafe fn nodes_from_ffi<'a>(
             inline: r.kind == 1 || is_inline(tag),
             contents: false,
             atomic_inline: false,
+            float_side: FloatSide::None,
+            clear_side: ClearSide::None,
+            table_role: TableRole::None,
+            control_width: 0.0,
             text_background: if r.kind == 4 {
                 None
             } else {
                 parent.and_then(|p| p.text_background)
             },
             fixed: false,
+            icb_absolute: false,
             positioned: false,
             frame_fixed: false,
             foreign: false,
+            contain_block: false,
             scroll_x: r.scroll_x,
             scroll_y: r.scroll_y,
             translate_x: r.translate_x,
@@ -1010,9 +1092,34 @@ unsafe fn nodes_from_ffi<'a>(
             node.style.size.width = Dimension::length(300.0);
             node.style.size.height = Dimension::length(150.0);
         }
+        if !foreign && matches!(tag, "img" | "progress") {
+            node.inline = false;
+            node.style.item_is_replaced = true;
+        }
+        if !foreign && tag == "table" {
+            node.table_role = TableRole::Table;
+            node.style.display = Display::Flex;
+            node.style.flex_direction = FlexDirection::Column;
+            node.style.align_items = Some("stretch".parse().unwrap());
+        } else if !foreign && matches!(tag, "tbody" | "thead" | "tfoot") {
+            node.table_role = TableRole::RowGroup;
+            node.style.display = Display::Flex;
+            node.style.flex_direction = FlexDirection::Column;
+            node.style.align_items = Some("stretch".parse().unwrap());
+        } else if !foreign && tag == "tr" {
+            node.table_role = TableRole::Row;
+            node.style.display = Display::Flex;
+            node.style.flex_direction = FlexDirection::Row;
+            node.style.align_items = Some("stretch".parse().unwrap());
+        } else if !foreign && matches!(tag, "td" | "th") {
+            node.table_role = TableRole::Cell;
+            node.style.display = Display::Block;
+            node.style.flex_shrink = 0.0;
+        }
         if !foreign && matches!(tag, "input" | "textarea") {
             node.inline = false;
             node.style.size.width = Dimension::length(185.0);
+            node.control_width = 185.0;
             node.style.item_is_replaced = true;
             node.visual.text.whitespace = if tag == "input" { "pre" } else { "pre-wrap" }.into();
             if props.iter().any(|(name, _)| *name == "-lp-textarea") {
@@ -1026,6 +1133,7 @@ unsafe fn nodes_from_ffi<'a>(
             if *name == "-lp-control-width" {
                 if let Some(w) = px(v, 16.0, root_font, viewport) {
                     node.style.size.width = Dimension::length(w.max(0.0));
+                    node.control_width = w.max(0.0);
                 }
             } else if *name == "-lp-control-height" {
                 if let Some(h) = px(v, 16.0, root_font, viewport) {
@@ -1091,8 +1199,9 @@ unsafe fn nodes_from_ffi<'a>(
         }
         let is_doc_root = !foreign && tag == "html" && parent.is_some_and(|p| p.tag == "document");
         let mut inline_container = false;
-        let mut floated = false;
         let mut contain_inline = false;
+        let mut has_percent_size = false;
+        let mut author_height = false;
         for (name, v) in props {
             if let Some(path) = name.strip_prefix("-lp-svg-sprite:") {
                 node.svg_sprites.push((path, v));
@@ -1109,6 +1218,7 @@ unsafe fn nodes_from_ffi<'a>(
                         | "line-height"
                         | "text-align"
                         | "white-space"
+                        | "text-wrap-mode"
                         | "overflow-wrap"
                         | "word-break"
                 )
@@ -1139,20 +1249,51 @@ unsafe fn nodes_from_ffi<'a>(
             }
             match name {
                 "display" => {
-                    inline_container = matches!(v, "inline-block" | "inline-flex" | "inline-grid");
+                    inline_container =
+                        matches!(v, "inline-block" | "inline-flex" | "inline-grid" | "inline-table");
                     node.inline = v == "inline";
                     node.contents = v == "contents" && !is_doc_root;
                     node.atomic_inline = inline_container;
+                    node.table_role = match v {
+                        "table" | "inline-table" => TableRole::Table,
+                        "table-row-group" | "table-header-group" | "table-footer-group" => {
+                            TableRole::RowGroup
+                        }
+                        "table-row" => TableRole::Row,
+                        "table-cell" => TableRole::Cell,
+                        _ => TableRole::None,
+                    };
                     node.style.display = match v {
                         "flex" | "inline-flex" => Display::Flex,
                         "grid" | "inline-grid" => Display::Grid,
                         "none" => Display::None,
+                        "table"
+                        | "inline-table"
+                        | "table-row-group"
+                        | "table-header-group"
+                        | "table-footer-group" => {
+                            node.style.flex_direction = FlexDirection::Column;
+                            node.style.align_items = Some("stretch".parse().unwrap());
+                            Display::Flex
+                        }
+                        "table-row" => {
+                            node.style.flex_direction = FlexDirection::Row;
+                            node.style.align_items = Some("stretch".parse().unwrap());
+                            Display::Flex
+                        }
+                        "table-cell" => {
+                            node.style.flex_shrink = 0.0;
+                            Display::Block
+                        }
                         _ => Display::Block,
                     };
                 }
                 "-lp-href" => node.href = v,
                 "-lp-select-labels" => node.select_labels = v,
-                "-lp-contain-size" => contain_inline = matches!(v, "inline" | "size"),
+                "-lp-contain-size" => {
+                    contain_inline = matches!(v, "inline" | "size");
+                    node.contain_block = v == "size";
+                }
                 "position" => {
                     node.fixed = v == "fixed";
                     node.positioned = matches!(v, "relative" | "absolute" | "fixed" | "sticky");
@@ -1165,13 +1306,36 @@ unsafe fn nodes_from_ffi<'a>(
                         Position::Relative
                     };
                 }
-                "float" => floated = matches!(v, "left" | "right" | "inline-start" | "inline-end"),
+                "float" | "-lp-float" => {
+                    node.float_side = match v.trim() {
+                        "left" | "inline-start" => FloatSide::Left,
+                        "right" | "inline-end" => FloatSide::Right,
+                        _ => FloatSide::None,
+                    };
+                }
+                "clear" | "-lp-clear" => {
+                    node.clear_side = match v.trim() {
+                        "left" | "inline-start" => ClearSide::Left,
+                        "right" | "inline-end" => ClearSide::Right,
+                        "both" => ClearSide::Both,
+                        _ => ClearSide::None,
+                    };
+                }
                 "top" => set!(LengthPercentageAuto, node.style.inset.top, true),
                 "right" => set!(LengthPercentageAuto, node.style.inset.right, true),
                 "bottom" => set!(LengthPercentageAuto, node.style.inset.bottom, true),
                 "left" => set!(LengthPercentageAuto, node.style.inset.left, true),
-                "width" => set!(Dimension, node.style.size.width),
+                "width" => {
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
+                    set!(Dimension, node.style.size.width);
+                }
                 "height" => {
+                    author_height = true;
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
                     if is_doc_root {
                         if let Some(pct) = v.trim().strip_suffix('%').and_then(number) {
                             node.style.size.height =
@@ -1181,10 +1345,30 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                     set!(Dimension, node.style.size.height);
                 }
-                "min-width" => set!(LengthPercentageAuto, node.style.min_size.width),
-                "min-height" => set!(LengthPercentageAuto, node.style.min_size.height),
-                "max-width" => set!(LengthPercentageAuto, node.style.max_size.width),
-                "max-height" => set!(LengthPercentageAuto, node.style.max_size.height),
+                "min-width" => {
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
+                    set!(LengthPercentageAuto, node.style.min_size.width);
+                }
+                "min-height" => {
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
+                    set!(LengthPercentageAuto, node.style.min_size.height);
+                }
+                "max-width" => {
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
+                    set!(LengthPercentageAuto, node.style.max_size.width);
+                }
+                "max-height" => {
+                    if v.contains('%') {
+                        has_percent_size = true;
+                    }
+                    set!(LengthPercentageAuto, node.style.max_size.height);
+                }
                 "box-sizing" => {
                     if let Ok(b) = v.parse() {
                         node.style.box_sizing = b;
@@ -1227,7 +1411,11 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "align-items" => {
-                    if let Ok(a) = v.parse() {
+                    if v == "normal" {
+                        node.style.align_items = Some("stretch".parse().unwrap());
+                    } else if v == "auto" {
+                        node.style.align_items = None;
+                    } else if let Ok(a) = v.parse() {
                         node.style.align_items = Some(a);
                     }
                 }
@@ -1237,17 +1425,29 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "align-self" => {
-                    if let Ok(a) = v.parse() {
+                    if v == "normal" {
+                        node.style.align_self = Some("stretch".parse().unwrap());
+                    } else if v == "auto" {
+                        node.style.align_self = None;
+                    } else if let Ok(a) = v.parse() {
                         node.style.align_self = Some(a);
                     }
                 }
                 "justify-items" => {
-                    if let Ok(a) = v.parse() {
+                    if matches!(v, "normal" | "legacy") {
+                        node.style.justify_items = Some("stretch".parse().unwrap());
+                    } else if v == "auto" {
+                        node.style.justify_items = None;
+                    } else if let Ok(a) = v.parse() {
                         node.style.justify_items = Some(a);
                     }
                 }
                 "justify-self" => {
-                    if let Ok(a) = v.parse() {
+                    if v == "normal" {
+                        node.style.justify_self = Some("stretch".parse().unwrap());
+                    } else if v == "auto" {
+                        node.style.justify_self = None;
+                    } else if let Ok(a) = v.parse() {
                         node.style.justify_self = Some(a);
                     }
                 }
@@ -1286,6 +1486,26 @@ unsafe fn nodes_from_ffi<'a>(
                         node.style.grid_auto_flow = a;
                     }
                 }
+                "grid-column-start" => {
+                    if let Ok(p) = v.trim().parse() {
+                        node.style.grid_column.start = p;
+                    }
+                }
+                "grid-column-end" => {
+                    if let Ok(p) = v.trim().parse() {
+                        node.style.grid_column.end = p;
+                    }
+                }
+                "grid-row-start" => {
+                    if let Ok(p) = v.trim().parse() {
+                        node.style.grid_row.start = p;
+                    }
+                }
+                "grid-row-end" => {
+                    if let Ok(p) = v.trim().parse() {
+                        node.style.grid_row.end = p;
+                    }
+                }
                 "grid-column" | "grid-row" => {
                     let mut it = v.split('/');
                     if let Ok(start) = it.next().unwrap_or("auto").trim().parse() {
@@ -1304,11 +1524,32 @@ unsafe fn nodes_from_ffi<'a>(
                     }
                 }
                 "aspect-ratio" => {
-                    let mut it = v.split('/');
-                    if let Some(a) = it.next().and_then(|s| number(s.trim())) {
-                        let b = it.next().and_then(|s| number(s.trim())).unwrap_or(1.0);
-                        if a > 0.0 && b > 0.0 {
-                            node.style.aspect_ratio = Some(a / b);
+                    let trimmed = v.trim();
+                    if trimmed.eq_ignore_ascii_case("auto") {
+                        node.style.aspect_ratio = None;
+                    } else {
+                        let rest = trimmed
+                            .strip_prefix("auto")
+                            .filter(|s| s.starts_with(char::is_whitespace))
+                            .or_else(|| {
+                                trimmed
+                                    .strip_suffix("auto")
+                                    .filter(|s| s.ends_with(char::is_whitespace))
+                            })
+                            .unwrap_or(trimmed)
+                            .trim();
+                        let parts: Vec<&str> = rest.split('/').collect();
+                        if parts.len() == 1 {
+                            if let Some(a) = number(parts[0].trim()).filter(|a| *a > 0.0) {
+                                node.style.aspect_ratio = Some(a);
+                            }
+                        } else if parts.len() == 2 {
+                            if let (Some(a), Some(b)) = (
+                                number(parts[0].trim()).filter(|a| *a > 0.0),
+                                number(parts[1].trim()).filter(|b| *b > 0.0),
+                            ) {
+                                node.style.aspect_ratio = Some(a / b);
+                            }
                         }
                     }
                 }
@@ -1393,7 +1634,13 @@ unsafe fn nodes_from_ffi<'a>(
                     node.visual.text.underline = v.contains("underline");
                     node.visual.text.strike = v.contains("line-through");
                 }
-                "white-space" => node.visual.text.whitespace = v.into(),
+                "white-space" => {
+                    node.visual.text.whitespace = v.into();
+                    node.visual.text.text_wrap_nowrap = matches!(v, "nowrap" | "pre");
+                }
+                "text-wrap-mode" => {
+                    node.visual.text.text_wrap_nowrap = v == "nowrap";
+                }
                 "overflow-wrap" => {
                     node.visual.text.overflow_wrap = match v {
                         "anywhere" => OverflowWrap::Anywhere,
@@ -1482,6 +1729,12 @@ unsafe fn nodes_from_ffi<'a>(
                 }
             }
         }
+        if !foreign && tag == "br" && node.style.display != Display::None {
+            node.inline = true;
+            node.atomic_inline = false;
+            inline_container = false;
+            node.style.size.width = Dimension::length(0.0);
+        }
         // CSS Overflow 3: hidden/scroll on one axis turns visible on the other into auto (Scroll).
         // clip leaves visible untouched.
         if matches!(node.style.overflow.x, Overflow::Hidden | Overflow::Scroll)
@@ -1494,17 +1747,37 @@ unsafe fn nodes_from_ffi<'a>(
         {
             node.style.overflow.x = Overflow::Scroll;
         }
-        // Auto widths of inline containers and floats shrink to their content.
-        if (inline_container || floated) && node.style.size.width.is_auto() {
+        let floated = node.float_side != FloatSide::None;
+        // Auto widths of inline containers, tables and floats shrink to their content.
+        if (inline_container || floated || node.table_role == TableRole::Table)
+            && node.style.size.width.is_auto()
+        {
             node.style.size.width = if contain_inline {
                 Dimension::length(0.0)
             } else {
                 Dimension::fit_content()
             };
         }
+        if matches!(
+            node.table_role,
+            TableRole::RowGroup | TableRole::Row | TableRole::Cell
+        ) {
+            node.style.margin = taffy::geometry::Rect::length(0.0);
+        }
         if floated {
-            // shortcut: floats are blockified and sized; add float placement when needed.
             node.inline = false;
+            if node.style.margin.left.is_auto() {
+                node.style.margin.left = LengthPercentageAuto::length(0.0);
+            }
+            if node.style.margin.right.is_auto() {
+                node.style.margin.right = LengthPercentageAuto::length(0.0);
+            }
+            if node.style.margin.top.is_auto() {
+                node.style.margin.top = LengthPercentageAuto::length(0.0);
+            }
+            if node.style.margin.bottom.is_auto() {
+                node.style.margin.bottom = LengthPercentageAuto::length(0.0);
+            }
         }
         for j in 0..4 {
             if matches!(border_styles[j], "none" | "hidden") {
@@ -1531,29 +1804,106 @@ unsafe fn nodes_from_ffi<'a>(
                 node.style.size.height = Dimension::length(24.0);
             }
         }
-        if r.kind == 3 {
-            let mut natural = Size::ZERO;
-            for d in std::slice::from_raw_parts(r.declarations, r.declarations_len) {
-                let name = string(d.name, d.name_len)?;
-                let value = string(d.value, d.value_len)?;
-                let size = px(value, 16.0, root_font, viewport).unwrap_or(0.0);
-                if name == "-lp-natural-width" {
-                    natural.width = size;
-                }
-                if name == "-lp-natural-height" {
-                    natural.height = size;
+        let mut natural = Size::ZERO;
+        for d in std::slice::from_raw_parts(r.declarations, r.declarations_len) {
+            let name = string(d.name, d.name_len)?;
+            let value = string(d.value, d.value_len)?;
+            if name == "-lp-natural-width" {
+                natural.width = px(value, 16.0, root_font, viewport).unwrap_or(0.0);
+            } else if name == "-lp-natural-height" {
+                natural.height = px(value, 16.0, root_font, viewport).unwrap_or(0.0);
+            }
+        }
+        let mut natural_ratio = false;
+        if natural.width > 0.0 && natural.height > 0.0 {
+            node.inline = false;
+            node.style.item_is_replaced = true;
+            if node.style.aspect_ratio.is_none()
+                && (node.style.size.width.is_auto() || node.style.size.height.is_auto())
+            {
+                node.style.aspect_ratio = Some(natural.width / natural.height);
+                natural_ratio = true;
+            }
+            if node.style.size.width.is_auto() && node.style.size.height.is_auto() {
+                node.style.size.width = Dimension::length(natural.width);
+            }
+        }
+        // A replaced element's natural aspect ratio applies to its content box,
+        // even under box-sizing: border-box.
+        if natural_ratio && node.style.box_sizing == BoxSizing::BorderBox {
+            if let Some(ratio) = node.style.aspect_ratio {
+                let h_pb = node
+                    .style
+                    .padding
+                    .left
+                    .resolve_or_zero(None, |h, b| calculations.resolve(h, b))
+                    + node
+                        .style
+                        .padding
+                        .right
+                        .resolve_or_zero(None, |h, b| calculations.resolve(h, b))
+                    + border_width[1]
+                    + border_width[3];
+                let v_pb = node
+                    .style
+                    .padding
+                    .top
+                    .resolve_or_zero(None, |h, b| calculations.resolve(h, b))
+                    + node
+                        .style
+                        .padding
+                        .bottom
+                        .resolve_or_zero(None, |h, b| calculations.resolve(h, b))
+                    + border_width[0]
+                    + border_width[2];
+                if h_pb > 0.0 || v_pb > 0.0 {
+                    if let Some(w) = node
+                        .style
+                        .size
+                        .width
+                        .maybe_resolve(None, |h, b| calculations.resolve(h, b))
+                    {
+                        if node.style.size.height.is_auto() {
+                            node.style.size.height =
+                                Dimension::length(((w - h_pb).max(0.0) / ratio) + v_pb);
+                        }
+                    } else if let Some(h) = node
+                        .style
+                        .size
+                        .height
+                        .maybe_resolve(None, |h, b| calculations.resolve(h, b))
+                    {
+                        if node.style.size.width.is_auto() {
+                            node.style.size.width =
+                                Dimension::length(((h - v_pb).max(0.0) * ratio) + h_pb);
+                        }
+                    }
                 }
             }
-            if natural.width > 0.0 && natural.height > 0.0 {
-                if node.style.aspect_ratio.is_none()
-                    && (node.style.size.width.is_auto() || node.style.size.height.is_auto())
-                {
-                    node.style.aspect_ratio = Some(natural.width / natural.height);
-                }
-                if node.style.size.width.is_auto() && node.style.size.height.is_auto() {
-                    node.style.size.width = Dimension::length(natural.width);
-                }
-            }
+        }
+        // Form controls with no author height still stretch vertically between
+        // explicit top and bottom insets when absolutely positioned.
+        if !author_height
+            && !foreign
+            && matches!(tag, "input" | "textarea" | "select" | "button")
+            && node.style.position == Position::Absolute
+            && !node.style.inset.top.is_auto()
+            && !node.style.inset.bottom.is_auto()
+        {
+            node.style.size.height = Dimension::AUTO;
+        }
+        // Non-form replaced boxes and tables keep their intrinsic height when
+        // pinned on both vertical insets with auto height (CSS 2.1 §10.6.5).
+        let keeps_intrinsic_height = node.table_role == TableRole::Table
+            || (node.style.item_is_replaced
+                && !matches!(tag, "input" | "textarea" | "select" | "button"));
+        if keeps_intrinsic_height
+            && node.style.position == Position::Absolute
+            && node.style.size.height.is_auto()
+            && !node.style.inset.top.is_auto()
+            && !node.style.inset.bottom.is_auto()
+        {
+            node.style.inset.bottom = LengthPercentageAuto::AUTO;
         }
         let parent_index = if node.fixed {
             node.frame_root.unwrap_or(r.parent as usize)
@@ -1562,11 +1912,15 @@ unsafe fn nodes_from_ffi<'a>(
             && (!node.style.inset.left.is_auto()
                 || !node.style.inset.right.is_auto()
                 || !node.style.inset.top.is_auto()
-                || !node.style.inset.bottom.is_auto())
+                || !node.style.inset.bottom.is_auto()
+                || has_percent_size)
         {
             let mut cb = r.parent as usize;
             while cb != 0 && !nodes[cb].positioned && nodes[cb].kind != 4 {
                 cb = nodes[cb].parent.unwrap_or(0);
+            }
+            if cb == 0 {
+                node.icb_absolute = true;
             }
             cb
         } else {
@@ -1637,6 +1991,7 @@ struct TextBox {
     intrinsic_width: f32,
     intrinsic_height: f32,
     align: Alignment,
+    scale: f32,
     source_parts: Vec<(String, String)>,
 }
 #[derive(Clone, Copy)]
@@ -1658,6 +2013,8 @@ struct Item {
     text: Option<usize>,
     text_sources: Vec<usize>,
     anonymous: bool,
+    contain_block: bool,
+    clear_side: ClearSide,
     children: Vec<usize>,
 }
 struct Scene<'a> {
@@ -1667,6 +2024,7 @@ struct Scene<'a> {
     texts: Vec<TextBox>,
     items: Vec<Item>,
     fixed: Vec<usize>,
+    icb: Vec<usize>,
     split_inline: Vec<bool>,
     paint_areas: Vec<Option<Rect>>,
 }
@@ -1680,6 +2038,7 @@ impl<'a> Scene<'a> {
             texts: Vec::new(),
             items: Vec::new(),
             fixed: Vec::new(),
+            icb: Vec::new(),
             split_inline: vec![false; len],
             paint_areas: vec![None; len],
         }
@@ -1721,8 +2080,13 @@ impl<'a> Scene<'a> {
         // Collapse normal whitespace while walking, so explicit <br> and
         // preformatted newlines survive Parley's whitespace processing.
         builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
-        let mut source_parts = Vec::new();
-        let mut pending_space = false;
+        enum Piece {
+            Space { node: usize },
+            Text { node: usize, content: String },
+            Br { node: usize },
+        }
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut pending_space: Option<usize> = None;
         let mut line_start = true;
         let mut stack: Vec<usize> = indices.iter().rev().copied().collect();
         if indices.is_empty() {
@@ -1731,80 +2095,132 @@ impl<'a> Scene<'a> {
         while let Some(i) = stack.pop() {
             let n = &self.nodes[i];
             let t = &n.visual.text;
-            if n.tag == "br" {
-                builder.push_text("\n");
-                source_parts.push(("\n".into(), String::new()));
-                pending_space = false;
+            if n.tag == "br" && !n.foreign {
+                pieces.push(Piece::Br { node: i });
+                pending_space = None;
                 line_start = true;
                 continue;
             }
             if !n.text.is_empty() && n.kind != 2 {
-                let props = [
-                    StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(&t.family))),
-                    StyleProperty::FontSize(t.size),
-                    StyleProperty::FontWeight(FontWeight::new(t.weight)),
-                    StyleProperty::FontStyle(t.font_style()),
-                    StyleProperty::Brush(Rgb(
-                        t.color[0],
-                        t.color[1],
-                        t.color[2],
-                        if n.visual.visible {
-                            (t.color[3] as f32
-                                * (n.visual.opacity
-                                    / self.nodes[source].visual.opacity.max(0.00001)))
-                            .clamp(0.0, 255.0)
-                            .round() as u8
-                        } else {
-                            0
-                        },
-                        if n.text_background.is_some() {
-                            i as u32 + 1
-                        } else {
-                            0
-                        },
-                    )),
-                    StyleProperty::LineHeight(self.line_heights[i]),
-                    StyleProperty::LetterSpacing(t.spacing),
-                    StyleProperty::Underline(t.underline),
-                    StyleProperty::Strikethrough(t.strike),
-                    StyleProperty::OverflowWrap(t.overflow_wrap),
-                    StyleProperty::WordBreak(t.word_break),
-                ];
-                builder.push_style_modification_span(&props);
                 let mut content = String::new();
                 if matches!(t.whitespace.as_str(), "pre" | "pre-wrap" | "break-spaces") {
                     content.push_str(n.text);
-                    pending_space = false;
+                    pending_space = None;
                     line_start = n.text.ends_with('\n');
                 } else {
                     for c in n.text.chars() {
                         if c == '\n' && t.whitespace == "pre-line" {
                             content.push('\n');
-                            pending_space = false;
+                            pending_space = None;
                             line_start = true;
                         } else if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000c}') {
-                            pending_space = true;
-                        } else {
-                            if pending_space && !line_start {
-                                content.push(' ');
+                            if pending_space.is_none() {
+                                pending_space = Some(i);
                             }
-                            pending_space = false;
+                        } else {
+                            if let Some(space_node) = pending_space.take() {
+                                if !line_start {
+                                    if content.is_empty() && space_node != i {
+                                        pieces.push(Piece::Space { node: space_node });
+                                    } else {
+                                        content.push(' ');
+                                    }
+                                }
+                            }
                             content.push(c);
                             line_start = false;
                         }
                     }
                 }
-                let content = match t.transform.as_str() {
-                    "uppercase" => content.to_uppercase(),
-                    "lowercase" => content.to_lowercase(),
-                    _ => content,
-                };
-                builder.push_text(&content);
-                source_parts.push((content, n.href.to_string()));
-                builder.pop_style_span();
+                if !content.is_empty() {
+                    let content = match t.transform.as_str() {
+                        "uppercase" => content.to_uppercase(),
+                        "lowercase" => content.to_lowercase(),
+                        _ => content,
+                    };
+                    pieces.push(Piece::Text { node: i, content });
+                }
             }
             if i != source || !indices.is_empty() {
                 stack.extend(n.children.iter().rev());
+            }
+        }
+        let mut source_parts = Vec::new();
+        for (idx, piece) in pieces.iter().enumerate() {
+            match piece {
+                Piece::Space { node } => {
+                    let n = &self.nodes[*node];
+                    let t = &n.visual.text;
+                    let props = [
+                        StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(&t.family))),
+                        StyleProperty::FontSize(t.size),
+                        StyleProperty::FontWeight(FontWeight::new(t.weight)),
+                        StyleProperty::FontStyle(t.font_style()),
+                        StyleProperty::Brush(Rgb(t.color[0], t.color[1], t.color[2], 0, 0)),
+                        StyleProperty::LineHeight(self.line_heights[*node]),
+                        StyleProperty::LetterSpacing(t.spacing),
+                        StyleProperty::OverflowWrap(t.overflow_wrap),
+                        StyleProperty::WordBreak(t.word_break),
+                    ];
+                    builder.push_style_modification_span(&props);
+                    builder.push_text(" ");
+                    source_parts.push((" ".into(), n.href.to_string()));
+                    builder.pop_style_span();
+                }
+                Piece::Br { node } => {
+                    let n = &self.nodes[*node];
+                    let t = &n.visual.text;
+                    let props = [
+                        StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(&t.family))),
+                        StyleProperty::FontSize(t.size),
+                        StyleProperty::FontWeight(FontWeight::new(t.weight)),
+                        StyleProperty::FontStyle(t.font_style()),
+                        StyleProperty::Brush(Rgb(0, 0, 0, 0, *node as u32 + 1)),
+                        StyleProperty::LineHeight(self.line_heights[*node]),
+                    ];
+                    builder.push_style_modification_span(&props);
+                    builder.push_text("\u{200B}");
+                    builder.pop_style_span();
+                    if idx + 1 < pieces.len() {
+                        builder.push_text("\n");
+                        source_parts.push(("\n".into(), String::new()));
+                    }
+                }
+                Piece::Text { node, content } => {
+                    let n = &self.nodes[*node];
+                    let t = &n.visual.text;
+                    let props = [
+                        StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(&t.family))),
+                        StyleProperty::FontSize(t.size),
+                        StyleProperty::FontWeight(FontWeight::new(t.weight)),
+                        StyleProperty::FontStyle(t.font_style()),
+                        StyleProperty::Brush(Rgb(
+                            t.color[0],
+                            t.color[1],
+                            t.color[2],
+                            if n.visual.visible {
+                                (t.color[3] as f32
+                                    * (n.visual.opacity
+                                        / self.nodes[source].visual.opacity.max(0.00001)))
+                                .clamp(0.0, 255.0)
+                                .round() as u8
+                            } else {
+                                0
+                            },
+                            *node as u32 + 1,
+                        )),
+                        StyleProperty::LineHeight(self.line_heights[*node]),
+                        StyleProperty::LetterSpacing(t.spacing),
+                        StyleProperty::Underline(t.underline),
+                        StyleProperty::Strikethrough(t.strike),
+                        StyleProperty::OverflowWrap(t.overflow_wrap),
+                        StyleProperty::WordBreak(t.word_break),
+                    ];
+                    builder.push_style_modification_span(&props);
+                    builder.push_text(content);
+                    source_parts.push((content.clone(), n.href.to_string()));
+                    builder.pop_style_span();
+                }
             }
         }
         let (layout, _) = builder.build();
@@ -1819,7 +2235,8 @@ impl<'a> Scene<'a> {
             let (mut measured, _) = measure.build();
             measured.break_all_lines(None);
             measured.width() / scale
-        };
+        }
+        .max(self.nodes[source].control_width);
         let index = self.texts.len();
         let control_rows = if self.nodes[source].foreign {
             0.0
@@ -1840,11 +2257,14 @@ impl<'a> Scene<'a> {
         self.texts.push(TextBox {
             source_parts,
             layout,
-            nowrap: self.nodes[source].tag == "input" || self.nodes[source].menu_select
+            nowrap: self.nodes[source].tag == "input"
+                || self.nodes[source].menu_select
+                || base.text_wrap_nowrap
                 || matches!(base.whitespace.as_str(), "nowrap" | "pre"),
             intrinsic_width,
             intrinsic_height: control_rows * line_height,
             align: base.align,
+            scale,
         });
         index
     }
@@ -1933,6 +2353,165 @@ impl<'a> Scene<'a> {
         }
         x
     }
+    fn flow_relative_inset(&self, source: usize, ancestor: usize, basis_w: f32, basis_h: f32) -> (f32, f32) {
+        if source == ancestor {
+            return (0.0, 0.0);
+        }
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        let mut parent = self.nodes[source].parent;
+        while let Some(i) = parent.filter(|i| *i != ancestor) {
+            if self.split_inline[i]
+                && self.nodes[i].positioned
+                && self.nodes[i].style.position == Position::Relative
+            {
+                let inset = &self.nodes[i].style.inset;
+                if !inset.left.is_auto() {
+                    dx += inset.left.resolve_or_zero(Some(basis_w), |h, b| self.calculations.resolve(h, b));
+                } else if !inset.right.is_auto() {
+                    dx -= inset.right.resolve_or_zero(Some(basis_w), |h, b| self.calculations.resolve(h, b));
+                }
+                if !inset.top.is_auto() {
+                    dy += inset.top.resolve_or_zero(Some(basis_h), |h, b| self.calculations.resolve(h, b));
+                } else if !inset.bottom.is_auto() {
+                    dy -= inset.bottom.resolve_or_zero(Some(basis_h), |h, b| self.calculations.resolve(h, b));
+                }
+            }
+            parent = self.nodes[i].parent;
+        }
+        (dx, dy)
+    }
+    fn is_whitespace_only_inline(&self, indices: &[usize]) -> bool {
+        let mut stack: Vec<usize> = indices.to_vec();
+        while let Some(i) = stack.pop() {
+            let n = &self.nodes[i];
+            if !n.foreign && n.tag == "br" {
+                return false;
+            }
+            if n.kind == 1 && !n.text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{000c}')) {
+                return false;
+            }
+            if n.kind == 0 && !n.text.is_empty() {
+                return false;
+            }
+            stack.extend_from_slice(&n.children);
+        }
+        true
+    }
+    fn flush_inline_run(
+        &mut self,
+        renderer: &mut Renderer,
+        parent: usize,
+        run: &[usize],
+        mut clear_side: ClearSide,
+        scale: f32,
+        depth: usize,
+        out_children: &mut Vec<usize>,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        if !run.iter().any(|c| self.nodes[*c].atomic_inline) {
+            let anon = self.anonymous(renderer, parent, run, scale);
+            self.items[anon].clear_side = clear_side;
+            out_children.push(anon);
+            return;
+        }
+        // Split into lines at top-level <br> so lines containing atomic inline
+        // boxes (inline-block/inline-flex/inline-grid) lay out horizontally while
+        // surrounding pure-inline lines stay combined in Parley text boxes.
+        let mut segments: Vec<(Vec<usize>, Option<usize>)> = Vec::new();
+        let mut cur = Vec::new();
+        for &c in run {
+            if !self.nodes[c].foreign && self.nodes[c].tag == "br" {
+                segments.push((std::mem::take(&mut cur), Some(c)));
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            segments.push((cur, None));
+        }
+        let mut pure_buf: Vec<usize> = Vec::new();
+        let emit_pure = |this: &mut Self,
+                         renderer: &mut Renderer,
+                         buf: &mut Vec<usize>,
+                         clr: &mut ClearSide,
+                         out: &mut Vec<usize>| {
+            if !buf.is_empty() {
+                let anon = this.anonymous(renderer, parent, buf, scale);
+                this.items[anon].clear_side = *clr;
+                *clr = ClearSide::None;
+                out.push(anon);
+                buf.clear();
+            }
+        };
+        for (seg, br) in segments {
+            if seg.iter().any(|c| self.nodes[*c].atomic_inline) {
+                emit_pure(self, renderer, &mut pure_buf, &mut clear_side, out_children);
+                let mut row_children = Vec::new();
+                let mut text_run = Vec::new();
+                for c in seg {
+                    if self.nodes[c].atomic_inline {
+                        if !text_run.is_empty() {
+                            if !(row_children.is_empty() && self.is_whitespace_only_inline(&text_run)) {
+                                row_children.push(self.anonymous(renderer, parent, &text_run, scale));
+                            }
+                            text_run.clear();
+                        }
+                        let child = self.build(renderer, c, scale, depth + 1);
+                        // Inline-level auto horizontal margins compute to 0 (CSS 2.1 §10.3.9).
+                        if self.items[child].style.margin.left.is_auto() {
+                            self.items[child].style.margin.left = LengthPercentageAuto::length(0.0);
+                        }
+                        if self.items[child].style.margin.right.is_auto() {
+                            self.items[child].style.margin.right = LengthPercentageAuto::length(0.0);
+                        }
+                        row_children.push(child);
+                    } else {
+                        text_run.push(c);
+                    }
+                }
+                if !text_run.is_empty() && !self.is_whitespace_only_inline(&text_run) {
+                    row_children.push(self.anonymous(renderer, parent, &text_run, scale));
+                }
+                let row_idx = self.items.len();
+                self.items.push(Item {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        align_items: Some("flex-start".parse().unwrap()),
+                        ..Default::default()
+                    },
+                    source: parent,
+                    anonymous: true,
+                    clear_side,
+                    children: row_children,
+                    ..Default::default()
+                });
+                clear_side = ClearSide::None;
+                out_children.push(row_idx);
+                if let Some(br_node) = br {
+                    // The <br> ends the inline-block row; if it also clears floats,
+                    // carry clearance to the following line.
+                    if self.nodes[br_node].clear_side != ClearSide::None {
+                        clear_side = self.nodes[br_node].clear_side;
+                    }
+                }
+            } else {
+                pure_buf.extend(seg);
+                if let Some(br_node) = br {
+                    pure_buf.push(br_node);
+                    if self.nodes[br_node].clear_side != ClearSide::None {
+                        emit_pure(self, renderer, &mut pure_buf, &mut clear_side, out_children);
+                        clear_side = self.nodes[br_node].clear_side;
+                    }
+                }
+            }
+        }
+        emit_pure(self, renderer, &mut pure_buf, &mut clear_side, out_children);
+    }
     fn build(&mut self, renderer: &mut Renderer, i: usize, scale: f32, depth: usize) -> usize {
         // DOM snapshot already enforces depth <=256.
         assert!(depth <= 256);
@@ -1941,10 +2520,16 @@ impl<'a> Scene<'a> {
         let mut item = Item {
             source: i,
             style: n.style.clone(),
+            contain_block: n.contain_block,
             ..Default::default()
         };
         let inline_context = item.style.display == Display::Block;
-        let only_inline = children.iter().all(|c| self.nodes[*c].inline) && !children.is_empty();
+        let only_inline = children.iter().all(|c| {
+            self.nodes[*c].inline
+                && self.nodes[*c].style.position != Position::Absolute
+                && !self.nodes[*c].fixed
+                && self.nodes[*c].float_side == FloatSide::None
+        }) && !children.is_empty();
         if matches!(n.kind, 2 | 3) {
             // SVG and raster images are replaced boxes with no layout children.
         } else if n.kind == 1
@@ -1955,31 +2540,107 @@ impl<'a> Scene<'a> {
             item.text = Some(self.text_box(renderer, i, &children, scale));
             item.text_sources = children;
         } else {
-            let mut run = Vec::new();
+            let mut run: Vec<usize> = Vec::new();
+            let mut text_item_run: Vec<usize> = Vec::new();
+            let mut pending_clear = ClearSide::None;
             for c in children {
-                if inline_context && self.nodes[c].inline {
-                    if run.first().is_some_and(|first| {
-                        self.flow_translate(*first, i) != self.flow_translate(c, i)
-                    }) {
-                        item.children.push(self.anonymous(renderer, i, &run, scale));
-                        run.clear();
-                    }
-                    run.push(c);
+                let (is_inline_level, c_atomic, c_is_text, br_clear) = {
+                    let cn = &self.nodes[c];
+                    let inline_level = inline_context
+                        && (cn.inline || cn.atomic_inline)
+                        && cn.style.position != Position::Absolute
+                        && !cn.fixed
+                        && cn.float_side == FloatSide::None;
+                    let clr = if !cn.foreign && cn.tag == "br" {
+                        cn.clear_side
+                    } else {
+                        ClearSide::None
+                    };
+                    (inline_level, cn.atomic_inline, cn.kind == 1, clr)
+                };
+                if !inline_context && c_is_text {
+                    text_item_run.push(c);
                     continue;
                 }
-                if !run.is_empty() {
-                    item.children.push(self.anonymous(renderer, i, &run, scale));
+                if !text_item_run.is_empty() {
+                    item.children
+                        .push(self.anonymous(renderer, i, &text_item_run, scale));
+                    text_item_run.clear();
+                }
+                if is_inline_level {
+                    if run.first().is_some_and(|first| {
+                        !c_atomic
+                            && !self.nodes[*first].atomic_inline
+                            && self.flow_translate(*first, i) != self.flow_translate(c, i)
+                    }) {
+                        self.flush_inline_run(
+                            renderer,
+                            i,
+                            &run,
+                            pending_clear,
+                            scale,
+                            depth,
+                            &mut item.children,
+                        );
+                        run.clear();
+                        pending_clear = ClearSide::None;
+                    }
+                    run.push(c);
+                    if br_clear != ClearSide::None {
+                        self.flush_inline_run(
+                            renderer,
+                            i,
+                            &run,
+                            pending_clear,
+                            scale,
+                            depth,
+                            &mut item.children,
+                        );
+                        run.clear();
+                        pending_clear = br_clear;
+                    }
+                    continue;
+                }
+                if !text_item_run.is_empty() {
+                item.children
+                    .push(self.anonymous(renderer, i, &text_item_run, scale));
+            }
+            if !run.is_empty() {
+                    self.flush_inline_run(
+                        renderer,
+                        i,
+                        &run,
+                        pending_clear,
+                        scale,
+                        depth,
+                        &mut item.children,
+                    );
                     run.clear();
+                    pending_clear = ClearSide::None;
                 }
                 let child = self.build(renderer, c, scale, depth + 1);
                 if self.nodes[c].fixed {
                     self.fixed.push(child);
+                } else if self.nodes[c].icb_absolute {
+                    self.icb.push(child);
                 } else {
                     item.children.push(child);
                 }
             }
+            if !text_item_run.is_empty() {
+                item.children
+                    .push(self.anonymous(renderer, i, &text_item_run, scale));
+            }
             if !run.is_empty() {
-                item.children.push(self.anonymous(renderer, i, &run, scale));
+                self.flush_inline_run(
+                    renderer,
+                    i,
+                    &run,
+                    pending_clear,
+                    scale,
+                    depth,
+                    &mut item.children,
+                );
             }
             // A synthetic root stretches to the viewport but keeps content
             // height automatic, so full-page captures include overflowing flow.
@@ -1990,6 +2651,300 @@ impl<'a> Scene<'a> {
         let index = self.items.len();
         self.items.push(item);
         index
+    }
+    fn layout_floats(&mut self, item_idx: usize, parent_is_flex_or_grid: bool) -> f32 {
+        let old_height = self.items[item_idx].layout.size.height;
+        let is_flex_or_grid = matches!(
+            self.items[item_idx].style.display,
+            Display::Flex | Display::Grid
+        );
+        let child_ids: Vec<usize> = self.items[item_idx].children.clone();
+        let mut child_deltas = Vec::with_capacity(child_ids.len());
+        let mut any_child_delta = false;
+        for &c in &child_ids {
+            let d = self.layout_floats(c, is_flex_or_grid);
+            if d.abs() > 0.001 {
+                any_child_delta = true;
+            }
+            child_deltas.push(d);
+        }
+        let is_block = matches!(
+            self.items[item_idx].style.display,
+            Display::Block | Display::FlowRoot
+        );
+        let has_float = is_block
+            && child_ids.iter().any(|&c| {
+                let it = &self.items[c];
+                !it.anonymous
+                    && it.style.display != Display::None
+                    && it.style.position != Position::Absolute
+                    && self.nodes[it.source].float_side != FloatSide::None
+            });
+        if has_float {
+            #[derive(Clone, Copy)]
+            struct PlacedFloat {
+                side: FloatSide,
+                left: f32,
+                right: f32,
+                top: f32,
+                bottom: f32,
+            }
+            let l = self.items[item_idx].layout;
+            let source = self.items[item_idx].source;
+            let node = &self.nodes[source];
+            let pad_left = l.border.left + l.padding.left;
+            let pad_top = l.border.top + l.padding.top;
+            let pad_right = l.border.right + l.padding.right;
+            let pad_bottom = l.border.bottom + l.padding.bottom;
+            let content_w = (l.size.width - pad_left - pad_right).max(0.0);
+            let content_h_est = (l.size.height - pad_top - pad_bottom).max(0.0);
+            let style = self.items[item_idx].style.clone();
+            let is_bfc = style.overflow.x != Overflow::Visible
+                || style.overflow.y != Overflow::Visible
+                || style.display == Display::FlowRoot
+                || node.atomic_inline
+                || node.float_side != FloatSide::None
+                || style.position == Position::Absolute
+                || parent_is_flex_or_grid
+                || node.tag == "html";
+
+            let mut floats: Vec<PlacedFloat> = Vec::new();
+            let mut flow_y: f32 = 0.0;
+            let mut float_base_y: f32 = 0.0;
+            let mut prev_margin_bottom: f32 = 0.0;
+            let mut has_prev_block = false;
+            let mut last_float_top: f32 = 0.0;
+
+            let clear_bottom = |clear: ClearSide, floats: &[PlacedFloat]| -> f32 {
+                floats
+                    .iter()
+                    .filter(|f| {
+                        (clear == ClearSide::Both)
+                            || (clear == ClearSide::Left && f.side == FloatSide::Left)
+                            || (clear == ClearSide::Right && f.side == FloatSide::Right)
+                    })
+                    .map(|f| f.bottom)
+                    .fold(0.0_f32, f32::max)
+            };
+
+            for &c in &child_ids {
+                let c_style = self.items[c].style.clone();
+                if c_style.display == Display::None || c_style.position == Position::Absolute {
+                    continue;
+                }
+                let c_anon = self.items[c].anonymous;
+                let c_src = self.items[c].source;
+                let float_side = if c_anon {
+                    FloatSide::None
+                } else {
+                    self.nodes[c_src].float_side
+                };
+                let clear_side = if c_anon {
+                    self.items[c].clear_side
+                } else {
+                    self.nodes[c_src].clear_side
+                };
+                let mt = c_style
+                    .margin
+                    .top
+                    .resolve_or_zero(Some(content_w), |h, b| self.calculations.resolve(h, b));
+                let mr = c_style
+                    .margin
+                    .right
+                    .resolve_or_zero(Some(content_w), |h, b| self.calculations.resolve(h, b));
+                let mb = c_style
+                    .margin
+                    .bottom
+                    .resolve_or_zero(Some(content_w), |h, b| self.calculations.resolve(h, b));
+                let ml = c_style
+                    .margin
+                    .left
+                    .resolve_or_zero(Some(content_w), |h, b| self.calculations.resolve(h, b));
+                let bw = self.items[c].layout.size.width;
+                let bh = self.items[c].layout.size.height;
+                if c_anon
+                    && self.items[c].text.is_some()
+                    && bh == 0.0
+                    && clear_side == ClearSide::None
+                {
+                    continue;
+                }
+
+                if float_side != FloatSide::None {
+                    let mw = bw + ml + mr;
+                    let mh = bh + mt + mb;
+                    let mut y = float_base_y
+                        .max(last_float_top)
+                        .max(clear_bottom(clear_side, &floats));
+                    let x_margin = loop {
+                        let mut left_edge = 0.0_f32;
+                        let mut right_edge = content_w;
+                        let mut any_overlap = false;
+                        let mut next_y = f32::INFINITY;
+                        for f in &floats {
+                            let overlaps = f.bottom > y
+                                && if mh > 0.0 {
+                                    f.top < y + mh
+                                } else {
+                                    f.top <= y
+                                };
+                            if overlaps {
+                                any_overlap = true;
+                                if f.side == FloatSide::Left {
+                                    left_edge = left_edge.max(f.right);
+                                } else {
+                                    right_edge = right_edge.min(f.left);
+                                }
+                                if f.bottom > y {
+                                    next_y = next_y.min(f.bottom);
+                                }
+                            }
+                        }
+                        if !any_overlap || (right_edge - left_edge + 0.01 >= mw) {
+                            break if float_side == FloatSide::Left {
+                                left_edge
+                            } else {
+                                right_edge - mw
+                            };
+                        }
+                        if !next_y.is_finite() {
+                            break if float_side == FloatSide::Left {
+                                0.0
+                            } else {
+                                content_w - mw
+                            };
+                        }
+                        y = next_y;
+                    };
+                    let (rel_x, rel_y) =
+                        self.flow_relative_inset(c_src, source, content_w, content_h_est);
+                    self.items[c].layout.location.x = pad_left + x_margin + ml + rel_x;
+                    self.items[c].layout.location.y = pad_top + y + mt + rel_y;
+                    last_float_top = last_float_top.max(y);
+                    floats.push(PlacedFloat {
+                        side: float_side,
+                        left: x_margin,
+                        right: x_margin + mw,
+                        top: y,
+                        bottom: y + mh,
+                    });
+                } else {
+                    let collapsed = if has_prev_block {
+                        if prev_margin_bottom >= 0.0 && mt >= 0.0 {
+                            prev_margin_bottom.max(mt)
+                        } else if prev_margin_bottom <= 0.0 && mt <= 0.0 {
+                            prev_margin_bottom.min(mt)
+                        } else {
+                            prev_margin_bottom + mt
+                        }
+                    } else {
+                        mt
+                    };
+                    let mut y = flow_y + collapsed;
+                    if clear_side != ClearSide::None {
+                        let cy = clear_bottom(clear_side, &floats);
+                        if cy > y {
+                            y = cy;
+                        }
+                    }
+                    self.items[c].layout.location.y = pad_top + y;
+                    flow_y = y + bh;
+                    prev_margin_bottom = mb;
+                    has_prev_block = true;
+                    // Floats appearing right after inline text share its line;
+                    // floats after a block start below the block's margin box.
+                    if c_anon && self.items[c].text.is_some() {
+                        float_base_y = y;
+                    } else {
+                        float_base_y = flow_y + prev_margin_bottom;
+                    }
+                }
+            }
+
+            let normal_bottom = flow_y
+                + if is_bfc || pad_bottom > 0.0 {
+                    prev_margin_bottom
+                } else {
+                    0.0
+                };
+            let float_bottom = if is_bfc {
+                floats.iter().map(|f| f.bottom).fold(0.0_f32, f32::max)
+            } else {
+                0.0
+            };
+            let new_content_h = normal_bottom.max(float_bottom);
+            if style.size.height.is_auto() {
+                let mut new_h = pad_top + new_content_h + pad_bottom;
+                if let Some(min_h) = style
+                    .min_size
+                    .height
+                    .maybe_resolve(None, |h, b| self.calculations.resolve(h, b))
+                {
+                    let min_outer = if style.box_sizing == BoxSizing::BorderBox {
+                        min_h
+                    } else {
+                        min_h + pad_top + pad_bottom
+                    };
+                    new_h = new_h.max(min_outer);
+                }
+                if let Some(max_h) = style
+                    .max_size
+                    .height
+                    .maybe_resolve(None, |h, b| self.calculations.resolve(h, b))
+                {
+                    let max_outer = if style.box_sizing == BoxSizing::BorderBox {
+                        max_h
+                    } else {
+                        max_h + pad_top + pad_bottom
+                    };
+                    new_h = new_h.min(max_outer);
+                }
+                self.items[item_idx].layout.size.height = new_h;
+                self.items[item_idx].layout.scrollable_overflow_rect.bottom =
+                    new_content_h + l.padding.top + l.padding.bottom;
+            }
+        } else if any_child_delta {
+            if is_block {
+                let mut cum_dy = 0.0_f32;
+                for (&c, &d) in child_ids.iter().zip(&child_deltas) {
+                    if self.items[c].style.display == Display::None
+                        || self.items[c].style.position == Position::Absolute
+                    {
+                        continue;
+                    }
+                    self.items[c].layout.location.y += cum_dy;
+                    cum_dy += d;
+                }
+                if self.items[item_idx].style.size.height.is_auto() {
+                    self.items[item_idx].layout.size.height =
+                        (self.items[item_idx].layout.size.height + cum_dy).max(0.0);
+                    self.items[item_idx].layout.scrollable_overflow_rect.bottom =
+                        (self.items[item_idx].layout.scrollable_overflow_rect.bottom + cum_dy)
+                            .max(0.0);
+                }
+            } else if self.items[item_idx].style.display == Display::Flex
+                && matches!(
+                    self.items[item_idx].style.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                )
+                && self.items[item_idx].style.size.height.is_auto()
+            {
+                let l = self.items[item_idx].layout;
+                let pad_bottom = l.border.bottom + l.padding.bottom;
+                let mut max_bottom = l.border.top + l.padding.top;
+                for &c in &child_ids {
+                    if self.items[c].style.display == Display::None
+                        || self.items[c].style.position == Position::Absolute
+                    {
+                        continue;
+                    }
+                    let cl = self.items[c].layout;
+                    max_bottom = max_bottom.max(cl.location.y + cl.size.height + cl.margin.bottom);
+                }
+                self.items[item_idx].layout.size.height = max_bottom + pad_bottom;
+            }
+        }
+        self.items[item_idx].layout.size.height - old_height
     }
     fn compute(
         &mut self,
@@ -2009,6 +2964,33 @@ impl<'a> Scene<'a> {
             }
         }).collect();
         let root = self.build(renderer, 0, scale, 0);
+        if !self.icb.is_empty() {
+            // Absolutely positioned boxes with no positioned ancestor resolve
+            // insets and percentages against the initial containing block (viewport)
+            // while still scrolling with the document.
+            let index = self.items.len();
+            self.items.push(Item {
+                style: Style {
+                    display: Display::Block,
+                    position: Position::Absolute,
+                    size: Size {
+                        width: Dimension::length(viewport.width),
+                        height: Dimension::length(viewport.height),
+                    },
+                    inset: taffy::geometry::Rect {
+                        left: LengthPercentageAuto::length(0.0),
+                        top: LengthPercentageAuto::length(0.0),
+                        right: LengthPercentageAuto::AUTO,
+                        bottom: LengthPercentageAuto::AUTO,
+                    },
+                    ..Default::default()
+                },
+                anonymous: true,
+                children: std::mem::take(&mut self.icb),
+                ..Default::default()
+            });
+            self.items[root].children.push(index);
+        }
         if !self.fixed.is_empty() {
             // Fixed descendants use the viewport as their containing block,
             // even when the document is taller than the viewport.
@@ -2047,13 +3029,18 @@ impl<'a> Scene<'a> {
             viewport,
             scale,
         );
+        if self.nodes.iter().any(|n| n.float_side != FloatSide::None) {
+            self.layout_floats(root, false);
+        }
         let mut max_bottom = self.items[root].layout.size.height;
         let mut stack = vec![(root, 0.0, 0.0)];
         while let Some((i, px, py)) = stack.pop() {
             let item = &self.items[i];
             let x = px + item.layout.location.x;
             let y = py + item.layout.location.y;
-            max_bottom = max_bottom.max(y + item.layout.size.height);
+            if !(item.anonymous && item.source == 0) {
+                max_bottom = max_bottom.max(y + item.layout.size.height);
+            }
             // A child document scrolls inside its owner; its overflowing flow
             // cannot enlarge the outer document's full-page capture.
             if self.nodes[item.source].kind == 4 {
@@ -2591,7 +3578,7 @@ pub struct SceneRect {
 }
 
 impl Scene<'_> {
-    fn rects(&self, root: usize, out: &mut [SceneRect]) {
+    fn rects(&mut self, root: usize, out: &mut [SceneRect]) {
         let mut stack = vec![(
             root,
             0.0_f32,
@@ -2599,29 +3586,38 @@ impl Scene<'_> {
             false,
             None::<(f32, f32)>,
             None::<(f32, f32)>,
+            None::<usize>,
         )];
         let mut doc_scroll_w = self.items[root].layout.size.width;
         let mut doc_scroll_h = self.items[root].layout.size.height;
+        let mut scroll_edges: Vec<(usize, usize)> = Vec::new();
         let mut order = 0;
-        while let Some((i, px, py, fixed, clip_x, clip_y)) = stack.pop() {
-            let item = &self.items[i];
-            let node = &self.nodes[item.source];
-            if node.style.display == Display::None {
+        while let Some((i, px, py, fixed, clip_x, clip_y, parent_src)) = stack.pop() {
+            let item_source = self.items[i].source;
+            let item_anon = self.items[i].anonymous;
+            let item_text = self.items[i].text;
+            let l = self.items[i].layout;
+            if self.nodes[item_source].style.display == Display::None {
                 continue;
             }
-            let l = &item.layout;
-            let (px, py) = if node.fixed && !item.anonymous {
+            let node_fixed = self.nodes[item_source].fixed;
+            let node_box_sizing = self.nodes[item_source].style.box_sizing;
+            let node_overflow = self.nodes[item_source].style.overflow;
+            let (px, py) = if node_fixed && !item_anon {
                 (0.0, 0.0)
             } else {
                 (px, py)
             };
-            let fixed = fixed || node.fixed;
+            let fixed = fixed || node_fixed;
             let x = px + l.location.x;
             let y = py + l.location.y;
-            if !item.anonymous {
+            if !item_anon {
+                if let Some(ps) = parent_src {
+                    scroll_edges.push((item_source, ps));
+                }
                 let client_width = (l.size.width - l.border.left - l.border.right).max(0.0);
                 let client_height = (l.size.height - l.border.top - l.border.bottom).max(0.0);
-                if !fixed && item.source != 0 {
+                if !fixed && item_source != 0 {
                     let mut right = x + l.size.width;
                     let mut bottom = y + l.size.height;
                     if let Some((cl, cr)) = clip_x {
@@ -2635,7 +3631,7 @@ impl Scene<'_> {
                         doc_scroll_h = doc_scroll_h.max(bottom);
                     }
                 }
-                out[item.source] = SceneRect {
+                out[item_source] = SceneRect {
                     x,
                     y,
                     width: l.size.width,
@@ -2647,7 +3643,7 @@ impl Scene<'_> {
                     scroll_height: l.scrollable_overflow_rect.bottom.max(client_height),
                     client_left: l.border.left,
                     client_top: l.border.top,
-                    css_width: if node.style.box_sizing == BoxSizing::BorderBox {
+                    css_width: if node_box_sizing == BoxSizing::BorderBox {
                         l.size.width
                     } else {
                         (l.size.width
@@ -2657,7 +3653,7 @@ impl Scene<'_> {
                             - l.padding.right)
                             .max(0.0)
                     },
-                    css_height: if node.style.box_sizing == BoxSizing::BorderBox {
+                    css_height: if node_box_sizing == BoxSizing::BorderBox {
                         l.size.height
                     } else {
                         (l.size.height
@@ -2669,13 +3665,13 @@ impl Scene<'_> {
                     },
                     flags: 1
                         | if fixed { 2 } else { 0 }
-                        | if node.fixed { 16 } else { 0 }
-                        | if node.style.overflow.x != Overflow::Visible {
+                        | if node_fixed { 16 } else { 0 }
+                        | if node_overflow.x != Overflow::Visible {
                             4
                         } else {
                             0
                         }
-                        | if node.style.overflow.y != Overflow::Visible {
+                        | if node_overflow.y != Overflow::Visible {
                             8
                         } else {
                             0
@@ -2690,35 +3686,114 @@ impl Scene<'_> {
                 };
                 order += 1;
             }
-            // Inline descendants share the shaped text box until range geometry
-            // is exported by Parley; they must never regain synthetic positions.
-            if item.text.is_some() {
-                let rect = SceneRect {
-                    x,
-                    y,
-                    width: l.size.width,
-                    height: l.size.height,
-                    flags: 1 | if fixed { 2 } else { 0 },
-                    order,
-                    ..Default::default()
-                };
-                let mut inline = item.text_sources.clone();
-                while let Some(source) = inline.pop() {
-                    // A contents wrapper stays boxless even inside shaped text, and
-                    // <br> has zero width so it doesn't intercept clicks on its parent block.
-                    if self.nodes[source].tag == "br" {
-                        out[source] = SceneRect {
-                            width: 0.0,
-                            ..rect
-                        };
-                    } else if !self.nodes[source].contents || self.nodes[source].kind != 0 {
-                        out[source] = rect;
+            if let Some(t) = item_text {
+                let cw = (l.size.width
+                    - l.padding.left
+                    - l.padding.right
+                    - l.border.left
+                    - l.border.right)
+                    .max(0.0);
+                let ox = x + l.padding.left + l.border.left;
+                let oy = y + l.padding.top + l.border.top;
+                let scale = self.texts[t].scale;
+                let text = &mut self.texts[t];
+                text.layout
+                    .break_all_lines(if text.nowrap { None } else { Some((cw + 0.01) * scale) });
+                text.layout.align(text.align, AlignmentOptions::default());
+                let text_w = text.layout.width() / scale;
+                let text_h = text.layout.height() / scale;
+                if !item_anon {
+                    out[item_source].scroll_width = out[item_source]
+                        .scroll_width
+                        .max(l.padding.left + text_w + l.padding.right);
+                    out[item_source].scroll_height = out[item_source]
+                        .scroll_height
+                        .max(l.padding.top + text_h + l.padding.bottom);
+                } else if let Some(ps) = parent_src {
+                    if out[ps].flags & 1 != 0 {
+                        let px0 = out[ps].x + out[ps].client_left;
+                        let py0 = out[ps].y + out[ps].client_top;
+                        out[ps].scroll_width = out[ps].scroll_width.max(ox + text_w - px0);
+                        out[ps].scroll_height = out[ps].scroll_height.max(oy + text_h - py0);
                     }
-                    inline.extend_from_slice(&self.nodes[source].children);
+                }
+                if !self.items[i].text_sources.is_empty() {
+                    let mut bounds: HashMap<usize, (f32, f32, f32, f32)> = HashMap::new();
+                    for line in self.texts[t].layout.lines() {
+                        let lm = line.metrics();
+                        let line_top = oy + lm.block_min_coord / scale;
+                        let line_bottom = oy + lm.block_max_coord / scale;
+                        for run in line.items() {
+                            let PositionedLayoutItem::GlyphRun(gr) = run else {
+                                continue;
+                            };
+                            let Some(src) = gr.style().brush.4.checked_sub(1) else {
+                                continue;
+                            };
+                            let src = src as usize;
+                            let gx = ox + gr.offset() / scale;
+                            let gw = if self.nodes[src].tag == "br" && !self.nodes[src].foreign {
+                                0.0
+                            } else {
+                                gr.advance() / scale
+                            };
+                            let (fl, ft, fr, fb) = (gx, line_top, gx + gw, line_bottom);
+                            let mut cur = Some(src);
+                            while let Some(id) = cur {
+                                if id == item_source {
+                                    break;
+                                }
+                                if !self.nodes[id].contents || self.nodes[id].kind != 0 {
+                                    bounds
+                                        .entry(id)
+                                        .and_modify(|b| {
+                                            b.0 = b.0.min(fl);
+                                            b.1 = b.1.min(ft);
+                                            b.2 = b.2.max(fr);
+                                            b.3 = b.3.max(fb);
+                                        })
+                                        .or_insert((fl, ft, fr, fb));
+                                }
+                                cur = self.nodes[id].parent;
+                            }
+                        }
+                    }
+                    let mut inline = self.items[i].text_sources.clone();
+                    while let Some(source) = inline.pop() {
+                        if !self.nodes[source].contents || self.nodes[source].kind != 0 {
+                            if let Some(&(bl, bt, br, bb)) = bounds.get(&source) {
+                                let w = if self.nodes[source].tag == "br" && !self.nodes[source].foreign {
+                                    0.0
+                                } else {
+                                    (br - bl).max(0.0)
+                                };
+                                out[source] = SceneRect {
+                                    x: bl,
+                                    y: bt,
+                                    width: w,
+                                    height: (bb - bt).max(0.0),
+                                    flags: 1 | if fixed { 2 } else { 0 },
+                                    order,
+                                    ..Default::default()
+                                };
+                            } else {
+                                out[source] = SceneRect {
+                                    x: ox,
+                                    y: oy,
+                                    width: 0.0,
+                                    height: 0.0,
+                                    flags: 1 | if fixed { 2 } else { 0 },
+                                    order,
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                        inline.extend_from_slice(&self.nodes[source].children);
+                    }
                 }
                 order += 1;
             }
-            let child_clip_x = if item.source != 0 && node.style.overflow.x != Overflow::Visible {
+            let child_clip_x = if item_source != 0 && node_overflow.x != Overflow::Visible {
                 let pl = x + l.border.left;
                 let pr = (x + l.size.width - l.border.right).max(pl);
                 Some(match clip_x {
@@ -2731,7 +3806,7 @@ impl Scene<'_> {
             } else {
                 clip_x
             };
-            let child_clip_y = if item.source != 0 && node.style.overflow.y != Overflow::Visible {
+            let child_clip_y = if item_source != 0 && node_overflow.y != Overflow::Visible {
                 let pt = y + l.border.top;
                 let pb = (y + l.size.height - l.border.bottom).max(pt);
                 Some(match clip_y {
@@ -2744,8 +3819,50 @@ impl Scene<'_> {
             } else {
                 clip_y
             };
-            for child in item.children.iter().copied().rev() {
-                stack.push((child, x, y, fixed, child_clip_x, child_clip_y));
+            let next_parent_src = if !item_anon {
+                Some(item_source)
+            } else {
+                parent_src
+            };
+            let children_rev: Vec<usize> = self.items[i].children.iter().copied().rev().collect();
+            for child in children_rev {
+                stack.push((
+                    child,
+                    x,
+                    y,
+                    fixed,
+                    child_clip_x,
+                    child_clip_y,
+                    next_parent_src,
+                ));
+            }
+        }
+        // Propagate overflowing extents bottom-up into ancestors whenever a child
+        // does not clip that axis (e.g. a visible flex track inside an overflow:hidden shell).
+        for &(child, parent) in scroll_edges.iter().rev() {
+            if parent == 0 || self.nodes[child].fixed {
+                continue;
+            }
+            let pr = out[parent];
+            let cr = out[child];
+            if pr.flags & 1 == 0 || cr.flags & 1 == 0 {
+                continue;
+            }
+            let px0 = pr.x + pr.client_left;
+            let py0 = pr.y + pr.client_top;
+            let mut child_right = (cr.x + cr.width) - px0;
+            let mut child_bottom = (cr.y + cr.height) - py0;
+            if cr.flags & 4 == 0 {
+                child_right = child_right.max((cr.x + cr.client_left + cr.scroll_width) - px0);
+            }
+            if cr.flags & 8 == 0 {
+                child_bottom = child_bottom.max((cr.y + cr.client_top + cr.scroll_height) - py0);
+            }
+            if child_right > out[parent].scroll_width {
+                out[parent].scroll_width = child_right;
+            }
+            if child_bottom > out[parent].scroll_height {
+                out[parent].scroll_height = child_bottom;
             }
         }
         if !out.is_empty() {
@@ -2757,7 +3874,13 @@ impl Scene<'_> {
             for (order, placement) in self.placements(root, 1.0, 0.0, 0.0, bounds).iter().enumerate() {
                 let item = &self.items[placement.item];
                 if !item.anonymous { out[item.source].order = order as u32; }
-                for &source in &item.text_sources { out[source].order = order as u32; }
+                let mut inline = item.text_sources.clone();
+                while let Some(source) = inline.pop() {
+                    if !self.nodes[source].contents || self.nodes[source].kind != 0 {
+                        out[source].order = order as u32;
+                    }
+                    inline.extend_from_slice(&self.nodes[source].children);
+                }
             }
         }
         // Split inline ancestors own fragments, not the boxes of their
@@ -3605,7 +4728,7 @@ mod tests {
             raw(4, 0, "div", "Third line", &small),
             raw(0, 0, "div", "Fourth line", &mixed),
         ];
-        let (scene, _, root) = scene(&boxes);
+        let (mut scene, _, root) = scene(&boxes);
         let mut rects = [SceneRect::default(); 7];
         scene.rects(root, &mut rects);
         assert_eq!(rects[2].height, 30.0);
@@ -4025,7 +5148,7 @@ mod tests {
                 raw(0, 0, "textarea", value, &style),
                 raw(0, 0, "input", value, &explicit),
             ];
-            let (s, _, root) = scene(&raw);
+            let (mut s, _, root) = scene(&raw);
             let mut rects = vec![SceneRect::default(); raw.len()];
             s.rects(root, &mut rects);
             assert_eq!(rects[1].width, 185.0);
@@ -4280,5 +5403,49 @@ mod tests {
         assert_eq!(rgb(105, 75), (0, 0, 255));
         assert_eq!(rgb(137, 57), (0, 255, 0));
         assert_eq!(rgb(45, 140), (255, 255, 255));
+    }
+
+    #[test]
+    fn inline_spans_and_br_report_per_element_rects() {
+        let raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &[]),
+            raw(1, 0, "span", "", &[]),
+            raw(2, 1, "", "one", &[]),
+            raw(1, 0, "br", "", &[]),
+            raw(1, 0, "span", "", &[]),
+            raw(5, 1, "", "two", &[]),
+        ];
+        let (mut s, _, root) = scene(&raw);
+        let mut rects = vec![SceneRect::default(); raw.len()];
+        s.rects(root, &mut rects);
+        assert!(rects[2].width > 0.0);
+        assert_eq!(rects[4].width, 0.0);
+        assert!(rects[4].x > 0.0);
+        assert_eq!(rects[4].y, rects[2].y);
+        assert!(rects[5].y > rects[2].y);
+        assert_eq!(rects[5].x, rects[2].x);
+    }
+
+    #[test]
+    fn floats_place_beside_and_clear_below() {
+        let box_style = decls(&[("width", "600px"), ("overflow-x", "hidden"), ("overflow-y", "hidden")]);
+        let left = decls(&[("float", "left"), ("width", "100px"), ("height", "200px")]);
+        let right = decls(&[("float", "right"), ("width", "150px"), ("height", "300px")]);
+        let cleared = decls(&[("clear", "both"), ("height", "20px")]);
+        let raw = vec![
+            raw(0, 0, "document", "", &[]),
+            raw(0, 0, "div", "", &box_style),
+            raw(1, 0, "div", "", &left),
+            raw(1, 0, "div", "", &right),
+            raw(1, 0, "div", "", &cleared),
+        ];
+        let (mut s, _, root) = scene(&raw);
+        let mut rects = vec![SceneRect::default(); raw.len()];
+        s.rects(root, &mut rects);
+        assert_eq!((rects[2].x, rects[2].y), (0.0, 0.0));
+        assert_eq!((rects[3].x, rects[3].y), (450.0, 0.0));
+        assert_eq!(rects[4].y, 300.0);
+        assert_eq!(rects[1].height, 320.0);
     }
 }

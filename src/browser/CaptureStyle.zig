@@ -79,8 +79,10 @@ pub const Declared = struct {
     @"grid-auto-columns": ??Value = null,
     @"grid-auto-rows": ??Value = null,
     @"grid-auto-flow": ??Value = null,
-    @"grid-column": ??Value = null,
-    @"grid-row": ??Value = null,
+    @"grid-column-start": ??Value = null,
+    @"grid-column-end": ??Value = null,
+    @"grid-row-start": ??Value = null,
+    @"grid-row-end": ??Value = null,
     @"aspect-ratio": ??Value = null,
     @"overflow-x": ??Value = null,
     @"overflow-y": ??Value = null,
@@ -124,6 +126,7 @@ pub const Declared = struct {
     @"text-transform": ??Value = null,
     transform: ??Value = null,
     @"white-space": ??Value = null,
+    @"text-wrap-mode": ??Value = null,
     @"overflow-wrap": ??Value = null,
     @"word-break": ??Value = null,
     opacity: ??Value = null,
@@ -187,8 +190,10 @@ pub const Computed = struct {
     @"grid-auto-columns": ?Value = null,
     @"grid-auto-rows": ?Value = null,
     @"grid-auto-flow": ?Value = null,
-    @"grid-column": ?Value = null,
-    @"grid-row": ?Value = null,
+    @"grid-column-start": ?Value = null,
+    @"grid-column-end": ?Value = null,
+    @"grid-row-start": ?Value = null,
+    @"grid-row-end": ?Value = null,
     @"aspect-ratio": ?Value = null,
     @"overflow-x": ?Value = null,
     @"overflow-y": ?Value = null,
@@ -232,6 +237,7 @@ pub const Computed = struct {
     @"text-transform": ?Value = null,
     transform: ?Value = null,
     @"white-space": ?Value = null,
+    @"text-wrap-mode": ?Value = null,
     @"overflow-wrap": ?Value = null,
     @"word-break": ?Value = null,
     opacity: ?Value = null,
@@ -418,6 +424,80 @@ pub fn expand(slots: anytype, id: properties.Id, value: []const u8, important: b
                 slots.apply(.@"background-color", bg.color, important);
                 slots.apply(.@"background-clip", bg.clip, important);
             }
+            return true;
+        },
+        .@"flex-flow" => {
+            var dir: []const u8 = "row";
+            var wrap: []const u8 = "nowrap";
+            const v = words(value) orelse return true;
+            for (v.values[0..v.len]) |word| {
+                if (std.ascii.eqlIgnoreCase(word, "row") or std.ascii.eqlIgnoreCase(word, "row-reverse") or std.ascii.eqlIgnoreCase(word, "column") or std.ascii.eqlIgnoreCase(word, "column-reverse")) {
+                    dir = word;
+                } else if (std.ascii.eqlIgnoreCase(word, "nowrap") or std.ascii.eqlIgnoreCase(word, "wrap") or std.ascii.eqlIgnoreCase(word, "wrap-reverse")) {
+                    wrap = word;
+                }
+            }
+            slots.apply(.@"flex-direction", dir, important);
+            slots.apply(.@"flex-wrap", wrap, important);
+            return true;
+        },
+        .@"grid-column" => return slashPair(slots, .@"grid-column-start", .@"grid-column-end", value, important),
+        .@"grid-row" => return slashPair(slots, .@"grid-row-start", .@"grid-row-end", value, important),
+        .@"grid-area" => {
+            var parts: [4][]const u8 = .{ "auto", "auto", "auto", "auto" };
+            var count: usize = 0;
+            var it = std.mem.splitScalar(u8, value, '/');
+            while (it.next()) |part| {
+                if (count == 4) return true;
+                parts[count] = std.mem.trim(u8, part, css_whitespace);
+                count += 1;
+            }
+            slots.apply(.@"grid-row-start", parts[0], important);
+            slots.apply(.@"grid-column-start", if (count >= 2) parts[1] else "auto", important);
+            slots.apply(.@"grid-row-end", if (count >= 3) parts[2] else "auto", important);
+            slots.apply(.@"grid-column-end", if (count >= 4) parts[3] else "auto", important);
+            return true;
+        },
+        .@"grid-template" => {
+            if (std.mem.findScalar(u8, value, '/')) |slash| {
+                const rows = std.mem.trim(u8, value[0..slash], css_whitespace);
+                const cols = std.mem.trim(u8, value[slash + 1 ..], css_whitespace);
+                slots.apply(.@"grid-template-rows", rows, important);
+                slots.apply(.@"grid-template-columns", cols, important);
+            } else if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, css_whitespace), "none")) {
+                slots.apply(.@"grid-template-rows", "none", important);
+                slots.apply(.@"grid-template-columns", "none", important);
+            }
+            return true;
+        },
+        .grid => {
+            if (std.mem.findScalar(u8, value, '/')) |slash| {
+                const left = std.mem.trim(u8, value[0..slash], css_whitespace);
+                const right = std.mem.trim(u8, value[slash + 1 ..], css_whitespace);
+                if (std.ascii.startsWithIgnoreCase(right, "auto-flow")) {
+                    slots.apply(.@"grid-template-rows", left, important);
+                    slots.apply(.@"grid-template-columns", "none", important);
+                    slots.apply(.@"grid-auto-flow", "column", important);
+                } else if (std.ascii.startsWithIgnoreCase(left, "auto-flow")) {
+                    slots.apply(.@"grid-template-rows", "none", important);
+                    slots.apply(.@"grid-template-columns", right, important);
+                    slots.apply(.@"grid-auto-flow", "row", important);
+                } else {
+                    slots.apply(.@"grid-template-rows", left, important);
+                    slots.apply(.@"grid-template-columns", right, important);
+                }
+            }
+            return true;
+        },
+        .@"text-wrap" => {
+            const v = words(value) orelse return true;
+            for (v.values[0..v.len]) |word| {
+                if (std.ascii.eqlIgnoreCase(word, "nowrap") or std.ascii.eqlIgnoreCase(word, "wrap")) {
+                    slots.apply(.@"text-wrap-mode", word, important);
+                    return true;
+                }
+            }
+            slots.apply(.@"text-wrap-mode", "wrap", important);
             return true;
         },
         .@"text-decoration" => {
@@ -728,6 +808,19 @@ fn words(value: []const u8) ?Words {
         result.len += 1;
     }
     return if (result.len == 0) null else result;
+}
+
+fn slashPair(slots: anytype, first: properties.Id, second: properties.Id, value: []const u8, important: bool) bool {
+    if (std.mem.findScalar(u8, value, '/')) |slash| {
+        const a = std.mem.trim(u8, value[0..slash], css_whitespace);
+        const b = std.mem.trim(u8, value[slash + 1 ..], css_whitespace);
+        slots.apply(first, a, important);
+        slots.apply(second, b, important);
+    } else {
+        slots.apply(first, std.mem.trim(u8, value, css_whitespace), important);
+        slots.apply(second, "auto", important);
+    }
+    return true;
 }
 
 fn pair(slots: anytype, first: properties.Id, second: properties.Id, value: []const u8, important: bool) bool {

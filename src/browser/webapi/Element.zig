@@ -1992,14 +1992,11 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
         return 0.0;
     }
 
-    // Roots don't sum their children side by side. The root scroller
-    // reports what the viewport scrolls over.
-    if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .width) orelse self.getElementAxis(frame, .width).value;
-    }
+    // The root scroller reports what the viewport scrolls over.
+    if (self.rootScrollSize(frame, .width)) |size| return size;
 
     const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
-    return screenshot.elementAxis(owner, self, .width, true) orelse layout.scrollSize(self, .width, owner);
+    return screenshot.elementAxis(owner, self, .width, true) orelse if (self.isRootContainer()) self.getElementAxis(frame, .width).value else layout.scrollSize(self, .width, owner);
 }
 
 /// How far a scroll can move the element's content: what overflows its
@@ -2461,7 +2458,7 @@ pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *F
     // CDP's DOM.scrollIntoViewIfNeeded too: what a driver runs before a click
     const owner = self.ownerFrame(frame) orelse frame;
     if (screenshot.elementLayout(owner, self) != null) {
-        self.scrollIntoViewAligned(if (center_if_needed orelse true) .center else .nearest, .nearest, true, owner);
+        self.scrollIntoViewAligned(if (center_if_needed orelse true) .center_if_needed else .nearest, .nearest, true, owner);
         return;
     }
     const alignment: ScrollAlign = if (center_if_needed orelse true) .center_if_needed else .nearest;
@@ -2530,7 +2527,7 @@ const ScrollAlign = enum {
         };
     }
 };
-const ScrollAlignment = enum { start, center, end, nearest };
+const ScrollAlignment = enum { start, center, end, nearest, center_if_needed };
 
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
     const owner = self.ownerFrame(frame) orelse frame;
@@ -2566,15 +2563,20 @@ pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) 
 }
 
 fn scrollDelta(start: f64, size: f64, viewport: f64, alignment: ScrollAlignment, only_if_needed: bool) i32 {
-    if ((only_if_needed or alignment == .nearest) and start >= 0 and start + size <= viewport) return 0;
-    const delta = switch (alignment) {
+    if ((only_if_needed or alignment == .nearest or alignment == .center_if_needed) and start >= 0 and start + size <= viewport) return 0;
+    const effective: ScrollAlignment = if (alignment == .center_if_needed)
+        (if (start + size <= 0 or start >= viewport) .center else .nearest)
+    else
+        alignment;
+    const delta = switch (effective) {
         .start => start,
         .center => start + (size - viewport) / 2,
         .end => start + size - viewport,
         .nearest => if (start < 0) start else start + size - viewport,
+        .center_if_needed => unreachable,
     };
     // Nearest must clear a fractional clipped edge despite integer scroll offsets.
-    const rounded = if (alignment == .nearest) (if (delta < 0) @floor(delta) else @ceil(delta)) else @round(delta);
+    const rounded = if (effective == .nearest) (if (delta < 0) @floor(delta) else @ceil(delta)) else @round(delta);
     return @intFromFloat(std.math.clamp(rounded, std.math.minInt(i32), std.math.maxInt(i32)));
 }
 
@@ -2582,11 +2584,11 @@ fn scrollIntoViewAligned(self: *Element, block: ScrollAlignment, horizontal: Scr
     const owner = self.ownerFrame(frame) orelse return;
     if (!self.asNode().isConnected()) return;
     const cache = screenshot.geometryFor(owner) catch return;
-    var ancestor = self.parentElement();
-    while (ancestor) |container| : (ancestor = container.parentElement()) {
+    var el = self;
+    while (layout.placingBox(el, owner._style_manager.position(el), owner)) |container| {
+        el = container;
         if (container.isRootContainer()) break;
-        const axes = owner._style_manager.overflowAxes(container);
-        if (!axes.x and !axes.y) continue;
+        if (!owner._style_manager.isScrollContainer(container) or owner._style_manager.hasDisplayContents(container)) continue;
         const rect = self.boundingClientRectValues(owner);
         var clip = container.boundingClientRectValues(owner);
         if (cache.indices.get(container)) |index| {
@@ -2595,8 +2597,8 @@ fn scrollIntoViewAligned(self: *Element, block: ScrollAlignment, horizontal: Scr
             clip.width = container.getClientWidth(owner);
             clip.height = container.getClientHeight(owner);
         }
-        const dx = if (axes.x) scrollDelta(rect.x - clip.x, rect.width, clip.width, horizontal, only_if_needed) else 0;
-        const dy = if (axes.y) scrollDelta(rect.y - clip.y, rect.height, clip.height, block, only_if_needed) else 0;
+        const dx = scrollDelta(rect.x - clip.x, rect.width, clip.width, horizontal, only_if_needed);
+        const dy = scrollDelta(rect.y - clip.y, rect.height, clip.height, block, only_if_needed);
         container.scrollBy(.{ .opts = .{ .left = dx, .top = dy } }, null, owner) catch return;
     }
     if (cache.indices.get(self)) |index| if (cache.rects[index].flags & 2 != 0) return;

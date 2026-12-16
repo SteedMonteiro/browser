@@ -139,7 +139,11 @@ test "WebApi: MediaQueryList change survives iframe renavigation" {
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
         defer ls.deinit();
-        _ = try ls.local.exec("document.querySelectorAll('iframe')[1].src = 'runner1.html';", null);
+        _ = try ls.local.exec(
+            \\const f = document.querySelectorAll('iframe')[1];
+            \\f.style.width = '100%';
+            \\f.src = 'runner1.html';
+        , null);
     }
     try runner.waitForFrame(page.frame_id, 2000, .{ .until = .done });
     try testing.expectEqual(true, child == frame.child_frames.items[1]);

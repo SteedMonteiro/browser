@@ -311,16 +311,25 @@ pub const GeometryCache = struct {
             rect.y -= @floatFromInt(frame.window.getScrollY());
         }
         var parent = self.boxes[index].parent;
+        var skip_until_positioned = if (self.elements[index]) |el| frame._style_manager.position(el) == .absolute else false;
         while (parent != 0) : (parent = self.boxes[parent].parent) {
             // Walk through boxless DOM ancestors without applying offsets the
             // scene's flattened box tree did not paint.
             if (self.rects[parent].flags & 1 == 0) continue;
-            rect.x += self.boxes[parent].translate_x;
             if (self.elements[parent]) |element| {
+                const pos_kind = frame._style_manager.position(element);
+                if (skip_until_positioned) {
+                    if (pos_kind == .static and !element.isRootContainer()) continue;
+                    skip_until_positioned = false;
+                }
+                rect.x += self.boxes[parent].translate_x;
                 if (frame.page_group.element_scroll_positions.get(element)) |pos| {
                     rect.x -= @floatFromInt(pos.x);
                     rect.y -= @floatFromInt(pos.y);
                 }
+                if (pos_kind == .absolute) skip_until_positioned = true;
+            } else {
+                rect.x += self.boxes[parent].translate_x;
             }
             if (self.rects[parent].flags & 16 != 0) break;
         }
@@ -346,8 +355,17 @@ pub const GeometryCache = struct {
             var clipped = false;
             if (raw.flags & 16 == 0) {
                 var parent = self.boxes[i].parent;
+                var skip_until_positioned = frame._style_manager.position(element) == .absolute;
                 while (parent != 0) : (parent = self.boxes[parent].parent) {
                     const ancestor = self.rects[parent];
+                    if (self.elements[parent]) |anc_el| {
+                        const pos_kind = frame._style_manager.position(anc_el);
+                        if (skip_until_positioned) {
+                            if (pos_kind == .static and !anc_el.isRootContainer()) continue;
+                            skip_until_positioned = false;
+                        }
+                        if (pos_kind == .absolute) skip_until_positioned = true;
+                    }
                     const clip = self.paddingRect(parent, frame);
                     if ((ancestor.flags & 8 != 0 and (y < clip.y or y >= clip.y + clip.height)) or
                         (!ignore_x and ancestor.flags & 4 != 0 and (x < clip.x or x >= clip.x + clip.width)))

@@ -6,11 +6,13 @@ use taffy::compute::{
     compute_hidden_layout, compute_leaf_layout, compute_root_layout,
     detailed_info::DetailedGridInfo, BlockContext,
 };
-use taffy::prelude::{AvailableSpace, Display, NodeId, Size, Style};
+use taffy::prelude::{AvailableSpace, BoxSizing, Dimension, Display, NodeId, Size, Style};
+use taffy::style::Overflow;
 use taffy::tree::{
     traits::CacheTree, Layout, LayoutBlockContainer, LayoutFlexboxContainer, LayoutGridContainer,
     LayoutInput, LayoutOutput, LayoutPartialTree, RunMode, TraversePartialTree,
 };
+use taffy::util::MaybeResolve;
 
 pub(super) fn compute(
     items: &mut [Item],
@@ -54,15 +56,131 @@ impl LayoutPass<'_> {
             let item = &tree.items[usize::from(node)];
             match (item.style.display, item.children.is_empty()) {
                 (Display::None, _) => compute_hidden_layout(tree, node),
-                (Display::Block, false) => compute_block_layout(tree, node, inputs, block),
+                (Display::Block, false) => {
+                    let mut out = compute_block_layout(tree, node, inputs, block);
+                    let idx = usize::from(node);
+                    let style = &tree.items[idx].style;
+                    // CSS Sizing 4: a visible-overflow block with aspect-ratio and
+                    // auto height/min-height still expands to hold taller content.
+                    if style.aspect_ratio.is_some()
+                        && !tree.items[idx].contain_block
+                        && style.size.height.is_auto()
+                        && style.min_size.height.is_auto()
+                        && style.overflow.y == Overflow::Visible
+                    {
+                        let l = tree.items[idx].layout;
+                        let mut max_bottom = 0.0_f32;
+                        for &c in &tree.items[idx].children {
+                            let ci = &tree.items[c];
+                            if ci.style.display == Display::None
+                                || ci.style.position == taffy::style::Position::Absolute
+                            {
+                                continue;
+                            }
+                            max_bottom =
+                                max_bottom.max(ci.layout.location.y + ci.layout.size.height);
+                        }
+                        let mut content_h = max_bottom + l.padding.bottom + l.border.bottom;
+                        if let Some(max_h) = style
+                            .max_size
+                            .height
+                            .maybe_resolve(inputs.parent_size.height, |h, b| {
+                                tree.calculations.resolve(h, b)
+                            })
+                        {
+                            let max_outer = if style.box_sizing == BoxSizing::BorderBox {
+                                max_h
+                            } else {
+                                max_h
+                                    + l.padding.top
+                                    + l.padding.bottom
+                                    + l.border.top
+                                    + l.border.bottom
+                            };
+                            content_h = content_h.min(max_outer);
+                        }
+                        if content_h > out.size.height {
+                            out.size.height = content_h;
+                            tree.items[idx].layout.size.height = content_h;
+                        }
+                    }
+                    out
+                }
                 (Display::FlowRoot, false) => compute_block_layout(tree, node, inputs, None),
                 (Display::Flex, false) => compute_flexbox_layout(tree, node, inputs),
                 (Display::Grid, false) => compute_grid_layout(tree, node, inputs),
                 (_, true) => {
+                    let mut adjusted_style = None;
+                    if item.style.aspect_ratio.is_some() {
+                        let resolve = |h, b| tree.calculations.resolve(h, b);
+                        if !item.style.size.width.is_auto() && item.style.size.height.is_auto() {
+                            if let Some(w) = item
+                                .style
+                                .size
+                                .width
+                                .maybe_resolve(inputs.parent_size.width, resolve)
+                            {
+                                let min_w = item
+                                    .style
+                                    .min_size
+                                    .width
+                                    .maybe_resolve(inputs.parent_size.width, resolve);
+                                let max_w = item
+                                    .style
+                                    .max_size
+                                    .width
+                                    .maybe_resolve(inputs.parent_size.width, resolve);
+                                let mut clamped = w;
+                                if let Some(mx) = max_w {
+                                    clamped = clamped.min(mx);
+                                }
+                                if let Some(mn) = min_w {
+                                    clamped = clamped.max(mn);
+                                }
+                                if (clamped - w).abs() > 0.001 {
+                                    let mut s = item.style.clone();
+                                    s.size.width = Dimension::length(clamped.max(0.0));
+                                    adjusted_style = Some(s);
+                                }
+                            }
+                        } else if !item.style.size.height.is_auto() && item.style.size.width.is_auto()
+                        {
+                            if let Some(h) = item
+                                .style
+                                .size
+                                .height
+                                .maybe_resolve(inputs.parent_size.height, resolve)
+                            {
+                                let min_h = item
+                                    .style
+                                    .min_size
+                                    .height
+                                    .maybe_resolve(inputs.parent_size.height, resolve);
+                                let max_h = item
+                                    .style
+                                    .max_size
+                                    .height
+                                    .maybe_resolve(inputs.parent_size.height, resolve);
+                                let mut clamped = h;
+                                if let Some(mx) = max_h {
+                                    clamped = clamped.min(mx);
+                                }
+                                if let Some(mn) = min_h {
+                                    clamped = clamped.max(mn);
+                                }
+                                if (clamped - h).abs() > 0.001 {
+                                    let mut s = item.style.clone();
+                                    s.size.height = Dimension::length(clamped.max(0.0));
+                                    adjusted_style = Some(s);
+                                }
+                            }
+                        }
+                    }
+                    let leaf_style = adjusted_style.as_ref().unwrap_or(&item.style);
                     let text = item.text.map(|index| &mut tree.texts[index]);
-                    compute_leaf_layout(
+                    let mut out = compute_leaf_layout(
                         inputs,
-                        &item.style,
+                        leaf_style,
                         |handle, basis| tree.calculations.resolve(handle, basis),
                         |known, available| {
                             let Some(text) = text else { return Size::ZERO };
@@ -86,7 +204,39 @@ impl LayoutPass<'_> {
                                 ),
                             }
                         },
-                    )
+                    );
+                    if leaf_style.aspect_ratio.is_some() {
+                        let resolve = |h, b| tree.calculations.resolve(h, b);
+                        let pb = |v: f32, is_border_box: bool, extra: f32| {
+                            if is_border_box { v } else { v + extra }
+                        };
+                        let border_box = leaf_style.box_sizing == BoxSizing::BorderBox;
+                        if leaf_style.size.height.is_auto() {
+                            let extra_v = leaf_style.padding.top.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.padding.bottom.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.border.top.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.border.bottom.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0);
+                            if let Some(mx) = leaf_style.max_size.height.maybe_resolve(inputs.parent_size.height, resolve) {
+                                out.size.height = out.size.height.min(pb(mx, border_box, extra_v));
+                            }
+                            if let Some(mn) = leaf_style.min_size.height.maybe_resolve(inputs.parent_size.height, resolve) {
+                                out.size.height = out.size.height.max(pb(mn, border_box, extra_v));
+                            }
+                        }
+                        if leaf_style.size.width.is_auto() {
+                            let extra_h = leaf_style.padding.left.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.padding.right.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.border.left.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0)
+                                + leaf_style.border.right.maybe_resolve(inputs.parent_size.width, resolve).unwrap_or(0.0);
+                            if let Some(mx) = leaf_style.max_size.width.maybe_resolve(inputs.parent_size.width, resolve) {
+                                out.size.width = out.size.width.min(pb(mx, border_box, extra_h));
+                            }
+                            if let Some(mn) = leaf_style.min_size.width.maybe_resolve(inputs.parent_size.width, resolve) {
+                                out.size.width = out.size.width.max(pb(mn, border_box, extra_h));
+                            }
+                        }
+                    }
+                    out
                 }
             }
         })

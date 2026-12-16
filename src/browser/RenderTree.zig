@@ -172,8 +172,12 @@ pub fn classify(self: *const RenderTree, node: *Node, opts: ClassifyOpts) ?Child
     }
     var text = text_node.ownData();
     if (opts.boxed) {
-        text = std.mem.trim(u8, text, &std.ascii.whitespace);
-        if (text.len == 0) return null;
+        if (self.visual) {
+            if (isAllWhitespace(text)) return null;
+        } else {
+            text = std.mem.trim(u8, text, &std.ascii.whitespace);
+            if (text.len == 0) return null;
+        }
     } else if (node.nextSibling() == null) {
         // The newline before </pre> isn't content.
         if (node.parentNode()) |parent| {

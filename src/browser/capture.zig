@@ -232,7 +232,8 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                     const labels = try select.captureLabels(owner, arena);
                     try attrs.append(arena, .{ .name = "-lp-select-labels", .name_len = "-lp-select-labels".len, .value = labels.ptr, .value_len = labels.len });
                 }
-                if (replaced) inline for (.{ "width", "height" }) |name| {
+                const has_dim_attrs = (replaced and el.is(Element.Html.Canvas) == null) or el.getTag() == .table or el.getTag() == .td or el.getTag() == .th;
+                if (has_dim_attrs) inline for (.{ "width", "height" }) |name| {
                     if (el.getAttributeInterned(name)) |value| try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
                 };
                 if (el.is(Element.Html.Image)) |image| {
@@ -240,6 +241,19 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                         inline for (.{ "-lp-natural-width", "-lp-natural-height" }, .{ image._natural_width, image._natural_height }) |name, size| {
                             const value = try arena.print("{d}px", .{size});
                             try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+                        }
+                    } else if (el.getAttributeInterned("width")) |w_attr| {
+                        if (el.getAttributeInterned("height")) |h_attr| {
+                            if (std.fmt.parseFloat(f64, std.mem.trim(u8, w_attr, &std.ascii.whitespace))) |w_val| {
+                                if (std.fmt.parseFloat(f64, std.mem.trim(u8, h_attr, &std.ascii.whitespace))) |h_val| {
+                                    if (w_val > 0 and h_val > 0) {
+                                        inline for (.{ "-lp-natural-width", "-lp-natural-height" }, .{ w_val, h_val }) |name, size| {
+                                            const value = try arena.print("{d}px", .{size});
+                                            try attrs.append(arena, .{ .name = name.ptr, .name_len = name.len, .value = value.ptr, .value_len = value.len });
+                                        }
+                                    }
+                                } else |_| {}
+                            } else |_| {}
                         }
                     }
                 }
@@ -254,6 +268,16 @@ fn snapshotInner(arena: std.mem.Allocator, state: RenderTree.State, frame: *Fram
                     try attrs.append(arena, .{ .name = "-lp-href", .name_len = 8, .value = absolute.ptr, .value_len = absolute.len });
                 };
                 try attrs.appendSlice(arena, declarations);
+                const float_placement = owner._style_manager.floatPlacement(el);
+                if (float_placement.clear != .none) {
+                    const clear_val: []const u8 = switch (float_placement.clear) {
+                        .left => "left",
+                        .right => "right",
+                        .both => "both",
+                        .none => unreachable,
+                    };
+                    try attrs.append(arena, .{ .name = "-lp-clear", .name_len = "-lp-clear".len, .value = clear_val.ptr, .value_len = clear_val.len });
+                }
                 const index: u32 = @intCast(boxes.items.len);
                 const scroll = owner.page_group.element_scroll_positions.get(el);
                 var translate_x: f32 = 0;
