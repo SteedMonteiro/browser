@@ -103,6 +103,40 @@ const ScriptOnNewDocument = struct {
     world_name: ?[]const u8,
 };
 
+pub const ScreencastState = struct {
+    active: bool = false,
+    format: enum { png, webp } = .png,
+    max_width: ?u32 = null,
+    max_height: ?u32 = null,
+    every_nth_frame: u32 = 1,
+    frame_counter: u32 = 0,
+    next_session_id: u32 = 1,
+    in_flight_session_id: ?u32 = null,
+    pending_frame: bool = false,
+    routing_session_buf: [128]u8 = undefined,
+    routing_session_len: usize = 0,
+
+    pub fn setRoutingSession(self: *ScreencastState, sid: ?[]const u8) void {
+        const value = sid orelse {
+            self.routing_session_len = 0;
+            return;
+        };
+        if (value.len <= self.routing_session_buf.len) {
+            @memcpy(self.routing_session_buf[0..value.len], value);
+            self.routing_session_len = value.len;
+        } else {
+            self.routing_session_len = 0;
+        }
+    }
+
+    pub fn routingSession(self: *const ScreencastState, fallback: ?[]const u8) ?[]const u8 {
+        if (self.routing_session_len > 0) {
+            return self.routing_session_buf[0..self.routing_session_len];
+        }
+        return fallback;
+    }
+};
+
 bc: *BrowserContext,
 cdp: *CDP,
 session: *Session,
@@ -208,6 +242,8 @@ pending_dialog_response: ?Notification.DialogResponse = null,
 // Page.setInterceptFileChooserDialog: file inputs the user activates send
 // Page.fileChooserOpened. There's no chooser to show otherwise.
 intercept_file_chooser: bool = false,
+
+screencast: ScreencastState = .{},
 
 // Allocates the target. Its page is bound later, by onFrameCreated.
 pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {

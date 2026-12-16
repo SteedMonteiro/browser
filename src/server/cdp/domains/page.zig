@@ -53,6 +53,9 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         captureScreenshot,
         printToPDF,
         getLayoutMetrics,
+        startScreencast,
+        stopScreencast,
+        screencastFrameAck,
         handleJavaScriptDialog,
         setBypassCSP,
         bringToFront,
@@ -77,6 +80,9 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .captureScreenshot => return captureScreenshot(cmd),
         .printToPDF => return printToPDF(cmd),
         .getLayoutMetrics => return getLayoutMetrics(cmd),
+        .startScreencast => return startScreencast(cmd),
+        .stopScreencast => return stopScreencast(cmd),
+        .screencastFrameAck => return screencastFrameAck(cmd),
         .handleJavaScriptDialog => return handleJavaScriptDialog(cmd),
         .setDocumentContent => return setDocumentContent(cmd),
         .setInterceptFileChooserDialog => return setInterceptFileChooserDialog(cmd),
@@ -950,6 +956,9 @@ pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notificat
         .navigationType = @tagName(event.navigation_type),
     });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
+    maybeEmitScreencastFrame(target) catch |err| {
+        log.debug(.cdp, "screencast on same-doc nav", .{ .err = err });
+    };
 }
 
 pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.FrameDOMContentLoaded) !void {
@@ -983,9 +992,12 @@ pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) 
         try sendPageLifecycle(target, "load", timestamp, frame_id, loader_id);
     }
 
-    return sendPageEvent(target, "Page.frameStoppedLoading", .{
+    try sendPageEvent(target, "Page.frameStoppedLoading", .{
         .frameId = frame_id,
     });
+    maybeEmitScreencastFrame(target) catch |err| {
+        log.debug(.cdp, "screencast on frameLoaded", .{ .err = err });
+    };
 }
 
 pub fn frameContentfulPaint(target: *CDP.Target, event: *const Notification.FrameContentfulPaint) !void {
@@ -1004,7 +1016,10 @@ pub fn frameNetworkAlmostIdle(target: *CDP.Target, event: *const Notification.Fr
 // Puppeteer and Playwright ignore names they don't know, so it is harmless to
 // them and useful through a raw CDP session.
 pub fn frameSettled(target: *CDP.Target, event: *const Notification.FrameSettled) !void {
-    return sendPageLifecycle(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    try sendPageLifecycle(target, "settled", event.timestamp, &id.toFrameId(event.frame_id), &id.toLoaderId(event.loader_id));
+    maybeEmitScreencastFrame(target) catch |err| {
+        log.debug(.cdp, "screencast on frameSettled", .{ .err = err });
+    };
 }
 
 fn sendCommandLifecycle(cmd: *CDP.Command, target: *CDP.Target, name: []const u8, timestamp: u64, frame_id: []const u8, loader_id: []const u8) !void {
@@ -1287,6 +1302,141 @@ fn captureScreenshot(cmd: *CDP.Command) !void {
     lp.screenshot.traceCapture(opts.trace, "collect-end");
     try cmd.sendResult(.{ .data = shot }, .{});
     lp.screenshot.traceCapture(opts.trace, "response-written");
+}
+
+fn startScreencast(cmd: *CDP.Command) !void {
+    const Params = struct {
+        format: ?[]const u8 = "png",
+        quality: ?u8 = null,
+        maxWidth: ?u32 = null,
+        maxHeight: ?u32 = null,
+        everyNthFrame: ?u32 = 1,
+    };
+    const params = (try cmd.params(Params)) orelse Params{};
+
+    const format = params.format orelse "png";
+    if (!std.mem.eql(u8, format, "png") and !std.mem.eql(u8, format, "webp")) {
+        return cmd.sendError(-32000, "unsupported screencast format.", .{});
+    }
+    if (params.quality) |q| if (q > 100) return cmd.sendError(-32602, "quality must be in [0, 100]", .{});
+    const every_nth = params.everyNthFrame orelse 1;
+    if (every_nth == 0) return cmd.sendError(-32602, "everyNthFrame must be >= 1", .{});
+    if (params.maxWidth) |mw| if (mw == 0) return cmd.sendError(-32602, "maxWidth must be >= 1", .{});
+    if (params.maxHeight) |mh| if (mh == 0) return cmd.sendError(-32602, "maxHeight must be >= 1", .{});
+
+    const target = try cmd.target();
+    target.screencast.active = true;
+    target.screencast.format = if (std.mem.eql(u8, format, "webp")) .webp else .png;
+    target.screencast.max_width = params.maxWidth;
+    target.screencast.max_height = params.maxHeight;
+    target.screencast.every_nth_frame = every_nth;
+    target.screencast.frame_counter = 0;
+    target.screencast.in_flight_session_id = null;
+    target.screencast.pending_frame = false;
+    target.screencast.setRoutingSession(cmd.routing_session_id orelse target.session_id);
+
+    try cmd.sendResult(null, .{});
+    if (target.mainFrame() != null) {
+        maybeEmitScreencastFrame(target) catch |err| {
+            log.debug(.cdp, "initial screencast frame", .{ .err = err });
+        };
+    }
+}
+
+fn stopScreencast(cmd: *CDP.Command) !void {
+    const target = try cmd.target();
+    target.screencast.active = false;
+    target.screencast.in_flight_session_id = null;
+    target.screencast.pending_frame = false;
+    return cmd.sendResult(null, .{});
+}
+
+fn screencastFrameAck(cmd: *CDP.Command) !void {
+    const Params = struct {
+        sessionId: u32,
+    };
+    const params = (try cmd.params(Params)) orelse return error.InvalidParams;
+    const target = try cmd.target();
+
+    if (target.screencast.in_flight_session_id) |inflight| {
+        if (inflight == params.sessionId) {
+            target.screencast.in_flight_session_id = null;
+        }
+    }
+    try cmd.sendResult(null, .{});
+
+    if (target.screencast.active and target.screencast.pending_frame) {
+        target.screencast.pending_frame = false;
+        maybeEmitScreencastFrame(target) catch |err| {
+            log.debug(.cdp, "queued screencast frame", .{ .err = err });
+        };
+    }
+}
+
+pub fn maybeEmitScreencastFrame(target: *CDP.Target) !void {
+    if (!target.screencast.active or target.closing) return;
+    const frame = target.mainFrame() orelse return;
+
+    target.screencast.frame_counter +%= 1;
+    const step = target.screencast.every_nth_frame;
+    if (step > 1 and (target.screencast.frame_counter - 1) % step != 0) {
+        return;
+    }
+
+    if (target.screencast.in_flight_session_id != null) {
+        target.screencast.pending_frame = true;
+        return;
+    }
+
+    const viewport = target.cdp.browser.getViewport();
+    var opts: lp.screenshot.Opts = .fromViewport(viewport, false, .layout);
+    opts.format = switch (target.screencast.format) {
+        .png => .png,
+        .webp => .webp,
+    };
+    if (viewport.width > 0 and viewport.height > 0) {
+        var scale = opts.scale;
+        if (target.screencast.max_width) |mw| {
+            if (mw < viewport.width) {
+                scale = @min(scale, @as(f32, @floatFromInt(mw)) / @as(f32, @floatFromInt(viewport.width)));
+            }
+        }
+        if (target.screencast.max_height) |mh| {
+            if (mh < viewport.height) {
+                scale = @min(scale, @as(f32, @floatFromInt(mh)) / @as(f32, @floatFromInt(viewport.height)));
+            }
+        }
+        if (scale > 0) opts.scale = scale;
+    }
+
+    var capture_arena: std.heap.ArenaAllocator = .init(target.cdp.allocator);
+    defer capture_arena.deinit();
+
+    const shot = try lp.screenshot.preparePng(
+        capture_arena.allocator(),
+        .{ .root = frame.window._document.asNode() },
+        opts,
+        frame,
+    );
+
+    const sid = target.screencast.next_session_id;
+    target.screencast.next_session_id = if (sid == std.math.maxInt(u32)) 1 else sid + 1;
+    target.screencast.in_flight_session_id = sid;
+
+    const session_id = target.screencast.routingSession(target.session_id);
+    try target.cdp.sendEvent("Page.screencastFrame", .{
+        .data = shot,
+        .metadata = .{
+            .offsetTop = 0,
+            .pageScaleFactor = 1,
+            .deviceWidth = viewport.width,
+            .deviceHeight = viewport.height,
+            .scrollOffsetX = frame.window.getScrollX(),
+            .scrollOffsetY = frame.window.getScrollY(),
+            .timestamp = lp.datetime.timestamp(.real),
+        },
+        .sessionId = sid,
+    }, .{ .session_id = session_id });
 }
 
 fn printToPDF(cmd: *CDP.Command) !void {
@@ -3926,4 +4076,59 @@ fn expectDialogEvents(ctx: *testing.TestContext, frame_id: []const u8, message: 
     try testing.expectEqualSlices(u8, frame_id, params.get("frameId").?.string);
     try testing.expectEqual(result, params.get("result").?.bool);
     try testing.expectEqualSlices(u8, user_input, params.get("userInput").?.string);
+}
+
+test "cdp.page: startScreencast, screencastFrameAck backpressure, webp, and stopScreencast" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-SC", .url = "hi.html", .target_id = "TID-SC00000000".* });
+    const target = try testing.firstTarget(bc);
+
+    // Unsupported format rejected cleanly.
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Page.startScreencast",
+        .params = .{ .format = "jpeg" },
+    });
+    try ctx.expectSentError(-32000, "unsupported screencast format.", .{ .id = 1 });
+
+    // Start PNG screencast -> initial frame emitted immediately with sessionId = 1.
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Page.startScreencast",
+        .params = .{ .format = "png", .maxWidth = 640, .maxHeight = 480 },
+    });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try ctx.expectSentEvent("Page.screencastFrame", .{ .sessionId = 1 }, .{ .session_id = "SID-SC" });
+    try testing.expectEqual(@as(?u32, 1), target.screencast.in_flight_session_id);
+
+    // Another frame trigger before ack is coalesced instead of flooding CDP.
+    try maybeEmitScreencastFrame(target);
+    try testing.expectEqual(true, target.screencast.pending_frame);
+
+    // Ack session 1 drains pending_frame -> emits sessionId = 2.
+    try ctx.processMessage(.{
+        .id = 3,
+        .method = "Page.screencastFrameAck",
+        .params = .{ .sessionId = 1 },
+    });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    try ctx.expectSentEvent("Page.screencastFrame", .{ .sessionId = 2 }, .{ .session_id = "SID-SC" });
+
+    // Restart with WebP and stop cleanly.
+    try ctx.processMessage(.{
+        .id = 4,
+        .method = "Page.startScreencast",
+        .params = .{ .format = "webp" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try ctx.expectSentEvent("Page.screencastFrame", .{ .sessionId = 3 }, .{ .session_id = "SID-SC" });
+
+    try ctx.processMessage(.{
+        .id = 5,
+        .method = "Page.stopScreencast",
+    });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try testing.expectEqual(false, target.screencast.active);
 }

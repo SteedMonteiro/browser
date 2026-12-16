@@ -244,6 +244,7 @@ fn parseSameSite(value: ?[]const u8) ?Cookie.SameSite {
 pub const CookieWriter = struct {
     jar: *const Cookie.Jar,
     urls: ?[]const PreparedUri = null,
+    include_values: bool = true,
 
     pub fn jsonStringify(self: *const CookieWriter, w: anytype) !void {
         self.writeCookies(w) catch |err| {
@@ -260,27 +261,27 @@ pub const CookieWriter = struct {
             while (it.next()) |cookie| {
                 for (urls) |*url| {
                     if (cookie.appliesTo(url, .{ .same_site = true, .is_http = true, .kind = .navigation, .partition_key = cookie.partition_key })) { // TBD same_site, should we compare to the pages url?
-                        try writeCookie(cookie, w);
+                        try writeCookie(cookie, self.include_values, w);
                         break;
                     }
                 }
             }
         } else {
             while (it.next()) |cookie| {
-                try writeCookie(cookie, w);
+                try writeCookie(cookie, self.include_values, w);
             }
         }
         try w.endArray();
     }
 };
-fn writeCookie(cookie: *const Cookie, w: anytype) !void {
+fn writeCookie(cookie: *const Cookie, include_values: bool, w: anytype) !void {
     try w.beginObject();
     {
         try w.objectField("name");
         try w.write(cookie.name);
 
         try w.objectField("value");
-        try w.write(cookie.value);
+        try w.write(if (include_values) cookie.value else "[redacted]");
 
         try w.objectField("domain");
         try w.write(cookie.domain); // Should we hide a leading dot?
@@ -292,7 +293,7 @@ fn writeCookie(cookie: *const Cookie, w: anytype) !void {
         try w.write(cookie.expires orelse -1);
 
         try w.objectField("size");
-        try w.write(cookie.name.len + cookie.value.len);
+        try w.write(if (include_values) cookie.name.len + cookie.value.len else cookie.name.len);
 
         try w.objectField("httpOnly");
         try w.write(cookie.http_only);
